@@ -7,23 +7,31 @@ import android.os.Build
 import android.provider.Settings
 import androidx.core.content.FileProvider
 import com.quarkbox.app.BuildConfig
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.withContext
 import okhttp3.OkHttpClient
 import okhttp3.Request
-import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
-import java.io.FileInputStream
 import java.io.FileOutputStream
-import java.security.MessageDigest
 import java.util.concurrent.TimeUnit
 import kotlin.coroutines.coroutineContext
 
+data class ParsedReleaseTag(
+    val versionName: String,
+    val versionCode: Int,
+    val normalizedTag: String
+)
+
 data class AppUpdateInfo(
     val currentVersion: String,
+    val currentVersionCode: Int,
     val latestVersion: String,
+    val latestVersionCode: Int,
     val tagName: String,
     val releaseName: String,
     val releaseNotes: String,
@@ -31,9 +39,39 @@ data class AppUpdateInfo(
     val assetName: String,
     val assetUrl: String,
     val assetSize: Long,
-    val sha256Url: String,
     val hasUpdate: Boolean
-)
+) {
+    val currentDisplayVersion: String
+        get() = UpdateService.formatVersionTag(currentVersion, currentVersionCode)
+
+    val latestDisplayVersion: String
+        get() = UpdateService.formatVersionTag(latestVersion, latestVersionCode)
+}
+
+sealed class UpdateCheckResult {
+    data class UpdateAvailable(val info: AppUpdateInfo) : UpdateCheckResult()
+    data class UpToDate(
+        val currentVersionName: String,
+        val currentVersionCode: Int,
+        val latestTag: String
+    ) : UpdateCheckResult() {
+        val message: String
+            get() = "当前已是最新版本（${UpdateService.formatVersionTag(currentVersionName, currentVersionCode)}）"
+    }
+
+    data class NoRelease(
+        val message: String = "当前仓库尚未发布正式版本"
+    ) : UpdateCheckResult()
+
+    data class NoApkAsset(
+        val info: AppUpdateInfo,
+        val message: String = "发现新版本 ${info.latestDisplayVersion}，但该版本未附带 APK 安装包"
+    ) : UpdateCheckResult()
+
+    data class NetworkError(
+        val message: String = "检查更新失败，请检查网络连接后重试"
+    ) : UpdateCheckResult()
+}
 
 data class UpdateDownloadProgress(
     val stage: String,
@@ -42,238 +80,295 @@ data class UpdateDownloadProgress(
     val percent: Float = 0f
 )
 
+class UpdateDownloadException(message: String, cause: Throwable? = null) : Exception(message, cause)
+
 object UpdateService {
-    private const val REPO_URL = "https://github.com/hongyanmo/QuarkBox"
-    private const val LATEST_API_URL = "https://api.github.com/repos/hongyanmo/QuarkBox/releases/latest"
-    private const val LIST_API_URL = "https://api.github.com/repos/hongyanmo/QuarkBox/releases?per_page=1"
-    private val SEMVER_REGEX = Regex("""v?(\d+\.\d+(?:\.\d+)?)""", RegexOption.IGNORE_CASE)
-    private val SHA_LINE_REGEX = Regex("""^([0-9a-fA-F]{64})\s+\*?(.+)$""")
+    const val REPO_URL = "https://github.com/mbph884w8z-spec/Qplayer"
+    const val LATEST_API_URL = "https://api.github.com/repos/mbph884w8z-spec/Qplayer/releases/latest"
+
+    private val TAG_REGEX = Regex("""^[vV]?(\d+(?:\.\d+)+)-(\d+)$""")
 
     private val httpClient: OkHttpClient by lazy {
         OkHttpClient.Builder()
-            .connectTimeout(18, TimeUnit.SECONDS)
-            .readTimeout(60, TimeUnit.SECONDS)
+            .connectTimeout(15, TimeUnit.SECONDS)
+            .readTimeout(45, TimeUnit.SECONDS)
             .writeTimeout(30, TimeUnit.SECONDS)
             .followRedirects(true)
             .followSslRedirects(true)
             .build()
     }
 
-    private fun newRequest(url: String): Request {
+    fun formatVersionTag(
+        versionName: String = BuildConfig.VERSION_NAME,
+        versionCode: Int = BuildConfig.VERSION_CODE
+    ): String {
+        val cleanName = versionName.trim().trimStart('v', 'V')
+        return "v$cleanName-$versionCode"
+    }
+
+    /**
+     * 解析 GitHub Release tag：格式必须为 `v<versionName>-<versionCode>`（例如 `v3.5.0-74`）。
+     * versionCode 必须为正整数，否则返回 null。
+     */
+    fun parseReleaseTag(tag: String): ParsedReleaseTag? {
+        val trimmed = tag.trim()
+        if (trimmed.isEmpty()) return null
+        val match = TAG_REGEX.matchEntire(trimmed) ?: return null
+        val verName = match.groupValues[1]
+        val verCode = match.groupValues[2].toIntOrNull() ?: return null
+        if (verCode <= 0) return null
+        return ParsedReleaseTag(
+            versionName = verName,
+            versionCode = verCode,
+            normalizedTag = "v$verName-$verCode"
+        )
+    }
+
+    /**
+     * 下载前附件校验：文件名与下载地址路径均必须以 `.apk` 结尾，且为合法 http/https 地址。
+     */
+    fun isApkAttachment(assetName: String, assetUrl: String): Boolean {
+        val name = assetName.trim()
+        val url = assetUrl.trim()
+        if (name.isEmpty() || url.isEmpty()) return false
+        if (!name.lowercase().endsWith(".apk")) return false
+        val lowerUrl = url.lowercase()
+        if (!lowerUrl.startsWith("https://") && !lowerUrl.startsWith("http://")) return false
+        val pathOnly = lowerUrl.substringBefore('?').substringBefore('#')
+        return pathOnly.endsWith(".apk")
+    }
+
+    private fun newApiRequest(url: String, versionName: String): Request {
         return Request.Builder()
             .url(url)
-            .header("User-Agent", "QuarkBox-Android/${BuildConfig.VERSION_NAME}")
+            .header("User-Agent", "Qplayer-Android/$versionName")
             .header("Accept", "application/vnd.github+json")
             .header("X-GitHub-Api-Version", "2022-11-28")
             .build()
     }
 
-    suspend fun checkForUpdate(currentVersion: String = BuildConfig.VERSION_NAME): AppUpdateInfo =
-        withContext(Dispatchers.IO) {
-            val releaseObj = fetchLatestReleaseJson()
-            parseRelease(releaseObj, currentVersion)
+    suspend fun checkForUpdate(
+        currentVersionName: String = BuildConfig.VERSION_NAME,
+        currentVersionCode: Int = BuildConfig.VERSION_CODE,
+        apiUrl: String = LATEST_API_URL,
+        client: OkHttpClient = httpClient
+    ): UpdateCheckResult = withContext(Dispatchers.IO) {
+        val call = client.newCall(newApiRequest(apiUrl, currentVersionName))
+        val cancelHandle = coroutineContext[Job]?.invokeOnCompletion { cause ->
+            if (cause is CancellationException) {
+                runCatching { call.cancel() }
+            }
         }
-
-    private fun fetchLatestReleaseJson(): JSONObject {
-        httpClient.newCall(newRequest(LATEST_API_URL)).execute().use { resp ->
-            if (resp.isSuccessful) {
+        try {
+            call.execute().use { resp ->
+                if (resp.code == 404) {
+                    return@withContext UpdateCheckResult.NoRelease()
+                }
+                if (!resp.isSuccessful) {
+                    return@withContext UpdateCheckResult.NetworkError("检查更新失败，请稍后重试")
+                }
                 val body = resp.body?.string().orEmpty()
-                if (body.isBlank()) error("GitHub 返回了空响应")
-                return JSONObject(body)
+                if (body.isBlank()) {
+                    return@withContext UpdateCheckResult.NetworkError("检查更新失败，请稍后重试")
+                }
+                val obj = JSONObject(body)
+                parseReleaseResult(obj, currentVersionName, currentVersionCode)
             }
-            if (resp.code != 404) {
-                error("GitHub 接口返回 HTTP ${resp.code}")
-            }
-        }
-
-        httpClient.newCall(newRequest(LIST_API_URL)).execute().use { resp ->
-            if (!resp.isSuccessful) error("GitHub 接口返回 HTTP ${resp.code}")
-            val body = resp.body?.string().orEmpty()
-            val arr = JSONArray(body)
-            if (arr.length() == 0) error("仓库暂未发布任何 Release 版本")
-            return arr.getJSONObject(0)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Throwable) {
+            UpdateCheckResult.NetworkError("网络连接失败，请检查网络后重试")
+        } finally {
+            cancelHandle?.dispose()
         }
     }
 
-    fun parseRelease(obj: JSONObject, currentVersion: String = BuildConfig.VERSION_NAME): AppUpdateInfo {
-        val tagName = obj.optString("tag_name", "")
-        val releaseName = obj.optString("name", "").ifBlank { tagName }
-        val releaseNotes = obj.optString("body", "")
-        val htmlUrl = obj.optString("html_url", "").ifBlank { "$REPO_URL/releases" }
+    fun parseReleaseResult(
+        obj: JSONObject,
+        currentVersionName: String = BuildConfig.VERSION_NAME,
+        currentVersionCode: Int = BuildConfig.VERSION_CODE
+    ): UpdateCheckResult {
+        val rawTag = obj.optString("tag_name", "").trim()
+        val parsed = parseReleaseTag(rawTag)
+            ?: return UpdateCheckResult.NoRelease("当前仓库尚未发布可识别的版本")
 
-        var apkAsset: JSONObject? = null
-        var sha256Url = ""
-
-        val assets = obj.optJSONArray("assets")
-        if (assets != null) {
-            for (i in 0 until assets.length()) {
-                val a = assets.optJSONObject(i) ?: continue
-                val name = a.optString("name", "")
-                val lower = name.lowercase()
-                val url = a.optString("browser_download_url", "")
-                if (url.isBlank()) continue
-                if (lower == "sha256sums.txt" || lower.contains("sha256")) {
-                    sha256Url = url
-                } else if (lower.endsWith(".apk")) {
-                    if (apkAsset == null || lower.contains("android") || lower.contains("native")) {
-                        apkAsset = a
-                    }
-                }
-            }
+        if (parsed.versionCode <= currentVersionCode) {
+            return UpdateCheckResult.UpToDate(
+                currentVersionName = currentVersionName,
+                currentVersionCode = currentVersionCode,
+                latestTag = parsed.normalizedTag
+            )
         }
 
-        val assetName = apkAsset?.optString("name", "").orEmpty()
-        val assetUrl = apkAsset?.optString("browser_download_url", "").orEmpty()
-        val assetSize = apkAsset?.optLong("size", 0L) ?: 0L
+        val releaseName = obj.optString("name", "").trim().ifBlank { parsed.normalizedTag }
+        val releaseNotes = obj.optString("body", "").trim()
+        val htmlUrl = obj.optString("html_url", "").trim().ifBlank { "$REPO_URL/releases" }
 
-        // Prefer version embedded in the Android APK asset filename, fallback to release tag
-        val latestVersion = extractVersion(assetName)
-            .ifBlank { extractVersion(tagName) }
-            .ifBlank { tagName.trimStart('v', 'V') }
+        val apkAsset = pickBestApkAsset(obj)
+        val assetName = apkAsset?.optString("name", "").orEmpty().trim()
+        val assetUrl = apkAsset?.optString("browser_download_url", "").orEmpty().trim()
+        val assetSize = apkAsset?.optLong("size", 0L)?.coerceAtLeast(0L) ?: 0L
 
-        val hasUpdate = latestVersion.isNotBlank() && compareVersions(latestVersion, currentVersion) > 0
-
-        return AppUpdateInfo(
-            currentVersion = currentVersion,
-            latestVersion = latestVersion,
-            tagName = tagName,
+        val info = AppUpdateInfo(
+            currentVersion = currentVersionName,
+            currentVersionCode = currentVersionCode,
+            latestVersion = parsed.versionName,
+            latestVersionCode = parsed.versionCode,
+            tagName = parsed.normalizedTag,
             releaseName = releaseName,
             releaseNotes = releaseNotes,
             htmlUrl = htmlUrl,
             assetName = assetName,
             assetUrl = assetUrl,
             assetSize = assetSize,
-            sha256Url = sha256Url,
-            hasUpdate = hasUpdate
+            hasUpdate = true
         )
-    }
 
-    fun extractVersion(text: String): String {
-        if (text.isBlank()) return ""
-        val matches = SEMVER_REGEX.findAll(text).toList()
-        return matches.lastOrNull()?.groupValues?.getOrNull(1).orEmpty()
-    }
-
-    fun compareVersions(a: String, b: String): Int {
-        val pa = parseParts(a)
-        val pb = parseParts(b)
-        val len = maxOf(pa.size, pb.size)
-        for (i in 0 until len) {
-            val va = pa.getOrElse(i) { 0 }
-            val vb = pb.getOrElse(i) { 0 }
-            if (va != vb) return va.compareTo(vb)
+        return if (isApkAttachment(assetName, assetUrl)) {
+            UpdateCheckResult.UpdateAvailable(info)
+        } else {
+            UpdateCheckResult.NoApkAsset(info)
         }
-        return 0
     }
 
-    private fun parseParts(v: String): List<Int> {
-        val clean = v.trim().trimStart('v', 'V').substringBefore('-')
-        if (clean.isBlank()) return listOf(0)
-        return clean.split('.').map { it.toIntOrNull() ?: 0 }
+    private fun pickBestApkAsset(obj: JSONObject): JSONObject? {
+        val assets = obj.optJSONArray("assets") ?: return null
+        var best: JSONObject? = null
+        var bestScore = Int.MIN_VALUE
+        for (i in 0 until assets.length()) {
+            val a = assets.optJSONObject(i) ?: continue
+            val name = a.optString("name", "").trim()
+            val url = a.optString("browser_download_url", "").trim()
+            if (!isApkAttachment(name, url)) continue
+            val lower = name.lowercase()
+            var score = 0
+            if (!lower.contains("unsigned")) score += 10
+            if (lower.contains("qplayer")) score += 5
+            if (lower.contains("release") || lower.contains("android") || lower.contains("native")) score += 3
+            if (best == null || score > bestScore) {
+                best = a
+                bestScore = score
+            }
+        }
+        return best
     }
 
-    suspend fun downloadAndVerifyApk(
+    suspend fun downloadApk(
         context: Context,
         info: AppUpdateInfo,
+        client: OkHttpClient = httpClient,
+        onProgress: (UpdateDownloadProgress) -> Unit
+    ): File {
+        val updatesDir = File(context.cacheDir, "updates")
+        return downloadApkToDir(updatesDir, info, client, onProgress)
+    }
+
+    internal suspend fun downloadApkToDir(
+        updatesDir: File,
+        info: AppUpdateInfo,
+        client: OkHttpClient = httpClient,
         onProgress: (UpdateDownloadProgress) -> Unit
     ): File = withContext(Dispatchers.IO) {
-        if (info.assetUrl.isBlank()) {
-            error("当前 Release 未附带 Android (.apk) 安装包，请前往发布页手动下载。")
+        if (!isApkAttachment(info.assetName, info.assetUrl)) {
+            throw UpdateDownloadException("安装包附件不是有效的 .apk 文件，无法下载")
         }
 
-        val updatesDir = File(context.cacheDir, "updates").apply { mkdirs() }
-        val tempFile = File(updatesDir, "QuarkBox-update.apk.part")
-        val targetFile = File(updatesDir, "QuarkBox-update.apk")
+        updatesDir.mkdirs()
+        val tempFile = File(updatesDir, "Qplayer-update.apk.part")
+        val targetFile = File(updatesDir, "Qplayer-update.apk")
         if (tempFile.exists()) tempFile.delete()
 
-        onProgress(UpdateDownloadProgress("正在连接 GitHub 下载安装包…", 0L, info.assetSize, 0f))
+        onProgress(UpdateDownloadProgress("正在连接下载服务器…", 0L, info.assetSize, 0f))
 
         val req = Request.Builder()
             .url(info.assetUrl)
-            .header("User-Agent", "QuarkBox-Android/${BuildConfig.VERSION_NAME}")
+            .header("User-Agent", "Qplayer-Android/${info.currentVersion}")
             .build()
+        val call = client.newCall(req)
+        val cancelHandle = coroutineContext[Job]?.invokeOnCompletion { cause ->
+            if (cause is CancellationException) {
+                runCatching { call.cancel() }
+            }
+        }
 
-        httpClient.newCall(req).execute().use { resp ->
-            if (!resp.isSuccessful) error("下载安装包失败（HTTP ${resp.code}）")
-            val body = resp.body ?: error("安装包响应体为空")
-            val total = body.contentLength().takeIf { it > 0L } ?: info.assetSize
-            var received = 0L
-            var lastEmit = 0L
-            val buf = ByteArray(32 * 1024)
+        try {
+            call.execute().use { resp ->
+                if (!resp.isSuccessful) {
+                    throw UpdateDownloadException("下载安装包失败，请稍后重试")
+                }
+                val body = resp.body ?: throw UpdateDownloadException("安装包内容为空，请稍后重试")
+                val total = body.contentLength().takeIf { it > 0L } ?: info.assetSize
+                var received = 0L
+                var lastEmit = 0L
+                val buf = ByteArray(32 * 1024)
 
-            body.byteStream().use { input ->
-                FileOutputStream(tempFile).use { output ->
-                    while (true) {
-                        if (!coroutineContext.isActive) {
-                            tempFile.delete()
-                            error("已取消下载")
-                        }
-                        val n = input.read(buf)
-                        if (n <= 0) break
-                        output.write(buf, 0, n)
-                        received += n
-                        val now = System.currentTimeMillis()
-                        if (now - lastEmit > 120L || (total > 0L && received >= total)) {
-                            lastEmit = now
-                            val pct = if (total > 0L) (received.toFloat() / total.toFloat()).coerceIn(0f, 1f) else 0f
-                            onProgress(UpdateDownloadProgress("正在下载 ${info.assetName}", received, total, pct))
+                body.byteStream().use { input ->
+                    FileOutputStream(tempFile).use { output ->
+                        while (true) {
+                            coroutineContext.ensureActive()
+                            val n = input.read(buf)
+                            if (n <= 0) break
+                            output.write(buf, 0, n)
+                            received += n
+                            val now = System.currentTimeMillis()
+                            if (now - lastEmit >= 100L || (total > 0L && received >= total)) {
+                                lastEmit = now
+                                val pct = if (total > 0L) {
+                                    (received.toFloat() / total.toFloat()).coerceIn(0f, 1f)
+                                } else {
+                                    0f
+                                }
+                                onProgress(
+                                    UpdateDownloadProgress(
+                                        stage = "正在下载 ${info.assetName}",
+                                        bytesReceived = received,
+                                        totalBytes = total,
+                                        percent = pct
+                                    )
+                                )
+                            }
                         }
                     }
                 }
-            }
-        }
 
-        // Optional SHA-256 verification
-        if (info.sha256Url.isNotBlank()) {
-            onProgress(UpdateDownloadProgress("正在校验 SHA-256 完整性…", tempFile.length(), tempFile.length(), 1f))
-            val expectedHash = runCatching {
-                httpClient.newCall(newRequest(info.sha256Url)).execute().use { resp ->
-                    if (!resp.isSuccessful) "" else findExpectedSha256(resp.body?.string().orEmpty(), info.assetName)
+                if (!coroutineContext.isActive) {
+                    throw CancellationException("已取消下载")
                 }
-            }.getOrDefault("")
-
-            if (expectedHash.isNotBlank()) {
-                val actualHash = computeSha256(tempFile)
-                if (!actualHash.equals(expectedHash, ignoreCase = true)) {
-                    tempFile.delete()
-                    error("SHA-256 校验失败，安装包可能下载不完整，请重试。")
+                if (received <= 0L) {
+                    throw UpdateDownloadException("下载的安装包为空，请稍后重试")
                 }
             }
-        }
 
-        if (targetFile.exists()) targetFile.delete()
-        if (!tempFile.renameTo(targetFile)) {
-            tempFile.copyTo(targetFile, overwrite = true)
+            if (targetFile.exists()) targetFile.delete()
+            if (!tempFile.renameTo(targetFile)) {
+                tempFile.copyTo(targetFile, overwrite = true)
+                tempFile.delete()
+            }
+
+            onProgress(
+                UpdateDownloadProgress(
+                    stage = "下载完成，正在调起系统安装器…",
+                    bytesReceived = targetFile.length(),
+                    totalBytes = targetFile.length(),
+                    percent = 1f
+                )
+            )
+            targetFile
+        } catch (e: CancellationException) {
             tempFile.delete()
-        }
-
-        onProgress(UpdateDownloadProgress("下载完成，正在调起系统安装器…", targetFile.length(), targetFile.length(), 1f))
-        targetFile
-    }
-
-    private fun findExpectedSha256(sumsText: String, assetName: String): String {
-        if (sumsText.isBlank() || assetName.isBlank()) return ""
-        for (raw in sumsText.lineSequence()) {
-            val m = SHA_LINE_REGEX.matchEntire(raw.trim()) ?: continue
-            val fname = m.groupValues[2].trim().substringAfterLast('/').substringAfterLast('\\')
-            if (fname.equals(assetName, ignoreCase = true)) {
-                return m.groupValues[1].lowercase()
+            throw e
+        } catch (e: UpdateDownloadException) {
+            tempFile.delete()
+            throw e
+        } catch (e: Throwable) {
+            tempFile.delete()
+            if (!coroutineContext.isActive) {
+                throw CancellationException("已取消下载")
             }
+            throw UpdateDownloadException("下载安装包失败，请检查网络连接后重试", e)
+        } finally {
+            cancelHandle?.dispose()
         }
-        return ""
-    }
-
-    private fun computeSha256(file: File): String {
-        val md = MessageDigest.getInstance("SHA-256")
-        val buf = ByteArray(32 * 1024)
-        FileInputStream(file).use { fis ->
-            while (true) {
-                val n = fis.read(buf)
-                if (n <= 0) break
-                md.update(buf, 0, n)
-            }
-        }
-        return md.digest().joinToString("") { "%02x".format(it) }
     }
 
     fun canInstallPackages(context: Context): Boolean {

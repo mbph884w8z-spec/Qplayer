@@ -13,18 +13,6 @@
   - 支持 ASS / SRT / VTT 与英中双语字幕独立配色、英文在上 1.0× / 中文在下 0.75× 排版。
 - **tvOS 遥控器交互体验**：统一深色半透明液态玻璃材质、克制中性灰白层级、纯白焦点指示与按层返回回焦逻辑。
 
-## 界面截图
-
-> 以下为截图位占位，后续可直接替换或补充实际发布截图。
-
-| 首页 Hero 与海报墙 | 影片详情页 |
-| :---: | :---: |
-| ![首页截图位](docs/screenshots/home.png) | ![详情页截图位](docs/screenshots/detail.png) |
-
-| 资源库与多来源管理 | 播放页与字幕设置 |
-| :---: | :---: |
-| ![资源库截图位](docs/screenshots/library.png) | ![播放与字幕截图位](docs/screenshots/player_subtitle.png) |
-
 ## API Key 配置说明（需用户自备）
 
 本开源仓库**不包含**任何内置 API Key，所有第三方密钥均由用户自行申请并在应用内设置页填写，经 Android Keystore（AES/GCM）加密后仅保存在本机，不会上传或写入仓库。
@@ -47,6 +35,12 @@
 
 ```bash
 ./gradlew :app:testDebugUnitTest :app:assembleDebug
+```
+
+- 正式版签名构建：复制 [keystore.properties.example](keystore.properties.example) 为本机 `keystore.properties`（已被 `.gitignore` 忽略，请勿提交真实 keystore 或密码）并填入本机密钥信息后运行：
+
+```bash
+./gradlew :app:assembleRelease
 ```
 
 ## 开源协议与致谢

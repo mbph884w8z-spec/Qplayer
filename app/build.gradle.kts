@@ -21,8 +21,8 @@ android {
         applicationId = "com.quarkbox.app"
         minSdk = 24
         targetSdk = 35
-        versionCode = 73
-        versionName = "3.4.0"
+        versionCode = 74
+        versionName = "3.5.0"
 
         vectorDrawables {
             useSupportLibrary = true
@@ -31,14 +31,10 @@ android {
 
     signingConfigs {
         create("release") {
-            val ksPath = keystoreProps.getProperty("storeFile")
-                ?: System.getenv("QUARKBOX_KEYSTORE_PATH")
-            val ksStorePass = keystoreProps.getProperty("storePassword")
-                ?: System.getenv("QUARKBOX_STORE_PASSWORD")
-            val ksAlias = keystoreProps.getProperty("keyAlias")
-                ?: System.getenv("QUARKBOX_KEY_ALIAS")
-            val ksKeyPass = keystoreProps.getProperty("keyPassword")
-                ?: System.getenv("QUARKBOX_KEY_PASSWORD")
+            val ksPath = keystoreProps.getProperty("storeFile")?.trim()
+            val ksStorePass = keystoreProps.getProperty("storePassword")?.trim()
+            val ksAlias = keystoreProps.getProperty("keyAlias")?.trim()
+            val ksKeyPass = keystoreProps.getProperty("keyPassword")?.trim()
             if (!ksPath.isNullOrBlank() && !ksStorePass.isNullOrBlank() && !ksAlias.isNullOrBlank() && !ksKeyPass.isNullOrBlank()) {
                 val ks = rootProject.file(ksPath)
                 if (ks.exists()) {

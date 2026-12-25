@@ -93,6 +93,7 @@ import com.quarkbox.app.data.AssrtSubtitleService
 import com.quarkbox.app.data.OmdbService
 import com.quarkbox.app.data.PlayerPrefs
 import com.quarkbox.app.data.TmdbKeyStore
+import com.quarkbox.app.data.UpdateService
 import com.quarkbox.app.data.formatFileSize
 import com.quarkbox.app.ui.library.LibraryColors
 import com.quarkbox.app.ui.library.LibraryTheme
@@ -1233,13 +1234,70 @@ private fun SettingsAboutCategory(
     onCheckUpdate: () -> Unit,
     firstFocus: FocusRequester
 ) {
-    // v73：版本与更新区域先留空占位（保留分组标题，移除旧版本说明与检查更新按钮，待后续接入仓库信息）
+    val currentVersionTag = remember { UpdateService.formatVersionTag() }
+
     SettingsGroupSection(title = "版本与更新") {
-        Spacer(
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
             modifier = Modifier
                 .fillMaxWidth()
-                .height(68.dp)
-        )
+                .padding(horizontal = 16.dp, vertical = 14.dp)
+        ) {
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    text = "Qplayer Android Native",
+                    color = LibraryColors.TextPrimary,
+                    fontSize = 16.sp,
+                    fontWeight = FontWeight.Bold
+                )
+                Spacer(Modifier.height(4.dp))
+                Text(
+                    text = "当前版本 $currentVersionTag",
+                    color = LibraryColors.TextPrimary.copy(alpha = 0.88f),
+                    fontSize = 13.5.sp,
+                    fontWeight = FontWeight.Medium
+                )
+                Spacer(Modifier.height(3.dp))
+                Text(
+                    text = "仓库 ${UpdateService.REPO_URL}",
+                    color = LibraryColors.TextSecondary,
+                    fontSize = 12.sp,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
+            Spacer(Modifier.width(14.dp))
+            SettingsActionPill(
+                label = if (checkingUpdate) "检查中…" else "检查更新",
+                onClick = { if (!checkingUpdate) onCheckUpdate() },
+                emphasized = true,
+                icon = Icons.Rounded.SystemUpdate,
+                modifier = Modifier.focusRequester(firstFocus)
+            )
+        }
+
+        val status = if (checkingUpdate) "正在检查 GitHub 最新版本…" else updateCheckMessage
+        if (status.isNotBlank()) {
+            SettingsHairlineDivider()
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 16.dp, vertical = 10.dp)
+            ) {
+                Text(
+                    text = status,
+                    color = when {
+                        checkingUpdate -> LibraryColors.TextSecondary
+                        updateCheckFailed -> LibraryColors.Danger
+                        else -> LibraryColors.TextPrimary.copy(alpha = 0.88f)
+                    },
+                    fontSize = 12.5.sp,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
+        }
     }
 
     Spacer(Modifier.height(18.dp))
@@ -1252,7 +1310,7 @@ private fun SettingsAboutCategory(
             SettingsInfoRow("运行要求", "免 Root · 仅本机存储")
             Spacer(Modifier.height(8.dp))
             Text(
-                text = "Qplayer Android Native v${BuildConfig.VERSION_NAME} · 智能意图归类 v3 + Jetpack Compose + Media3 硬解 · 免 Root",
+                text = "Qplayer Android Native $currentVersionTag · 智能意图归类 v3 + Jetpack Compose + Media3 硬解 · 免 Root",
                 color = LibraryColors.TextTertiary,
                 fontSize = 11.5.sp
             )

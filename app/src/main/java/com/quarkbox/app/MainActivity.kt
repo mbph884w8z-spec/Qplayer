@@ -113,6 +113,8 @@ import com.quarkbox.app.data.MetadataService
 import com.quarkbox.app.data.Source
 import com.quarkbox.app.data.SourceRepository
 import com.quarkbox.app.data.SourceType
+import com.quarkbox.app.data.UpdateCheckResult
+import com.quarkbox.app.data.UpdateDownloadException
 import com.quarkbox.app.data.UpdateDownloadProgress
 import com.quarkbox.app.data.UpdateService
 import com.quarkbox.app.data.parseEmbyRecordId
@@ -160,11 +162,13 @@ private enum class AppTab(val label: String, val icon: ImageVector) {
 
 class MainActivity : ComponentActivity() {
     private var debugScreenState by mutableStateOf<String?>(null)
+    private var debugUpdateApiUrlState by mutableStateOf<String?>(null)
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         if (BuildConfig.DEBUG) {
             debugScreenState = intent?.getStringExtra("debug_screen")
+            debugUpdateApiUrlState = intent?.getStringExtra("debug_update_api_url")
         }
         enableEdgeToEdge(
             statusBarStyle = SystemBarStyle.dark(android.graphics.Color.TRANSPARENT),
@@ -172,6 +176,7 @@ class MainActivity : ComponentActivity() {
         )
         setContent {
             val dbg = if (BuildConfig.DEBUG) debugScreenState else null
+            val dbgUpdateApi = if (BuildConfig.DEBUG) debugUpdateApiUrlState else null
             when (dbg) {
                 "library_step1_logos" -> com.quarkbox.app.ui.library.LibraryStep1LogosShowcase()
                 "library_step1_showcase" -> {
@@ -194,7 +199,7 @@ class MainActivity : ComponentActivity() {
                 }
                 "library_step2_empty" -> com.quarkbox.app.ui.screens.LibraryStep2EmptyShowcase()
                 "home_source_capsule_showcase" -> HomeSourceCapsuleShowcase()
-                else -> QuarkBoxRootApp()
+                else -> QuarkBoxRootApp(debugUpdateApiUrl = dbgUpdateApi)
             }
         }
     }
@@ -203,7 +208,12 @@ class MainActivity : ComponentActivity() {
         super.onNewIntent(intent)
         setIntent(intent)
         if (BuildConfig.DEBUG) {
-            debugScreenState = intent.getStringExtra("debug_screen")
+            if (intent.hasExtra("debug_screen")) {
+                debugScreenState = intent.getStringExtra("debug_screen")
+            }
+            if (intent.hasExtra("debug_update_api_url")) {
+                debugUpdateApiUrlState = intent.getStringExtra("debug_update_api_url")
+            }
         }
     }
 }
@@ -217,7 +227,7 @@ private fun QuarkBoxApp.libraryOrBackdropModel(): Any? {
 
 @OptIn(androidx.compose.ui.ExperimentalComposeUiApi::class)
 @Composable
-private fun QuarkBoxRootApp() {
+private fun QuarkBoxRootApp(debugUpdateApiUrl: String? = null) {
     val app = QuarkBoxApp.instance
     val store = app.store
     val quark = app.quarkClient
@@ -312,20 +322,41 @@ private fun QuarkBoxRootApp() {
         updateCheckFailed = false
         scope.launch {
             try {
-                val info = UpdateService.checkForUpdate()
-                if (info.hasUpdate) {
-                    updateError = ""
-                    updateProgress = null
-                    updateNeedPerm = false
-                    downloadedApk = null
-                    updateInfo = info
-                    updateCheckMessage = "发现新版本 v${info.latestVersion}"
-                } else {
-                    updateCheckMessage = "已是最新版本 v${BuildConfig.VERSION_NAME}"
+                val apiUrl = debugUpdateApiUrl
+                    ?.takeIf { BuildConfig.DEBUG && it.isNotBlank() }
+                    ?: UpdateService.LATEST_API_URL
+                when (val result = UpdateService.checkForUpdate(apiUrl = apiUrl)) {
+                    is UpdateCheckResult.UpdateAvailable -> {
+                        updateError = ""
+                        updateProgress = null
+                        updateNeedPerm = false
+                        downloadedApk = null
+                        updateInfo = result.info
+                        updateCheckMessage = "发现新版本 ${result.info.latestDisplayVersion}"
+                        updateCheckFailed = false
+                    }
+                    is UpdateCheckResult.UpToDate -> {
+                        updateCheckMessage = result.message
+                        updateCheckFailed = false
+                    }
+                    is UpdateCheckResult.NoRelease -> {
+                        updateCheckMessage = result.message
+                        updateCheckFailed = false
+                    }
+                    is UpdateCheckResult.NoApkAsset -> {
+                        updateCheckMessage = result.message
+                        updateCheckFailed = true
+                    }
+                    is UpdateCheckResult.NetworkError -> {
+                        updateCheckMessage = result.message
+                        updateCheckFailed = true
+                    }
                 }
-            } catch (e: Exception) {
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
+            } catch (_: Throwable) {
                 updateCheckFailed = true
-                updateCheckMessage = "检查失败：${e.message ?: "请检查网络"}"
+                updateCheckMessage = "检查更新失败，请检查网络连接后重试"
             } finally {
                 checkingUpdate = false
             }
@@ -339,7 +370,7 @@ private fun QuarkBoxRootApp() {
         } else {
             updateNeedPerm = false
             runCatching { UpdateService.launchApkInstaller(context, apk) }
-                .onFailure { updateError = "无法调起系统安装器：${it.message}" }
+                .onFailure { updateError = "无法调起系统安装器，请检查系统安装权限后重试" }
         }
     }
 
@@ -1147,17 +1178,24 @@ private fun QuarkBoxRootApp() {
                     updateDownloading = true
                     updateError = ""
                     updateNeedPerm = false
+                    downloadedApk = null
                     downloadJob = scope.launch {
                         try {
-                            val apk = UpdateService.downloadAndVerifyApk(context, activeUpdate) { prog ->
+                            val apk = UpdateService.downloadApk(context, activeUpdate) { prog ->
                                 updateProgress = prog
                             }
                             downloadedApk = apk
                             updateDownloading = false
                             installApkIfPermitted(apk)
-                        } catch (e: Exception) {
+                        } catch (_: kotlinx.coroutines.CancellationException) {
                             updateDownloading = false
-                            updateError = e.message ?: "下载失败"
+                            updateProgress = null
+                        } catch (e: UpdateDownloadException) {
+                            updateDownloading = false
+                            updateError = e.message ?: "下载安装包失败，请重试"
+                        } catch (_: Throwable) {
+                            updateDownloading = false
+                            updateError = "下载安装包失败，请检查网络连接后重试"
                         }
                     }
                 },
@@ -1167,14 +1205,18 @@ private fun QuarkBoxRootApp() {
                 onOpenPermissionSettings = {
                     UpdateService.openInstallPermissionSettings(context)
                 },
-                onOpenReleasePage = {
-                    UpdateService.openReleasePage(context, activeUpdate.htmlUrl)
-                },
                 onDismiss = {
+                    val wasDownloading = updateDownloading
                     downloadJob?.cancel()
                     downloadJob = null
                     updateDownloading = false
+                    updateProgress = null
+                    updateError = ""
                     updateInfo = null
+                    if (wasDownloading) {
+                        updateCheckMessage = "已取消下载"
+                        updateCheckFailed = false
+                    }
                 }
             )
         }

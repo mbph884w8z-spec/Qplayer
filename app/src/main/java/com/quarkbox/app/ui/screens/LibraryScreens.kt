@@ -142,6 +142,8 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.window.DialogProperties
 import coil.compose.AsyncImage
 import coil.compose.SubcomposeAsyncImage
 import coil.request.ImageRequest
@@ -2514,167 +2516,305 @@ fun AppUpdateDialog(
     onStartDownload: () -> Unit,
     onInstallDownloaded: () -> Unit,
     onOpenPermissionSettings: () -> Unit,
-    onOpenReleasePage: () -> Unit,
     onDismiss: () -> Unit
 ) {
-    AlertDialog(
-        onDismissRequest = { if (!downloading) onDismiss() },
-        containerColor = Color.Black.copy(alpha = 0.62f),   // 3.8 玻璃化近似：半透明深色
-        titleContentColor = ObsidianColors.TextPrimary,
-        textContentColor = ObsidianColors.TextSecondary,
-        title = {
-            Column {
-                Text(
-                    text = "发现新版本，是否更新？",
-                    color = ObsidianColors.TextPrimary,
-                    style = MaterialTheme.typography.titleLarge,
-                    fontWeight = FontWeight.Bold
-                )
-                Spacer(Modifier.height(6.dp))
-                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Surface(
-                        shape = RoundedCornerShape(999.dp),
-                        color = Color.White.copy(alpha = 0.12f),
-                        border = BorderStroke(1.dp, Color.White.copy(alpha = 0.30f))
-                    ) {
-                        Text(
-                            text = "v${info.currentVersion} → v${info.latestVersion}",
-                            color = Color.White.copy(alpha = 0.90f),
-                            style = MaterialTheme.typography.labelMedium,
-                            fontWeight = FontWeight.Bold,
-                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 3.dp)
-                        )
-                    }
-                    if (info.assetSize > 0L) {
-                        Text(
-                            text = formatFileSize(info.assetSize),
-                            color = ObsidianColors.TextMuted,
-                            style = MaterialTheme.typography.labelMedium
-                        )
-                    }
-                }
-            }
-        },
-        text = {
-            Column(modifier = Modifier.fillMaxWidth()) {
-                Surface(
-                    shape = RoundedCornerShape(10.dp),
-                    color = ObsidianColors.Bg,
-                    border = BorderStroke(1.dp, ObsidianColors.BorderSubtle),
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .height(180.dp)
-                ) {
-                    val notesScroll = rememberScrollState()
-                    Text(
-                        text = info.releaseNotes.ifBlank { "本次更新包含功能升级与体验优化，建议更新到最新版本。" },
-                        color = ObsidianColors.TextSecondary,
-                        style = MaterialTheme.typography.bodySmall,
-                        modifier = Modifier
-                            .verticalScroll(notesScroll)
-                            .padding(12.dp)
-                    )
-                }
+    val primaryFocus = remember { FocusRequester() }
+    val cancelFocus = remember { FocusRequester() }
 
-                if (downloading && progress != null) {
-                    Spacer(Modifier.height(12.dp))
-                    val sizeText = if (progress.totalBytes > 0L) {
-                        " (${formatFileSize(progress.bytesReceived)} / ${formatFileSize(progress.totalBytes)})"
-                    } else ""
+    LaunchedEffect(downloading, downloadedReady, needInstallPermission) {
+        val target = if (downloading) cancelFocus else primaryFocus
+        repeat(6) {
+            kotlinx.coroutines.delay(50L)
+            if (runCatching { target.requestFocus() }.isSuccess) return@LaunchedEffect
+        }
+    }
+
+    Dialog(
+        onDismissRequest = onDismiss,
+        properties = DialogProperties(usePlatformDefaultWidth = false)
+    ) {
+        com.quarkbox.app.ui.library.LibraryTheme {
+            val metrics = com.quarkbox.app.ui.library.LibraryTheme.metrics
+            val cardShape = RoundedCornerShape(metrics.menuRadius)
+            Box(
+                contentAlignment = Alignment.Center,
+                modifier = Modifier
+                    .fillMaxSize()
+                    .background(com.quarkbox.app.ui.library.LibraryColors.Scrim)
+                    .padding(horizontal = 32.dp, vertical = 24.dp)
+            ) {
+                Column(
+                    modifier = Modifier
+                        .widthIn(max = 540.dp)
+                        .fillMaxWidth()
+                        .clip(cardShape)
+                        .background(com.quarkbox.app.ui.library.LibraryColors.SurfaceElevated, cardShape)
+                        .border(1.dp, com.quarkbox.app.ui.library.LibraryColors.Hairline, cardShape)
+                        .padding(24.dp)
+                ) {
                     Text(
-                        text = "${progress.stage}$sizeText",
-                        color = Color.White.copy(alpha = 0.85f),
-                        style = MaterialTheme.typography.labelMedium,
-                        maxLines = 2,
-                        overflow = TextOverflow.Ellipsis
+                        text = "发现新版本",
+                        color = com.quarkbox.app.ui.library.LibraryColors.TextPrimary,
+                        fontSize = 20.sp,
+                        fontWeight = FontWeight.Bold
+                    )
+                    Spacer(Modifier.height(8.dp))
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(50))
+                                .background(Color.White.copy(alpha = 0.14f))
+                                .border(1.dp, Color.White.copy(alpha = 0.24f), RoundedCornerShape(50))
+                                .padding(horizontal = 10.dp, vertical = 4.dp)
+                        ) {
+                            Text(
+                                text = "${info.currentDisplayVersion} → ${info.latestDisplayVersion}",
+                                color = com.quarkbox.app.ui.library.LibraryColors.TextPrimary,
+                                fontSize = 12.5.sp,
+                                fontWeight = FontWeight.SemiBold
+                            )
+                        }
+                        if (info.assetSize > 0L) {
+                            Text(
+                                text = formatFileSize(info.assetSize),
+                                color = com.quarkbox.app.ui.library.LibraryColors.TextSecondary,
+                                fontSize = 12.5.sp
+                            )
+                        }
+                    }
+                    if (info.assetName.isNotBlank()) {
+                        Spacer(Modifier.height(4.dp))
+                        Text(
+                            text = "安装包：${info.assetName}",
+                            color = com.quarkbox.app.ui.library.LibraryColors.TextTertiary,
+                            fontSize = 12.sp,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+
+                    Spacer(Modifier.height(14.dp))
+                    Text(
+                        text = "更新说明",
+                        color = com.quarkbox.app.ui.library.LibraryColors.TextSecondary,
+                        fontSize = 12.5.sp,
+                        fontWeight = FontWeight.SemiBold
                     )
                     Spacer(Modifier.height(6.dp))
-                    LinearProgressIndicator(
-                        progress = { progress.percent.coerceIn(0f, 1f) },
-                        color = Color.White,
-                        trackColor = Color.White.copy(alpha = 0.15f),
+                    Box(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .height(6.dp)
-                            .clip(RoundedCornerShape(3.dp))
-                    )
-                }
+                            .height(164.dp)
+                            .clip(RoundedCornerShape(12.dp))
+                            .background(Color.White.copy(alpha = 0.05f))
+                            .border(1.dp, com.quarkbox.app.ui.library.LibraryColors.Hairline, RoundedCornerShape(12.dp))
+                    ) {
+                        val notesScroll = rememberScrollState()
+                        Text(
+                            text = info.releaseNotes.ifBlank { "本次更新包含功能升级与体验优化，建议更新到最新版本。" },
+                            color = com.quarkbox.app.ui.library.LibraryColors.TextPrimary.copy(alpha = 0.88f),
+                            fontSize = 13.sp,
+                            lineHeight = 20.sp,
+                            modifier = Modifier
+                                .verticalScroll(notesScroll)
+                                .padding(14.dp)
+                        )
+                    }
 
-                if (needInstallPermission && downloadedReady) {
-                    Spacer(Modifier.height(10.dp))
-                    Text(
-                        text = "安装包已下载并校验通过！请先允许本应用「安装未知应用」，授权后点击「立即安装」即可覆盖升级。",
-                        color = Color.White.copy(alpha = 0.85f),
-                        style = MaterialTheme.typography.bodySmall
-                    )
-                }
-
-                if (errorMsg.isNotBlank()) {
-                    Spacer(Modifier.height(10.dp))
-                    Text(
-                        text = errorMsg,
-                        color = ObsidianColors.Error,
-                        style = MaterialTheme.typography.bodySmall
-                    )
-                }
-            }
-        },
-        confirmButton = {
-            when {
-                needInstallPermission && downloadedReady -> {
-                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        OutlinedButton(
-                            onClick = onOpenPermissionSettings,
-                            border = BorderStroke(1.dp, Color.White.copy(alpha = 0.30f))
-                        ) {
-                            Text("去授权", color = Color.White.copy(alpha = 0.90f))
+                    if (downloading) {
+                        val prog = progress ?: UpdateDownloadProgress("正在准备下载…")
+                        val pctInt = (prog.percent.coerceIn(0f, 1f) * 100f).toInt()
+                        val sizeText = if (prog.totalBytes > 0L) {
+                            "${formatFileSize(prog.bytesReceived)} / ${formatFileSize(prog.totalBytes)} · $pctInt%"
+                        } else if (prog.bytesReceived > 0L) {
+                            formatFileSize(prog.bytesReceived)
+                        } else {
+                            ""
                         }
-                        Button(
-                            onClick = onInstallDownloaded,
-                            colors = ButtonDefaults.buttonColors(
-                                containerColor = Color.White,
-                                contentColor = Color(0xFF12151C)
+                        Spacer(Modifier.height(14.dp))
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Text(
+                                text = prog.stage,
+                                color = com.quarkbox.app.ui.library.LibraryColors.TextPrimary.copy(alpha = 0.90f),
+                                fontSize = 12.5.sp,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.weight(1f)
                             )
-                        ) {
-                            Text("立即安装", fontWeight = FontWeight.Bold)
+                            if (sizeText.isNotBlank()) {
+                                Spacer(Modifier.width(10.dp))
+                                Text(
+                                    text = sizeText,
+                                    color = com.quarkbox.app.ui.library.LibraryColors.TextSecondary,
+                                    fontSize = 12.sp
+                                )
+                            }
+                        }
+                        Spacer(Modifier.height(8.dp))
+                        if (prog.totalBytes > 0L) {
+                            LinearProgressIndicator(
+                                progress = { prog.percent.coerceIn(0f, 1f) },
+                                color = Color.White,
+                                trackColor = Color.White.copy(alpha = 0.16f),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .height(6.dp)
+                                    .clip(RoundedCornerShape(3.dp))
+                            )
+                        } else {
+                            LinearProgressIndicator(
+                                color = Color.White,
+                                trackColor = Color.White.copy(alpha = 0.16f),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .height(6.dp)
+                                    .clip(RoundedCornerShape(3.dp))
+                            )
                         }
                     }
-                }
-                downloadedReady && !downloading -> {
-                    Button(
-                        onClick = onInstallDownloaded,
-                        colors = ButtonDefaults.buttonColors(
-                            containerColor = Color.White,
-                            contentColor = Color(0xFF12151C)
+
+                    if (needInstallPermission && downloadedReady) {
+                        Spacer(Modifier.height(12.dp))
+                        Text(
+                            text = "安装包已下载完成。请先开启「安装未知应用」权限，授权后点击「立即安装」由系统安装器完成校验并更新。",
+                            color = com.quarkbox.app.ui.library.LibraryColors.TextPrimary.copy(alpha = 0.88f),
+                            fontSize = 12.5.sp,
+                            lineHeight = 18.sp
                         )
-                    ) {
-                        Text("立即安装", fontWeight = FontWeight.Bold)
-                    }
-                }
-                else -> {
-                    Button(
-                        enabled = !downloading,
-                        onClick = onStartDownload,
-                        colors = ButtonDefaults.buttonColors(
-                            containerColor = Color.White,
-                            contentColor = Color(0xFF12151C)
+                    } else if (downloadedReady && !downloading && errorMsg.isBlank()) {
+                        Spacer(Modifier.height(12.dp))
+                        Text(
+                            text = "安装包已下载完成，正在调起系统安装器…",
+                            color = com.quarkbox.app.ui.library.LibraryColors.TextSecondary,
+                            fontSize = 12.5.sp
                         )
-                    ) {
-                        Text(if (downloading) "正在下载…" else "立即更新", fontWeight = FontWeight.Bold)
                     }
-                }
-            }
-        },
-        dismissButton = {
-            Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                TextButton(enabled = !downloading, onClick = onOpenReleasePage) {
-                    Text("发布页", color = ObsidianColors.TextSecondary)
-                }
-                TextButton(onClick = onDismiss) {
-                    Text(if (downloading) "取消下载" else "暂不更新", color = ObsidianColors.TextSecondary)
+
+                    if (errorMsg.isNotBlank()) {
+                        Spacer(Modifier.height(12.dp))
+                        Text(
+                            text = errorMsg,
+                            color = com.quarkbox.app.ui.library.LibraryColors.Danger,
+                            fontSize = 12.5.sp,
+                            lineHeight = 18.sp
+                        )
+                    }
+
+                    Spacer(Modifier.height(20.dp))
+                    Row(
+                        horizontalArrangement = Arrangement.spacedBy(10.dp, Alignment.End),
+                        verticalAlignment = Alignment.CenterVertically,
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        when {
+                            downloading -> {
+                                UpdateDialogPill(
+                                    label = "取消下载",
+                                    emphasized = true,
+                                    onClick = onDismiss,
+                                    modifier = Modifier.focusRequester(cancelFocus)
+                                )
+                            }
+                            needInstallPermission && downloadedReady -> {
+                                UpdateDialogPill(
+                                    label = "暂不安装",
+                                    emphasized = false,
+                                    onClick = onDismiss
+                                )
+                                UpdateDialogPill(
+                                    label = "去授权",
+                                    emphasized = false,
+                                    onClick = onOpenPermissionSettings
+                                )
+                                UpdateDialogPill(
+                                    label = "立即安装",
+                                    emphasized = true,
+                                    onClick = onInstallDownloaded,
+                                    modifier = Modifier.focusRequester(primaryFocus)
+                                )
+                            }
+                            downloadedReady -> {
+                                UpdateDialogPill(
+                                    label = "关闭",
+                                    emphasized = false,
+                                    onClick = onDismiss
+                                )
+                                UpdateDialogPill(
+                                    label = "立即安装",
+                                    emphasized = true,
+                                    onClick = onInstallDownloaded,
+                                    modifier = Modifier.focusRequester(primaryFocus)
+                                )
+                            }
+                            else -> {
+                                UpdateDialogPill(
+                                    label = "暂不更新",
+                                    emphasized = false,
+                                    onClick = onDismiss
+                                )
+                                UpdateDialogPill(
+                                    label = if (errorMsg.isNotBlank()) "重试下载" else "立即更新",
+                                    emphasized = true,
+                                    onClick = onStartDownload,
+                                    modifier = Modifier.focusRequester(primaryFocus)
+                                )
+                            }
+                        }
+                    }
                 }
             }
         }
-    )
+    }
+}
+
+@Composable
+private fun UpdateDialogPill(
+    label: String,
+    emphasized: Boolean,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val interaction = remember { MutableInteractionSource() }
+    var focused by remember { mutableStateOf(false) }
+    val shape = RoundedCornerShape(50)
+    val bg = when {
+        focused -> Color.White
+        emphasized -> Color.White.copy(alpha = 0.20f)
+        else -> Color.White.copy(alpha = 0.08f)
+    }
+    val fg = when {
+        focused -> Color(0xFF12151C)
+        else -> com.quarkbox.app.ui.library.LibraryColors.TextPrimary
+    }
+    val borderColor = when {
+        focused -> Color.Transparent
+        emphasized -> Color.White.copy(alpha = 0.28f)
+        else -> com.quarkbox.app.ui.library.LibraryColors.Hairline
+    }
+    Box(
+        contentAlignment = Alignment.Center,
+        modifier = modifier
+            .height(38.dp)
+            .clip(shape)
+            .background(bg)
+            .border(1.dp, borderColor, shape)
+            .onFocusChanged { focused = it.isFocused }
+            .clickable(interactionSource = interaction, indication = null, onClick = onClick)
+            .padding(horizontal = 18.dp)
+    ) {
+        Text(
+            text = label,
+            color = fg,
+            fontSize = 13.5.sp,
+            fontWeight = if (focused || emphasized) FontWeight.SemiBold else FontWeight.Medium,
+            maxLines = 1
+        )
+    }
 }
 
