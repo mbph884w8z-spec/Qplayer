@@ -1,0 +1,46 @@
+# Gradle / build output
+.gradle/
+build/
+.kotlin/
+
+# Local machine configuration
+local.properties
+.idea/
+*.iml
+
+# Build artifacts (archived outside the repo instead)
+*.apk
+*.aab
+*.ap_
+*.dex
+
+# Signing material - never commit
+*.jks
+*.keystore
+*.p12
+keystore.properties
+
+# OS / editor
+.DS_Store
+Thumbs.db
+
+# Dependencies / generic build outputs
+node_modules/
+dist/
+
+# Secrets & env files - never commit
+.env
+.env.*
+*.env
+
+# Logs & temp files
+*.log
+logs/
+*.tmp
+*.bak
+*.swp
+*~
+
+# Local development notes & evidence screenshots (kept locally only)
+project-memory/
+tv_shots/

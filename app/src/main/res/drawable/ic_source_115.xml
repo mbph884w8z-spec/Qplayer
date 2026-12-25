@@ -1,0 +1,136 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:aapt="http://schemas.android.com/aapt"
+    android:width="48dp"
+    android:height="48dp"
+    android:viewportWidth="96"
+    android:viewportHeight="96">
+
+    <!-- 115 网盘官方风格完整「115」几何字标（蓝色多段渐变，透明底，居中留白） -->
+    <!-- First "1" (left: x 8..22, y 22..74, sleek slanted top serif + vertical pillar) -->
+    <path
+        android:pathData="M15,22
+            L21.5,22
+            C22.9,22 24,23.1 24,24.5
+            L24,70.5
+            C24,72.4 22.4,74 20.5,74
+            L16,74
+            C14.1,74 12.5,72.4 12.5,70.5
+            L12.5,34.5
+            L8.5,37.2
+            C7.1,38.1 5.2,37.6 4.5,36.1
+            C3.9,34.8 4.4,33.2 5.6,32.3
+            L13.2,23.2
+            C13.7,22.5 14.3,22 15,22
+            Z">
+        <aapt:attr name="android:fillColor">
+            <gradient
+                android:endX="24"
+                android:endY="74"
+                android:startX="8"
+                android:startY="22"
+                android:type="linear">
+                <item android:color="#FF59D6FF" android:offset="0.0" />
+                <item android:color="#FF1E8FFF" android:offset="0.55" />
+                <item android:color="#FF1158E6" android:offset="1.0" />
+            </gradient>
+        </aapt:attr>
+    </path>
+
+    <!-- Second "1" (middle: x 30..46, y 22..74) -->
+    <path
+        android:pathData="M36.5,22
+            L43,22
+            C44.4,22 45.5,23.1 45.5,24.5
+            L45.5,70.5
+            C45.5,72.4 43.9,74 42,74
+            L37.5,74
+            C35.6,74 34,72.4 34,70.5
+            L34,34.5
+            L30,37.2
+            C28.6,38.1 26.7,37.6 26,36.1
+            C25.4,34.8 25.9,33.2 27.1,32.3
+            L34.7,23.2
+            C35.2,22.5 35.8,22 36.5,22
+            Z">
+        <aapt:attr name="android:fillColor">
+            <gradient
+                android:endX="46"
+                android:endY="74"
+                android:startX="30"
+                android:startY="22"
+                android:type="linear">
+                <item android:color="#FF59D6FF" android:offset="0.0" />
+                <item android:color="#FF1E8FFF" android:offset="0.55" />
+                <item android:color="#FF1158E6" android:offset="1.0" />
+            </gradient>
+        </aapt:attr>
+    </path>
+
+    <!-- Rounded geometric "5" (right: x 52..91, y 22..74, matching height & stroke weight) -->
+    <!-- Top bar + left stem + lower bowl as one crisp continuous silhouette -->
+    <path
+        android:pathData="M56.5,22
+            L85,22
+            C87.8,22 90,24.2 90,27
+            C90,29.8 87.8,32 85,32
+            L63.5,32
+            L62.6,41.6
+            C65.2,40.4 68.3,39.7 71.7,39.7
+            C82.9,39.7 91,47 91,56.8
+            C91,67.2 82.4,74.5 70.6,74.5
+            C61.2,74.5 54,70.2 51.8,64
+            C50.9,61.6 52.3,59 54.8,58.4
+            C57.1,57.8 59.5,59 60.6,61.1
+            C62.3,64.2 65.8,65.8 70.4,65.8
+            C76.7,65.8 80.7,62.3 80.7,57
+            C80.7,51.8 76.6,48.4 70.2,48.4
+            C66.2,48.4 63,49.8 60.6,51.9
+            C59.1,53.2 56.9,53.4 55.2,52.4
+            C53.5,51.4 52.6,49.4 52.9,47.4
+            L55.2,26.2
+            C55.5,23.8 57.5,22 59.9,22
+            Z">
+        <aapt:attr name="android:fillColor">
+            <gradient
+                android:endX="91"
+                android:endY="74"
+                android:startX="52"
+                android:startY="22"
+                android:type="linear">
+                <item android:color="#FF59D6FF" android:offset="0.0" />
+                <item android:color="#FF1E8FFF" android:offset="0.5" />
+                <item android:color="#FF1158E6" android:offset="1.0" />
+            </gradient>
+        </aapt:attr>
+    </path>
+
+    <!-- Subtle top glossy ribbon highlight across the "115" tops -->
+    <path
+        android:fillColor="#3AFFFFFF"
+        android:pathData="M59,24.2 L84.5,24.2 C85.8,24.2 87,25 87.4,26.1 C86.3,25.5 85.1,25.3 83.8,25.3 L59.6,25.3 C58.3,25.3 57.3,26 56.8,27 C57,25.4 57.9,24.2 59,24.2 Z" />
+    <path
+        android:fillColor="#33FFFFFF"
+        android:pathData="M15.4,23.8 L21,23.8 C21.8,23.8 22.4,24.2 22.7,24.8 C21.9,24.5 21.1,24.4 20.2,24.4 L15.7,24.4 C14.6,24.4 13.7,25.1 13.1,26 Z" />
+    <path
+        android:fillColor="#33FFFFFF"
+        android:pathData="M36.9,23.8 L42.5,23.8 C43.3,23.8 43.9,24.2 44.2,24.8 C43.4,24.5 42.6,24.4 41.7,24.4 L37.2,24.4 C36.1,24.4 35.2,25.1 34.6,26 Z" />
+
+    <!-- Subtle pill underline accent uniting the three digits into a cohesive brand mark -->
+    <path
+        android:pathData="M12,80 L84,80 C85.7,80 87,81.3 87,83 C87,84.7 85.7,86 84,86 L12,86 C10.3,86 9,84.7 9,83 C9,81.3 10.3,80 12,80 Z">
+        <aapt:attr name="android:fillColor">
+            <gradient
+                android:endX="87"
+                android:endY="83"
+                android:startX="9"
+                android:startY="83"
+                android:type="linear">
+                <item android:color="#FF1258E6" android:offset="0.0" />
+                <item android:color="#FF208EFF" android:offset="0.5" />
+                <item android:color="#FF56D4FF" android:offset="1.0" />
+            </gradient>
+        </aapt:attr>
+    </path>
+
+</vector>

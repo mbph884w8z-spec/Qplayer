@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Qplayer</string>
+    <!-- 应用图标十二款中文名（黑底 / 白底同名款以「白底」行区分） -->
+    <string name="icon_gold">香槟金</string>
+    <string name="icon_ocean">深海蓝绿</string>
+    <string name="icon_red">红宝石</string>
+    <string name="icon_graphite">石墨青灰</string>
+    <string name="icon_violet">紫色</string>
+    <string name="icon_amber">琥珀</string>
+    <string name="icon_mint">薄荷绿</string>
+    <string name="icon_yellow">明黄</string>
+</resources>

@@ -1,0 +1,53 @@
+Third-Party Notice — Upstream QuarkBox
+======================================
+
+The following files in this repository are adapted from or draw architectural
+inspiration from the upstream QuarkBox repository:
+
+- Repository: https://github.com/hongyanmo/QuarkBox
+- License: MIT License
+
+1. `app/src/main/java/com/quarkbox/app/data/LocalStreamProxy.kt`
+   - Upstream Commit: 4c600cc (Android v2.2.1, 2026-12-21)
+   - Upstream File: android-native/app/src/main/java/com/quarkbox/app/data/LocalStreamProxy.kt
+   - Local adaptations:
+     1. Omitted `ExternalPlayerLauncher` (not used here).
+     2. Fixed `diskAvailable` flag update so a failed HTTP fetch (`data == null`) does
+        not mark the disk cache pool unavailable.
+     3. Replaced the 1.2s reset throughput window with `RollingRateMeter` (true 5-second
+        sliding window average) and added `currentSpeedMbps` / `resetActiveSpeedWindow()` /
+        `isProxyUrl()` helpers.
+     4. Set `activeConcurrency` directly to `MIN_CONCURRENCY` (2) on HTTP 429/503 throttling.
+     5. Added internal test hooks for deterministic JVM unit testing (production defaults unchanged).
+
+2. `app/src/main/java/com/quarkbox/app/player/SubtitleArbitrator.kt`
+   - Architectural inspiration: four-tier single-subtitle priority arbitration and
+     online subtitle timeline duration mismatch validation (v73).
+   - Clean-room pure-Kotlin implementation tailored to this repository's Media3
+     player, AssrtSubtitleService, persistent manual selection memory, and existing
+     bilingual subtitle styling pipeline (hard-subtitle OCR intentionally omitted).
+
+Original Upstream License Text
+------------------------------
+
+MIT License
+
+Copyright (c) 2026 Kaora (hongyanmo)
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.

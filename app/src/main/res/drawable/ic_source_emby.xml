@@ -1,0 +1,17 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="48dp"
+    android:height="48dp"
+    android:viewportWidth="96"
+    android:viewportHeight="96">
+
+    <!-- Emby brand rounded diamond/badge (#52B54B) with white play triangle -->
+    <path
+        android:fillColor="#FF52B54B"
+        android:pathData="M48,10 C51.2,10 54.3,11.3 56.6,13.6 L82.4,39.4 C87.1,44.1 87.1,51.9 82.4,56.6 L56.6,82.4 C51.9,87.1 44.1,87.1 39.4,82.4 L13.6,56.6 C8.9,51.9 8.9,44.1 13.6,39.4 L39.4,13.6 C41.7,11.3 44.8,10 48,10 Z" />
+
+    <path
+        android:fillColor="#FFFFFFFF"
+        android:pathData="M39,31.5 C39,29.8 40.9,28.8 42.3,29.7 L67.2,46.2 C68.5,47.0 68.5,49.0 67.2,49.8 L42.3,66.3 C40.9,67.2 39,66.2 39,64.5 Z" />
+
+</vector>
