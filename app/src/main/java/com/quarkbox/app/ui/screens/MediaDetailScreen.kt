@@ -720,21 +720,25 @@ private fun PlayPrimaryButton(
         animationSpec = tween(durationMillis = 150),
         label = "playBtnContent"
     )
-    val fullProgressFillColor by animateColorAsState(
-        targetValue = if (focused) Color(0xFFC9CED8) else Color.White.copy(alpha = 0.14f),
+    val progressFillColor by animateColorAsState(
+        targetValue = if (focused) Color(0xFFC9CED8) else Color.White.copy(alpha = 0.85f),
         animationSpec = tween(durationMillis = 150),
-        label = "playBtnFullProgress"
-    )
-    val bottomProgressFillColor by animateColorAsState(
-        targetValue = if (focused) Color.Transparent else Color.White.copy(alpha = 0.85f),
-        animationSpec = tween(durationMillis = 150),
-        label = "playBtnBottomProgress"
+        label = "playBtnProgress"
     )
     val borderColor by animateColorAsState(
         targetValue = if (focused) Color.White else Color.White.copy(alpha = 0.16f),
         animationSpec = tween(durationMillis = 150),
         label = "playBtnBorder"
     )
+    val unfocusedTextShadow = if (!focused && resume != null && progressFraction > 0f) {
+        androidx.compose.ui.graphics.Shadow(
+            color = Color.Black.copy(alpha = 0.50f),
+            offset = Offset(0f, 1f),
+            blurRadius = 4f
+        )
+    } else {
+        null
+    }
 
     val shape = RoundedCornerShape(50)
     val focusMod = if (focusRequester != null) Modifier.focusRequester(focusRequester) else Modifier
@@ -766,25 +770,16 @@ private fun PlayPrimaryButton(
             }
             .clickable(interactionSource = interaction, indication = null, onClick = onClick)
     ) {
-        // 看过一部分：按真实已播比例从左向右填充（聚焦态浅灰满高；未聚焦态柔光底 + 底部 85% 白色进度条，保障白字高对比且不与聚焦白底混淆）
+        // 看过一部分：键内整块进度填充从左向右按真实已播比例铺满（聚焦态浅灰、未聚焦态白色 85% 同形整块填充）
         if (resume != null && progressFraction > 0f) {
             Box(
                 modifier = Modifier
                     .matchParentSize()
                     .drawBehind {
-                        val fillW = size.width * progressFraction
                         drawRect(
-                            color = fullProgressFillColor,
-                            size = Size(fillW, size.height)
+                            color = progressFillColor,
+                            size = Size(size.width * progressFraction, size.height)
                         )
-                        if (bottomProgressFillColor.alpha > 0.01f) {
-                            val barH = 4.dp.toPx()
-                            drawRect(
-                                color = bottomProgressFillColor,
-                                topLeft = Offset(0f, size.height - barH),
-                                size = Size(fillW, barH)
-                            )
-                        }
                     }
             )
         }
@@ -817,9 +812,12 @@ private fun PlayPrimaryButton(
                             append(" · 剩余 $remainingMinutes 分钟")
                         }
                     },
-                    color = contentColor,
-                    fontWeight = FontWeight.Bold,
-                    fontSize = 14.sp,
+                    style = TextStyle(
+                        color = contentColor,
+                        fontWeight = FontWeight.Bold,
+                        fontSize = 14.sp,
+                        shadow = unfocusedTextShadow
+                    ),
                     maxLines = 1,
                     softWrap = false
                 )
