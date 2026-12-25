@@ -9,8 +9,14 @@ import android.webkit.WebResourceRequest
 import android.webkit.WebSettings
 import android.webkit.WebView
 import android.webkit.WebViewClient
-import androidx.compose.foundation.BorderStroke
+import androidx.activity.compose.BackHandler
+import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.interaction.collectIsFocusedAsState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -25,32 +31,22 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.ui.graphics.Color
+import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.ContentPaste
 import androidx.compose.material.icons.rounded.Key
 import androidx.compose.material.icons.rounded.Language
+import androidx.compose.material.icons.rounded.OpenInNew
 import androidx.compose.material.icons.rounded.QrCode2
 import androidx.compose.material.icons.rounded.Refresh
-import androidx.compose.material3.Button
-import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
-import androidx.compose.material3.FilterChip
-import androidx.compose.material3.FilterChipDefaults
 import androidx.compose.material3.Icon
-import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.OutlinedButton
-import androidx.compose.material3.OutlinedTextField
-import androidx.compose.material3.OutlinedTextFieldDefaults
-import androidx.compose.material3.Surface
-import androidx.compose.material3.Tab
-import androidx.compose.material3.TabRow
-import androidx.compose.material3.TabRowDefaults
-import androidx.compose.material3.TabRowDefaults.tabIndicatorOffset
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
@@ -64,10 +60,26 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.focus.onFocusChanged
+import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.input.key.Key
+import androidx.compose.ui.input.key.KeyEventType
+import androidx.compose.ui.input.key.key
+import androidx.compose.ui.input.key.onPreviewKeyEvent
+import androidx.compose.ui.input.key.type
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
@@ -77,15 +89,23 @@ import com.quarkbox.app.data.QrSessionInfo
 import com.quarkbox.app.data.QuarkClient
 import com.quarkbox.app.ui.components.QrCodeImage
 import com.quarkbox.app.ui.theme.AdaptiveLayout
-import com.quarkbox.app.ui.theme.ObsidianColors
 import com.quarkbox.app.ui.theme.ScreenSizeClass
-import com.quarkbox.app.ui.tv.tvFocusHighlight
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
+private val LoginModalBg = Color(0xEB18181C)
+private val LoginHairline = Color.White.copy(alpha = 0.12f)
+private val LoginTextPrimary = Color(0xFFF2F2F7)
+private val LoginTextSecondary = Color(0xFF9A9AA1)
+private val LoginTextMuted = Color(0xFF6E6E73)
+private val LoginInkOnWhite = Color(0xFF12151C)
+private val LoginErrorRed = Color(0xFFFF8A80)
+
 /**
- * Dual-Cloud Android Login Dialog (Quark Cloud Drive + 115 Cloud Drive):
- *  - Supports WebView Login, QR Code Login, and Cookie Paste for both clouds.
+ * Qplayer 统一风格网盘登录弹窗（支持夸克网盘 / 115 网盘，扫码 / 网页 / Cookie 三种登录流程）：
+ * - 深色半透明玻璃底 + 极细白边 + 24dp 圆角（与 Qplayer 其余弹窗完全一致）；
+ * - 纯白聚焦态、半透勾选选中态一眼可分，150ms 平滑颜色过渡；
+ * - 登录验证逻辑完全保持不变，仅统一视觉与交互呈现。
  */
 @Composable
 fun QuarkLoginDialog(
@@ -96,113 +116,187 @@ fun QuarkLoginDialog(
     onDismiss: () -> Unit,
     onLoginSuccess: (String) -> Unit
 ) {
-    var provider by remember(initialProvider) { mutableStateOf(if (initialProvider.equals("115", true)) "115" else "quark") }
+    var provider by remember(initialProvider) {
+        mutableStateOf(if (initialProvider.equals("115", true)) "115" else "quark")
+    }
     val defaultTab = if (adaptive.sizeClass == ScreenSizeClass.COMPACT) 0 else 1
     var selectedTab by remember { mutableIntStateOf(defaultTab) }
+    val qrTabFocus = remember { FocusRequester() }
+    val webTabFocus = remember { FocusRequester() }
+
+    LaunchedEffect(Unit) {
+        val target = if (defaultTab == 1) qrTabFocus else webTabFocus
+        repeat(8) {
+            delay(if (it == 0) 80L else 60L)
+            if (runCatching { target.requestFocus() }.isSuccess) return@LaunchedEffect
+        }
+    }
+
+    val modalShape = RoundedCornerShape(24.dp)
 
     Dialog(
         onDismissRequest = onDismiss,
         properties = DialogProperties(usePlatformDefaultWidth = false)
     ) {
-        Surface(
-            shape = RoundedCornerShape(20.dp),
-            color = Color.Black.copy(alpha = 0.62f),   // 3.8 玻璃化：半透明深色填充 + 白描边
-            border = BorderStroke(1.dp, Color.White.copy(alpha = 0.20f)),
+        BackHandler(enabled = true) { onDismiss() }
+        Box(
+            contentAlignment = Alignment.Center,
             modifier = Modifier
-                .padding(horizontal = if (adaptive.sizeClass == ScreenSizeClass.COMPACT) 12.dp else 32.dp, vertical = 20.dp)
-                .widthIn(max = 580.dp)
-                .fillMaxWidth()
-                .heightIn(max = 700.dp)
+                .fillMaxSize()
+                .background(Color.Black.copy(alpha = 0.62f))
+                .onPreviewKeyEvent { ev ->
+                    if (ev.type == KeyEventType.KeyDown && ev.key == Key.Back) {
+                        onDismiss()
+                        true
+                    } else {
+                        false
+                    }
+                }
+                .clickable(
+                    interactionSource = remember { MutableInteractionSource() },
+                    indication = null,
+                    onClick = onDismiss
+                )
         ) {
-            Column(modifier = Modifier.fillMaxWidth()) {
-                // Header
+            Column(
+                modifier = Modifier
+                    .padding(
+                        horizontal = if (adaptive.sizeClass == ScreenSizeClass.COMPACT) 14.dp else 32.dp,
+                        vertical = 16.dp
+                    )
+                    .widthIn(max = 620.dp)
+                    .fillMaxWidth()
+                    .heightIn(max = 500.dp)
+                    .clip(modalShape)
+                    .background(LoginModalBg)
+                    .background(
+                        Brush.verticalGradient(
+                            colors = listOf(Color.White.copy(alpha = 0.06f), Color.Transparent)
+                        )
+                    )
+                    .border(1.dp, LoginHairline, modalShape)
+                    .clickable(
+                        interactionSource = remember { MutableInteractionSource() },
+                        indication = null,
+                        onClick = {}
+                    )
+            ) {
+                // 顶栏：Qplayer 品牌标识 + 标题 + 圆形玻璃关闭键
                 Row(
                     verticalAlignment = Alignment.CenterVertically,
                     modifier = Modifier
                         .fillMaxWidth()
-                        .padding(start = 20.dp, end = 12.dp, top = 14.dp, bottom = 6.dp)
+                        .padding(start = 24.dp, end = 20.dp, top = 20.dp, bottom = 12.dp)
                 ) {
                     Column(modifier = Modifier.weight(1f)) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            Box(
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(50))
+                                    .background(Color.White.copy(alpha = 0.12f))
+                                    .border(1.dp, Color.White.copy(alpha = 0.20f), RoundedCornerShape(50))
+                                    .padding(horizontal = 9.dp, vertical = 2.dp)
+                            ) {
+                                Text(
+                                    text = "Qplayer",
+                                    color = LoginTextPrimary,
+                                    fontSize = 11.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    letterSpacing = 0.3.sp
+                                )
+                            }
+                            Text(
+                                text = if (provider == "115") "连接 115 网盘" else "连接夸克网盘",
+                                color = LoginTextPrimary,
+                                style = MaterialTheme.typography.titleLarge,
+                                fontWeight = FontWeight.SemiBold,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                        Spacer(Modifier.height(4.dp))
                         Text(
-                            text = if (provider == "115") "连接 115 网盘" else "连接夸克网盘",
-                            color = ObsidianColors.TextPrimary,
-                            style = MaterialTheme.typography.titleLarge
-                        )
-                        Text(
-                            text = "仅用于读取个人网盘影视目录与播放流，凭据仅存于本机",
-                            color = ObsidianColors.TextMuted,
-                            style = MaterialTheme.typography.labelMedium
+                            text = "Qplayer 仅用于读取个人网盘影视目录与播放流，凭据仅存于本机",
+                            color = LoginTextSecondary,
+                            style = MaterialTheme.typography.labelSmall,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
                         )
                     }
-                    IconButton(onClick = onDismiss) {
-                        Icon(Icons.Rounded.Close, contentDescription = "关闭", tint = ObsidianColors.TextSecondary)
-                    }
+                    Spacer(Modifier.width(12.dp))
+                    LoginCloseButton(onClick = onDismiss)
                 }
 
-                // Dual-Cloud Provider Switcher
-                Row(
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                // 来源切换胶囊 + 登录方式分段条
+                Column(
+                    verticalArrangement = Arrangement.spacedBy(10.dp),
                     modifier = Modifier
                         .fillMaxWidth()
-                        .padding(horizontal = 20.dp, vertical = 4.dp)
+                        .padding(horizontal = 24.dp)
                 ) {
-                    FilterChip(
-                        selected = provider == "quark",
-                        onClick = { provider = "quark" },
-                        label = { Text("夸克网盘", fontWeight = FontWeight.Bold) },
-                        colors = FilterChipDefaults.filterChipColors(
-                            selectedContainerColor = Color.White.copy(alpha = 0.90f),
-                            selectedLabelColor = Color(0xFF12151C),
-                            containerColor = ObsidianColors.Card,
-                            labelColor = ObsidianColors.TextSecondary
+                    Row(
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        LoginChoicePill(
+                            label = "夸克网盘",
+                            selected = provider == "quark",
+                            onClick = { provider = "quark" }
                         )
-                    )
-                    FilterChip(
-                        selected = provider == "115",
-                        onClick = { provider = "115" },
-                        label = { Text("115 网盘", fontWeight = FontWeight.Bold) },
-                        colors = FilterChipDefaults.filterChipColors(
-                            selectedContainerColor = Color.White.copy(alpha = 0.90f),
-                            selectedLabelColor = Color(0xFF12151C),
-                            containerColor = ObsidianColors.Card,
-                            labelColor = ObsidianColors.TextSecondary
-                        )
-                    )
-                }
-
-                TabRow(
-                    selectedTabIndex = selectedTab,
-                    containerColor = ObsidianColors.Surface,
-                    contentColor = Color.White,
-                    indicator = { tabPositions ->
-                        TabRowDefaults.SecondaryIndicator(
-                            modifier = Modifier.tabIndicatorOffset(tabPositions[selectedTab]),
-                            color = Color.White
+                        LoginChoicePill(
+                            label = "115 网盘",
+                            selected = provider == "115",
+                            onClick = { provider = "115" }
                         )
                     }
-                ) {
-                    Tab(
-                        selected = selectedTab == 0,
-                        onClick = { selectedTab = 0 },
-                        text = { Text("网页登录", fontWeight = FontWeight.Medium) },
-                        icon = { Icon(Icons.Rounded.Language, null, modifier = Modifier.size(18.dp)) },
-                        modifier = Modifier.tvFocusHighlight(cornerRadius = 8.dp)
-                    )
-                    Tab(
-                        selected = selectedTab == 1,
-                        onClick = { selectedTab = 1 },
-                        text = { Text("扫码登录", fontWeight = FontWeight.Medium) },
-                        icon = { Icon(Icons.Rounded.QrCode2, null, modifier = Modifier.size(18.dp)) },
-                        modifier = Modifier.tvFocusHighlight(cornerRadius = 8.dp)
-                    )
-                    Tab(
-                        selected = selectedTab == 2,
-                        onClick = { selectedTab = 2 },
-                        text = { Text("Cookie", fontWeight = FontWeight.Medium) },
-                        icon = { Icon(Icons.Rounded.Key, null, modifier = Modifier.size(18.dp)) },
-                        modifier = Modifier.tvFocusHighlight(cornerRadius = 8.dp)
-                    )
+
+                    Row(
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(14.dp))
+                            .background(Color.White.copy(alpha = 0.05f))
+                            .border(1.dp, Color.White.copy(alpha = 0.09f), RoundedCornerShape(14.dp))
+                            .padding(4.dp)
+                    ) {
+                        LoginSegmentTab(
+                            label = "网页登录",
+                            icon = Icons.Rounded.Language,
+                            selected = selectedTab == 0,
+                            onClick = { selectedTab = 0 },
+                            modifier = Modifier
+                                .weight(1f)
+                                .focusRequester(webTabFocus)
+                        )
+                        LoginSegmentTab(
+                            label = "扫码登录",
+                            icon = Icons.Rounded.QrCode2,
+                            selected = selectedTab == 1,
+                            onClick = { selectedTab = 1 },
+                            modifier = Modifier
+                                .weight(1f)
+                                .focusRequester(qrTabFocus)
+                        )
+                        LoginSegmentTab(
+                            label = "Cookie",
+                            icon = Icons.Rounded.Key,
+                            selected = selectedTab == 2,
+                            onClick = { selectedTab = 2 },
+                            modifier = Modifier.weight(1f)
+                        )
+                    }
                 }
+
+                Spacer(Modifier.height(12.dp))
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(1.dp)
+                        .background(Color.White.copy(alpha = 0.08f))
+                )
 
                 if (provider == "115") {
                     when (selectedTab) {
@@ -221,6 +315,317 @@ fun QuarkLoginDialog(
         }
     }
 }
+
+/* ==================== Qplayer 统一风格登录弹窗基础控件 ==================== */
+
+@Composable
+private fun LoginCloseButton(
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val interaction = remember { MutableInteractionSource() }
+    val focused by interaction.collectIsFocusedAsState()
+    val bg by animateColorAsState(
+        targetValue = if (focused) Color.White else Color.White.copy(alpha = 0.08f),
+        animationSpec = tween(150),
+        label = "loginCloseBg"
+    )
+    val border by animateColorAsState(
+        targetValue = if (focused) Color.White else Color.White.copy(alpha = 0.14f),
+        animationSpec = tween(150),
+        label = "loginCloseBorder"
+    )
+    val fg by animateColorAsState(
+        targetValue = if (focused) LoginInkOnWhite else LoginTextPrimary,
+        animationSpec = tween(150),
+        label = "loginCloseFg"
+    )
+    Box(
+        contentAlignment = Alignment.Center,
+        modifier = modifier
+            .size(34.dp)
+            .clip(CircleShape)
+            .background(bg)
+            .border(1.dp, border, CircleShape)
+            .clickable(interactionSource = interaction, indication = null, onClick = onClick)
+    ) {
+        Icon(
+            imageVector = Icons.Rounded.Close,
+            contentDescription = "关闭",
+            tint = fg,
+            modifier = Modifier.size(17.dp)
+        )
+    }
+}
+
+@Composable
+private fun LoginChoicePill(
+    label: String,
+    selected: Boolean,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val interaction = remember { MutableInteractionSource() }
+    val focused by interaction.collectIsFocusedAsState()
+    val shape = RoundedCornerShape(50)
+    val bg by animateColorAsState(
+        targetValue = when {
+            focused -> Color.White
+            selected -> Color.White.copy(alpha = 0.20f)
+            else -> Color.White.copy(alpha = 0.06f)
+        },
+        animationSpec = tween(150),
+        label = "loginChoiceBg"
+    )
+    val border by animateColorAsState(
+        targetValue = when {
+            focused -> Color.White
+            selected -> Color.White.copy(alpha = 0.30f)
+            else -> Color.White.copy(alpha = 0.10f)
+        },
+        animationSpec = tween(150),
+        label = "loginChoiceBorder"
+    )
+    val fg by animateColorAsState(
+        targetValue = when {
+            focused -> LoginInkOnWhite
+            selected -> LoginTextPrimary
+            else -> LoginTextSecondary
+        },
+        animationSpec = tween(150),
+        label = "loginChoiceFg"
+    )
+    Row(
+        verticalAlignment = Alignment.CenterVertically,
+        modifier = modifier
+            .height(34.dp)
+            .clip(shape)
+            .background(bg)
+            .border(1.dp, border, shape)
+            .clickable(interactionSource = interaction, indication = null, onClick = onClick)
+            .padding(horizontal = 14.dp)
+    ) {
+        if (selected) {
+            Icon(
+                imageVector = Icons.Rounded.Check,
+                contentDescription = null,
+                tint = fg,
+                modifier = Modifier.size(14.dp)
+            )
+            Spacer(Modifier.width(5.dp))
+        }
+        Text(
+            text = label,
+            color = fg,
+            fontSize = 13.sp,
+            fontWeight = if (focused || selected) FontWeight.SemiBold else FontWeight.Medium,
+            maxLines = 1
+        )
+    }
+}
+
+@Composable
+private fun LoginSegmentTab(
+    label: String,
+    icon: ImageVector,
+    selected: Boolean,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val interaction = remember { MutableInteractionSource() }
+    val focused by interaction.collectIsFocusedAsState()
+    val shape = RoundedCornerShape(10.dp)
+    val bg by animateColorAsState(
+        targetValue = when {
+            focused -> Color.White
+            selected -> Color.White.copy(alpha = 0.16f)
+            else -> Color.Transparent
+        },
+        animationSpec = tween(150),
+        label = "loginTabBg"
+    )
+    val border by animateColorAsState(
+        targetValue = when {
+            focused -> Color.White
+            selected -> Color.White.copy(alpha = 0.24f)
+            else -> Color.Transparent
+        },
+        animationSpec = tween(150),
+        label = "loginTabBorder"
+    )
+    val fg by animateColorAsState(
+        targetValue = when {
+            focused -> LoginInkOnWhite
+            selected -> LoginTextPrimary
+            else -> LoginTextSecondary
+        },
+        animationSpec = tween(150),
+        label = "loginTabFg"
+    )
+    Row(
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.Center,
+        modifier = modifier
+            .height(36.dp)
+            .clip(shape)
+            .background(bg)
+            .border(1.dp, border, shape)
+            .clickable(interactionSource = interaction, indication = null, onClick = onClick)
+            .padding(horizontal = 10.dp)
+    ) {
+        Icon(
+            imageVector = icon,
+            contentDescription = null,
+            tint = fg,
+            modifier = Modifier.size(16.dp)
+        )
+        Spacer(Modifier.width(6.dp))
+        Text(
+            text = label,
+            color = fg,
+            fontSize = 13.sp,
+            fontWeight = if (focused || selected) FontWeight.SemiBold else FontWeight.Medium,
+            maxLines = 1
+        )
+    }
+}
+
+@Composable
+private fun LoginActionPill(
+    label: String,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+    emphasized: Boolean = false,
+    enabled: Boolean = true,
+    busy: Boolean = false,
+    icon: ImageVector? = null
+) {
+    val interaction = remember { MutableInteractionSource() }
+    val focused by interaction.collectIsFocusedAsState()
+    val shape = RoundedCornerShape(50)
+    val bg by animateColorAsState(
+        targetValue = when {
+            !enabled -> Color.White.copy(alpha = 0.04f)
+            focused -> Color.White
+            emphasized -> Color.White.copy(alpha = 0.20f)
+            else -> Color.White.copy(alpha = 0.09f)
+        },
+        animationSpec = tween(150),
+        label = "loginPillBg"
+    )
+    val border by animateColorAsState(
+        targetValue = when {
+            !enabled -> Color.White.copy(alpha = 0.06f)
+            focused -> Color.White
+            emphasized -> Color.White.copy(alpha = 0.30f)
+            else -> Color.White.copy(alpha = 0.14f)
+        },
+        animationSpec = tween(150),
+        label = "loginPillBorder"
+    )
+    val fg by animateColorAsState(
+        targetValue = when {
+            !enabled -> LoginTextMuted
+            focused -> LoginInkOnWhite
+            else -> LoginTextPrimary
+        },
+        animationSpec = tween(150),
+        label = "loginPillFg"
+    )
+    Row(
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.Center,
+        modifier = modifier
+            .height(38.dp)
+            .clip(shape)
+            .background(bg)
+            .border(1.dp, border, shape)
+            .then(
+                if (enabled) Modifier.clickable(interactionSource = interaction, indication = null, onClick = onClick)
+                else Modifier
+            )
+            .padding(horizontal = 18.dp)
+    ) {
+        if (busy) {
+            CircularProgressIndicator(
+                color = fg,
+                strokeWidth = 2.dp,
+                modifier = Modifier.size(16.dp)
+            )
+        } else {
+            if (icon != null) {
+                Icon(
+                    imageVector = icon,
+                    contentDescription = null,
+                    tint = fg,
+                    modifier = Modifier.size(16.dp)
+                )
+                Spacer(Modifier.width(6.dp))
+            }
+            Text(
+                text = label,
+                color = fg,
+                fontSize = 13.sp,
+                fontWeight = if (focused || emphasized) FontWeight.SemiBold else FontWeight.Medium,
+                maxLines = 1
+            )
+        }
+    }
+}
+
+@Composable
+private fun LoginCookieTextField(
+    value: String,
+    onValueChange: (String) -> Unit,
+    placeholder: String,
+    modifier: Modifier = Modifier
+) {
+    var focused by remember { mutableStateOf(false) }
+    val shape = RoundedCornerShape(14.dp)
+    val bg by animateColorAsState(
+        targetValue = if (focused) Color.White.copy(alpha = 0.12f) else Color.White.copy(alpha = 0.06f),
+        animationSpec = tween(150),
+        label = "cookieFieldBg"
+    )
+    val border by animateColorAsState(
+        targetValue = if (focused) Color.White else Color.White.copy(alpha = 0.14f),
+        animationSpec = tween(150),
+        label = "cookieFieldBorder"
+    )
+    Box(
+        modifier = modifier
+            .fillMaxWidth()
+            .heightIn(min = 104.dp, max = 148.dp)
+            .clip(shape)
+            .background(bg)
+            .border(if (focused) 2.dp else 1.dp, border, shape)
+            .padding(horizontal = 14.dp, vertical = 12.dp)
+    ) {
+        if (value.isEmpty()) {
+            Text(
+                text = placeholder,
+                color = LoginTextMuted,
+                fontSize = 13.sp,
+                lineHeight = 19.sp
+            )
+        }
+        BasicTextField(
+            value = value,
+            onValueChange = onValueChange,
+            textStyle = TextStyle(
+                color = LoginTextPrimary,
+                fontSize = 13.sp,
+                lineHeight = 19.sp
+            ),
+            cursorBrush = SolidColor(Color.White),
+            modifier = Modifier
+                .fillMaxWidth()
+                .onFocusChanged { focused = it.isFocused }
+        )
+    }
+}
+
+/* ==================== Quark Cloud Drive Login Tabs ==================== */
 
 @SuppressLint("SetJavaScriptEnabled")
 @Composable
@@ -274,7 +679,6 @@ private fun WebLoginTab(
         }
     }
 
-    // Periodically check WebView cookies after login redirects
     LaunchedEffect(Unit) {
         while (true) {
             delay(1500L)
@@ -295,12 +699,12 @@ private fun WebLoginTab(
             verticalAlignment = Alignment.CenterVertically,
             modifier = Modifier
                 .fillMaxWidth()
-                .background(ObsidianColors.SurfaceElevated)
-                .padding(horizontal = 16.dp, vertical = 10.dp)
+                .background(Color.White.copy(alpha = 0.04f))
+                .padding(horizontal = 20.dp, vertical = 10.dp)
         ) {
             if (validating) {
                 CircularProgressIndicator(
-                    color = ObsidianColors.Accent,
+                    color = Color.White,
                     strokeWidth = 2.dp,
                     modifier = Modifier.size(16.dp)
                 )
@@ -308,32 +712,29 @@ private fun WebLoginTab(
             }
             Text(
                 text = errorMsg.ifBlank { statusText },
-                color = if (errorMsg.isNotBlank()) ObsidianColors.Error else ObsidianColors.TextSecondary,
+                color = if (errorMsg.isNotBlank()) LoginErrorRed else LoginTextSecondary,
                 style = MaterialTheme.typography.labelMedium,
                 modifier = Modifier.weight(1f)
             )
-            OutlinedButton(
-                onClick = { tryCaptureAndValidate(manual = true) },
+            Spacer(Modifier.width(10.dp))
+            LoginActionPill(
+                label = "同步凭据",
+                emphasized = false,
                 enabled = !validating,
-                shape = RoundedCornerShape(8.dp),
-                border = BorderStroke(1.dp, Color.White.copy(alpha = 0.30f))
-            ) {
-                Text("同步凭据", color = Color.White, style = MaterialTheme.typography.labelMedium)
-            }
+                onClick = { tryCaptureAndValidate(manual = true) }
+            )
         }
 
         AndroidView(
             modifier = Modifier
                 .fillMaxWidth()
-                .height(450.dp),
+                .height(410.dp),
             factory = { ctx ->
                 CookieManager.getInstance().setAcceptCookie(true)
                 WebView(ctx).apply {
                     CookieManager.getInstance().setAcceptThirdPartyCookies(this, true)
                     settings.javaScriptEnabled = true
                     settings.domStorageEnabled = true
-                    // Use Desktop Chrome UA so pan.quark.cn opens the real SMS/password web login
-                    // instead of redirecting to the mobile "Download Quark App" landing page!
                     settings.userAgentString = QuarkClient.WEB_UA
                     settings.useWideViewPort = true
                     settings.loadWithOverviewMode = true
@@ -412,67 +813,78 @@ private fun QrLoginTab(
         modifier = Modifier
             .fillMaxWidth()
             .verticalScroll(rememberScrollState())
-            .padding(24.dp)
+            .padding(horizontal = 24.dp, vertical = 14.dp)
     ) {
         if (loading) {
             Box(
                 modifier = Modifier
-                    .size(210.dp)
+                    .size(148.dp)
                     .clip(RoundedCornerShape(16.dp))
-                    .background(ObsidianColors.Card),
+                    .background(Color.White.copy(alpha = 0.06f))
+                    .border(1.dp, Color.White.copy(alpha = 0.12f), RoundedCornerShape(16.dp)),
                 contentAlignment = Alignment.Center
             ) {
-                CircularProgressIndicator(color = Color.White)
+                CircularProgressIndicator(color = Color.White, strokeWidth = 2.5.dp)
             }
         } else if (session != null) {
-            QrCodeImage(content = session!!.qrUrl, sizeDp = 220.dp)
+            QrCodeImage(content = session!!.qrUrl, sizeDp = 148.dp)
+        } else {
+            Box(
+                modifier = Modifier
+                    .size(148.dp)
+                    .clip(RoundedCornerShape(16.dp))
+                    .background(Color.White.copy(alpha = 0.06f))
+                    .border(1.dp, Color.White.copy(alpha = 0.12f), RoundedCornerShape(16.dp)),
+                contentAlignment = Alignment.Center
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.QrCode2,
+                    contentDescription = null,
+                    tint = LoginTextMuted,
+                    modifier = Modifier.size(44.dp)
+                )
+            }
         }
 
-        Spacer(Modifier.height(16.dp))
+        Spacer(Modifier.height(10.dp))
         Text(
             text = status,
-            color = if (isExpired) ObsidianColors.Error else ObsidianColors.TextPrimary,
-            style = MaterialTheme.typography.bodyMedium
+            color = if (isExpired) LoginErrorRed else LoginTextPrimary,
+            style = MaterialTheme.typography.bodyMedium,
+            fontWeight = FontWeight.Medium,
+            textAlign = TextAlign.Center
         )
-        Spacer(Modifier.height(8.dp))
+        Spacer(Modifier.height(4.dp))
         Text(
-            text = if (com.quarkbox.app.ui.tv.isTvUi(androidx.compose.ui.platform.LocalContext.current))
-                "适合电视端扫码登录，用手机夸克 App 扫一下，免输密码一步授权"
+            text = if (com.quarkbox.app.ui.tv.isTvUi(context))
+                "打开手机夸克 App 扫一扫，免输密码一步授权给 Qplayer"
             else
-                "适合平板端或用另一台手机扫码，免输密码一步授权",
-            color = ObsidianColors.TextMuted,
-            style = MaterialTheme.typography.labelMedium
+                "适合平板端或另一台手机扫码，免输密码一步授权给 Qplayer",
+            color = LoginTextSecondary,
+            style = MaterialTheme.typography.labelMedium,
+            textAlign = TextAlign.Center
         )
-        Spacer(Modifier.height(18.dp))
+        Spacer(Modifier.height(12.dp))
         Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-            if (session != null && !isExpired) {
-                Button(
+            if (session != null && !isExpired && !com.quarkbox.app.ui.tv.isTvUi(context)) {
+                LoginActionPill(
+                    label = "跳转夸克授权",
+                    icon = Icons.Rounded.OpenInNew,
+                    emphasized = true,
                     onClick = {
                         runCatching {
                             val intent = Intent(Intent.ACTION_VIEW, Uri.parse(session!!.qrUrl))
                             context.startActivity(intent)
                         }
-                    },
-                    colors = ButtonDefaults.buttonColors(
-                        containerColor = ObsidianColors.Accent,
-                        contentColor = ObsidianColors.OnAccent
-                    ),
-                    shape = RoundedCornerShape(10.dp),
-                    modifier = Modifier.tvFocusHighlight(cornerRadius = 10.dp)
-                ) {
-                    Text("跳转夸克授权", fontWeight = FontWeight.Bold)
-                }
+                    }
+                )
             }
-            OutlinedButton(
-                onClick = { scope.launch { refreshKey++ } },
-                shape = RoundedCornerShape(10.dp),
-                border = BorderStroke(1.dp, ObsidianColors.Border),
-                modifier = Modifier.tvFocusHighlight(cornerRadius = 10.dp)
-            ) {
-                Icon(Icons.Rounded.Refresh, contentDescription = null, modifier = Modifier.size(18.dp))
-                Spacer(Modifier.width(6.dp))
-                Text("刷新二维码", color = ObsidianColors.TextPrimary)
-            }
+            LoginActionPill(
+                label = "刷新二维码",
+                icon = Icons.Rounded.Refresh,
+                emphasized = isExpired || com.quarkbox.app.ui.tv.isTvUi(context),
+                onClick = { scope.launch { refreshKey++ } }
+            )
         }
     }
 }
@@ -492,51 +904,40 @@ private fun CookieLoginTab(
         modifier = Modifier
             .fillMaxWidth()
             .verticalScroll(rememberScrollState())
-            .padding(20.dp)
+            .padding(horizontal = 24.dp, vertical = 20.dp)
     ) {
         Text(
             text = "粘贴夸克网页版 Cookie（需包含 __puus 或 __pus 字段）",
-            color = ObsidianColors.TextSecondary,
+            color = LoginTextSecondary,
             style = MaterialTheme.typography.bodyMedium
         )
         Spacer(Modifier.height(12.dp))
-        OutlinedTextField(
+        LoginCookieTextField(
             value = cookieText,
             onValueChange = { cookieText = it; error = "" },
-            placeholder = { Text("例如：__pus=...; __puus=...", color = ObsidianColors.TextMuted) },
-            minLines = 4,
-            maxLines = 6,
-            colors = OutlinedTextFieldDefaults.colors(
-                focusedBorderColor = ObsidianColors.Accent,
-                unfocusedBorderColor = ObsidianColors.Border,
-                focusedTextColor = ObsidianColors.TextPrimary,
-                unfocusedTextColor = ObsidianColors.TextPrimary
-            ),
-            modifier = Modifier.fillMaxWidth()
+            placeholder = "例如：__pus=...; __puus=..."
         )
         if (error.isNotBlank()) {
             Spacer(Modifier.height(8.dp))
-            Text(error, color = ObsidianColors.Error, style = MaterialTheme.typography.labelMedium)
+            Text(error, color = LoginErrorRed, style = MaterialTheme.typography.labelMedium)
         }
         Spacer(Modifier.height(16.dp))
         Row(horizontalArrangement = Arrangement.spacedBy(12.dp), modifier = Modifier.fillMaxWidth()) {
-            OutlinedButton(
+            LoginActionPill(
+                label = "粘贴剪贴板",
+                icon = Icons.Rounded.ContentPaste,
+                emphasized = false,
                 onClick = {
                     val clip = clipboard.getText()?.text.orEmpty().trim()
                     if (clip.isNotBlank()) cookieText = clip
                 },
-                shape = RoundedCornerShape(10.dp),
-                border = BorderStroke(1.dp, ObsidianColors.Border),
-                modifier = Modifier
-                    .weight(1f)
-                    .tvFocusHighlight(cornerRadius = 10.dp)
-            ) {
-                Icon(Icons.Rounded.ContentPaste, null, modifier = Modifier.size(18.dp))
-                Spacer(Modifier.width(6.dp))
-                Text("粘贴剪贴板", color = ObsidianColors.TextPrimary)
-            }
-            Button(
+                modifier = Modifier.weight(1f)
+            )
+            LoginActionPill(
+                label = "验证并登录",
+                emphasized = true,
                 enabled = !busy && cookieText.isNotBlank(),
+                busy = busy,
                 onClick = {
                     busy = true
                     error = ""
@@ -552,25 +953,8 @@ private fun CookieLoginTab(
                         }
                     }
                 },
-                colors = ButtonDefaults.buttonColors(
-                    containerColor = ObsidianColors.Accent,
-                    contentColor = ObsidianColors.OnAccent
-                ),
-                shape = RoundedCornerShape(10.dp),
-                modifier = Modifier
-                    .weight(1f)
-                    .tvFocusHighlight(cornerRadius = 10.dp)
-            ) {
-                if (busy) {
-                    CircularProgressIndicator(
-                        color = ObsidianColors.OnAccent,
-                        strokeWidth = 2.dp,
-                        modifier = Modifier.size(18.dp)
-                    )
-                } else {
-                    Text("验证并登录", fontWeight = FontWeight.Bold)
-                }
-            }
+                modifier = Modifier.weight(1f)
+            )
         }
     }
 }
@@ -645,31 +1029,32 @@ private fun Web115LoginTab(
             verticalAlignment = Alignment.CenterVertically,
             modifier = Modifier
                 .fillMaxWidth()
-                .background(ObsidianColors.SurfaceElevated)
-                .padding(horizontal = 16.dp, vertical = 10.dp)
+                .background(Color.White.copy(alpha = 0.04f))
+                .padding(horizontal = 20.dp, vertical = 10.dp)
         ) {
             if (validating) {
-                CircularProgressIndicator(color = ObsidianColors.Accent, strokeWidth = 2.dp, modifier = Modifier.size(16.dp))
+                CircularProgressIndicator(color = Color.White, strokeWidth = 2.dp, modifier = Modifier.size(16.dp))
                 Spacer(Modifier.width(8.dp))
             }
             Text(
                 text = errorMsg.ifBlank { statusText },
-                color = if (errorMsg.isNotBlank()) ObsidianColors.Error else ObsidianColors.TextSecondary,
+                color = if (errorMsg.isNotBlank()) LoginErrorRed else LoginTextSecondary,
                 style = MaterialTheme.typography.labelMedium,
                 modifier = Modifier.weight(1f)
             )
-            OutlinedButton(
-                onClick = { tryCaptureAndValidate(manual = true) },
+            Spacer(Modifier.width(10.dp))
+            LoginActionPill(
+                label = "同步凭据",
+                emphasized = false,
                 enabled = !validating,
-                shape = RoundedCornerShape(8.dp),
-                border = BorderStroke(1.dp, Color.White.copy(alpha = 0.30f))
-            ) {
-                Text("同步凭据", color = Color.White, style = MaterialTheme.typography.labelMedium)
-            }
+                onClick = { tryCaptureAndValidate(manual = true) }
+            )
         }
 
         AndroidView(
-            modifier = Modifier.fillMaxWidth().height(430.dp),
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(410.dp),
             factory = { ctx ->
                 CookieManager.getInstance().setAcceptCookie(true)
                 WebView(ctx).apply {
@@ -753,42 +1138,61 @@ private fun Qr115LoginTab(
         modifier = Modifier
             .fillMaxWidth()
             .verticalScroll(rememberScrollState())
-            .padding(24.dp)
+            .padding(horizontal = 24.dp, vertical = 14.dp)
     ) {
         if (loading) {
             Box(
-                modifier = Modifier.size(210.dp).clip(RoundedCornerShape(16.dp)).background(ObsidianColors.Card),
+                modifier = Modifier
+                    .size(148.dp)
+                    .clip(RoundedCornerShape(16.dp))
+                    .background(Color.White.copy(alpha = 0.06f))
+                    .border(1.dp, Color.White.copy(alpha = 0.12f), RoundedCornerShape(16.dp)),
                 contentAlignment = Alignment.Center
             ) {
-                CircularProgressIndicator(color = Color.White)
+                CircularProgressIndicator(color = Color.White, strokeWidth = 2.5.dp)
             }
         } else if (session != null) {
-            QrCodeImage(content = session!!.qrUrl, sizeDp = 220.dp)
+            QrCodeImage(content = session!!.qrUrl, sizeDp = 148.dp)
+        } else {
+            Box(
+                modifier = Modifier
+                    .size(148.dp)
+                    .clip(RoundedCornerShape(16.dp))
+                    .background(Color.White.copy(alpha = 0.06f))
+                    .border(1.dp, Color.White.copy(alpha = 0.12f), RoundedCornerShape(16.dp)),
+                contentAlignment = Alignment.Center
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.QrCode2,
+                    contentDescription = null,
+                    tint = LoginTextMuted,
+                    modifier = Modifier.size(44.dp)
+                )
+            }
         }
 
-        Spacer(Modifier.height(16.dp))
+        Spacer(Modifier.height(10.dp))
         Text(
             text = status,
-            color = if (isExpired) ObsidianColors.Error else ObsidianColors.TextPrimary,
-            style = MaterialTheme.typography.bodyMedium
+            color = if (isExpired) LoginErrorRed else LoginTextPrimary,
+            style = MaterialTheme.typography.bodyMedium,
+            fontWeight = FontWeight.Medium,
+            textAlign = TextAlign.Center
         )
-        Spacer(Modifier.height(8.dp))
+        Spacer(Modifier.height(4.dp))
         Text(
-            text = "打开手机 115 App 右上角扫一扫，支持与夸克网盘同时共存",
-            color = ObsidianColors.TextMuted,
-            style = MaterialTheme.typography.labelMedium
+            text = "打开手机 115 App 右上角扫一扫，支持与夸克网盘在 Qplayer 中同时共存",
+            color = LoginTextSecondary,
+            style = MaterialTheme.typography.labelMedium,
+            textAlign = TextAlign.Center
         )
-        Spacer(Modifier.height(18.dp))
-        OutlinedButton(
-            onClick = { scope.launch { refreshKey++ } },
-            shape = RoundedCornerShape(10.dp),
-            border = BorderStroke(1.dp, ObsidianColors.Border),
-            modifier = Modifier.tvFocusHighlight(cornerRadius = 10.dp)
-        ) {
-            Icon(Icons.Rounded.Refresh, contentDescription = null, modifier = Modifier.size(18.dp))
-            Spacer(Modifier.width(6.dp))
-            Text("刷新二维码", color = ObsidianColors.TextPrimary)
-        }
+        Spacer(Modifier.height(12.dp))
+        LoginActionPill(
+            label = "刷新二维码",
+            icon = Icons.Rounded.Refresh,
+            emphasized = true,
+            onClick = { scope.launch { refreshKey++ } }
+        )
     }
 }
 
@@ -807,51 +1211,40 @@ private fun Cookie115LoginTab(
         modifier = Modifier
             .fillMaxWidth()
             .verticalScroll(rememberScrollState())
-            .padding(20.dp)
+            .padding(horizontal = 24.dp, vertical = 20.dp)
     ) {
         Text(
             text = "粘贴 115 网页版 Cookie（需包含 UID、CID、SEID 字段）",
-            color = ObsidianColors.TextSecondary,
+            color = LoginTextSecondary,
             style = MaterialTheme.typography.bodyMedium
         )
         Spacer(Modifier.height(12.dp))
-        OutlinedTextField(
+        LoginCookieTextField(
             value = cookieText,
             onValueChange = { cookieText = it; error = "" },
-            placeholder = { Text("例如：UID=...; CID=...; SEID=...; KID=...", color = ObsidianColors.TextMuted) },
-            minLines = 4,
-            maxLines = 6,
-            colors = OutlinedTextFieldDefaults.colors(
-                focusedBorderColor = ObsidianColors.Accent,
-                unfocusedBorderColor = ObsidianColors.Border,
-                focusedTextColor = ObsidianColors.TextPrimary,
-                unfocusedTextColor = ObsidianColors.TextPrimary
-            ),
-            modifier = Modifier.fillMaxWidth()
+            placeholder = "例如：UID=...; CID=...; SEID=...; KID=..."
         )
         if (error.isNotBlank()) {
             Spacer(Modifier.height(8.dp))
-            Text(error, color = ObsidianColors.Error, style = MaterialTheme.typography.labelMedium)
+            Text(error, color = LoginErrorRed, style = MaterialTheme.typography.labelMedium)
         }
         Spacer(Modifier.height(16.dp))
         Row(horizontalArrangement = Arrangement.spacedBy(12.dp), modifier = Modifier.fillMaxWidth()) {
-            OutlinedButton(
+            LoginActionPill(
+                label = "粘贴剪贴板",
+                icon = Icons.Rounded.ContentPaste,
+                emphasized = false,
                 onClick = {
                     val clip = clipboard.getText()?.text.orEmpty().trim()
                     if (clip.isNotBlank()) cookieText = clip
                 },
-                shape = RoundedCornerShape(10.dp),
-                border = BorderStroke(1.dp, ObsidianColors.Border),
-                modifier = Modifier
-                    .weight(1f)
-                    .tvFocusHighlight(cornerRadius = 10.dp)
-            ) {
-                Icon(Icons.Rounded.ContentPaste, null, modifier = Modifier.size(18.dp))
-                Spacer(Modifier.width(6.dp))
-                Text("粘贴剪贴板", color = ObsidianColors.TextPrimary)
-            }
-            Button(
+                modifier = Modifier.weight(1f)
+            )
+            LoginActionPill(
+                label = "验证并登录 115",
+                emphasized = true,
                 enabled = !busy && cookieText.isNotBlank(),
+                busy = busy,
                 onClick = {
                     busy = true
                     error = ""
@@ -867,25 +1260,8 @@ private fun Cookie115LoginTab(
                         }
                     }
                 },
-                colors = ButtonDefaults.buttonColors(
-                    containerColor = ObsidianColors.Accent,
-                    contentColor = ObsidianColors.OnAccent
-                ),
-                shape = RoundedCornerShape(10.dp),
-                modifier = Modifier
-                    .weight(1f)
-                    .tvFocusHighlight(cornerRadius = 10.dp)
-            ) {
-                if (busy) {
-                    CircularProgressIndicator(
-                        color = ObsidianColors.OnAccent,
-                        strokeWidth = 2.dp,
-                        modifier = Modifier.size(18.dp)
-                    )
-                } else {
-                    Text("验证并登录 115", fontWeight = FontWeight.Bold)
-                }
-            }
+                modifier = Modifier.weight(1f)
+            )
         }
     }
 }

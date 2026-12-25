@@ -203,7 +203,7 @@ object EmbyUrlHelper {
 
     fun buildAuthorizationHeader(deviceId: String, token: String? = null): String {
         val safeDevice = deviceId.ifBlank { "qb-android-tv" }
-        val base = "MediaBrowser Client=\"QuarkBox\", Device=\"Android TV\", DeviceId=\"$safeDevice\", Version=\"3.4.0\""
+        val base = "MediaBrowser Client=\"Qplayer\", Device=\"Android TV\", DeviceId=\"$safeDevice\", Version=\"1.0.1\""
         return if (!token.isNullOrBlank()) "$base, Token=\"$token\"" else base
     }
 

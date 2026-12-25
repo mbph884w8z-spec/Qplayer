@@ -25,6 +25,8 @@ import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.annotation.OptIn
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
@@ -71,28 +73,13 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.outlined.List
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.automirrored.rounded.List
 import androidx.compose.material.icons.automirrored.rounded.VolumeUp
-import androidx.compose.material.icons.outlined.Audiotrack
-import androidx.compose.material.icons.outlined.AspectRatio
-import androidx.compose.material.icons.outlined.Check
-import androidx.compose.material.icons.outlined.FastForward
-import androidx.compose.material.icons.outlined.Hd
-import androidx.compose.material.icons.outlined.Info
-import androidx.compose.material.icons.outlined.MoreVert
-import androidx.compose.material.icons.outlined.Pause
-import androidx.compose.material.icons.outlined.PlayArrow
-import androidx.compose.material.icons.outlined.SkipNext
-import androidx.compose.material.icons.outlined.Speed
-import androidx.compose.material.icons.outlined.Subtitles
-import androidx.compose.material.icons.outlined.Timer
-import androidx.compose.material.icons.outlined.TimerOff
-import androidx.compose.material.icons.outlined.Tune
 import androidx.compose.material.icons.rounded.AspectRatio
 import androidx.compose.material.icons.rounded.Audiotrack
 import androidx.compose.material.icons.rounded.Brightness6
+import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.FastForward
 import androidx.compose.material.icons.rounded.FastRewind
@@ -101,7 +88,7 @@ import androidx.compose.material.icons.rounded.Hd
 import androidx.compose.material.icons.rounded.Info
 import androidx.compose.material.icons.rounded.Lock
 import androidx.compose.material.icons.rounded.LockOpen
-import androidx.compose.material.icons.rounded.MoreVert
+import androidx.compose.material.icons.rounded.MoreHoriz
 import androidx.compose.material.icons.rounded.Pause
 import androidx.compose.material.icons.rounded.PictureInPictureAlt
 import androidx.compose.material.icons.rounded.PlayArrow
@@ -111,6 +98,8 @@ import androidx.compose.material.icons.rounded.SkipNext
 import androidx.compose.material.icons.rounded.Speed
 import androidx.compose.material.icons.rounded.Subtitles
 import androidx.compose.material.icons.rounded.Timer
+import androidx.compose.material.icons.rounded.TimerOff
+import androidx.compose.material.icons.rounded.Tune
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
@@ -966,6 +955,24 @@ private fun CinemaPlayerRoot(
         explicitManualResolution: String? = null
     ): PlayStreamInfo {
         return when {
+            com.quarkbox.app.BuildConfig.DEBUG && currentProvider == "debug_http" -> {
+                val primary = VideoVariant(
+                    resolution = "4k",
+                    url = currentFid,
+                    width = 1920,
+                    height = 1080,
+                    bitrate = 18_500_000L,
+                    customLabel = "4K 原画",
+                    customBadge = "4K"
+                )
+                val v1080 = primary.copy(
+                    resolution = "1080p",
+                    bitrate = 8_200_000L,
+                    customLabel = "1080P 超清",
+                    customBadge = "1080P"
+                )
+                PlayStreamInfo(fid = currentFid, selected = primary, all = listOf(primary, v1080))
+            }
             embyRecordId != null -> {
                 embyReportScope.launch { runCatching { emby.flushPendingProgress(embyRecordId) } }
                 val plan = emby.fetchPlaybackPlan(embyRecordId, currentFid)
@@ -3371,34 +3378,44 @@ private fun CinemaPlayerRoot(
             }
         }
         if (panelVisible && !isInPip && !mediaInfoOpen) {
-            Surface(
-                shape = RoundedCornerShape(16.dp),
-                color = Color(0xD8111319),
-                border = BorderStroke(1.dp, Color.White.copy(alpha = 0.24f)),
+            val panelShape = RoundedCornerShape(24.dp)
+            Box(
                 modifier = Modifier
                     .align(Alignment.Center)
                     .padding(24.dp)
+                    .clip(panelShape)
+                    .background(Color(0xEB18181C))
+                    .background(
+                        Brush.verticalGradient(
+                            colors = listOf(Color.White.copy(alpha = 0.06f), Color.Transparent)
+                        )
+                    )
+                    .border(1.dp, Color.White.copy(alpha = 0.14f), panelShape)
             ) {
                 Column(
                     horizontalAlignment = Alignment.CenterHorizontally,
-                    modifier = Modifier.padding(horizontal = 24.dp, vertical = 20.dp)
+                    modifier = Modifier.padding(horizontal = 26.dp, vertical = 22.dp)
                 ) {
                     Text(
                         text = panelTitle,
-                        color = if (panelIsDecodeFailure) Color(0xFFFFC857) else ObsidianColors.Error,
-                        fontWeight = FontWeight.Bold,
-                        fontSize = 17.sp
+                        color = if (panelIsDecodeFailure) Color(0xFFFFC857) else Color(0xFFFF8A80),
+                        fontWeight = FontWeight.SemiBold,
+                        fontSize = 18.sp
                     )
                     Spacer(Modifier.height(8.dp))
                     Text(
                         text = panelMessage,
-                        color = ObsidianColors.TextPrimary.copy(alpha = 0.90f),
+                        color = Color(0xFFF2F2F7).copy(alpha = 0.88f),
                         fontSize = 13.5.sp,
                         textAlign = TextAlign.Center
                     )
-                    Spacer(Modifier.height(16.dp))
-                    Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                        Button(
+                    Spacer(Modifier.height(18.dp))
+                    Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                        PlayerActionPill(
+                            label = panelPrimaryLabel,
+                            icon = Icons.Rounded.Refresh,
+                            emphasized = true,
+                            focusRequester = panelPrimaryFocus,
                             onClick = {
                                 val resume = panelResumePosMs
                                 val curr = activeVariant
@@ -3421,19 +3438,12 @@ private fun CinemaPlayerRoot(
                                 } else {
                                     retryToken++
                                 }
-                            },
-                            colors = ButtonDefaults.buttonColors(
-                                containerColor = ObsidianColors.Accent,
-                                contentColor = ObsidianColors.OnAccent
-                            ),
-                            modifier = Modifier.focusRequester(panelPrimaryFocus)
-                        ) {
-                            Icon(Icons.Rounded.Refresh, null, modifier = Modifier.size(18.dp))
-                            Spacer(Modifier.width(6.dp))
-                            Text(panelPrimaryLabel, fontWeight = FontWeight.Bold)
-                        }
+                            }
+                        )
                         if (panelShowTranscodeBtn) {
-                            OutlinedButton(
+                            PlayerActionPill(
+                                label = "切换转码",
+                                emphasized = false,
                                 onClick = {
                                     val fb = QuarkStreamSelector.pickTranscodeFallback(
                                         variants = streamInfo?.all.orEmpty(),
@@ -3446,66 +3456,79 @@ private fun CinemaPlayerRoot(
                                         subStatusToast = "无可用转码流"
                                     }
                                 }
-                            ) {
-                                Text("切换转码", color = ObsidianColors.TextPrimary)
+                            )
+                        }
+                        PlayerActionPill(
+                            label = "诊断信息",
+                            emphasized = false,
+                            onClick = {
+                                mediaInfoOpenedFromError = true
+                                activeDrawer = DrawerType.MORE
+                                mediaInfoOpen = true
                             }
-                        }
-                        OutlinedButton(onClick = {
-                            mediaInfoOpenedFromError = true
-                            activeDrawer = DrawerType.MORE
-                            mediaInfoOpen = true
-                        }) {
-                            Text("诊断信息", color = ObsidianColors.TextPrimary)
-                        }
-                        OutlinedButton(onClick = {
-                            clearNonFatalPanel()
-                            persistProgressNow(isStop = true)
-                            onExit()
-                        }) {
-                            Text("返回", color = ObsidianColors.TextPrimary)
-                        }
+                        )
+                        PlayerActionPill(
+                            label = "返回",
+                            emphasized = false,
+                            onClick = {
+                                clearNonFatalPanel()
+                                persistProgressNow(isStop = true)
+                                onExit()
+                            }
+                        )
                     }
                 }
             }
         }
 
         if (errorMsg.isNotBlank() && !isInPip && !mediaInfoOpen) {
-            Surface(
-                shape = RoundedCornerShape(16.dp),
-                color = Color(0xE6111319),
-                border = BorderStroke(1.dp, ObsidianColors.Error.copy(alpha = 0.5f)),
+            val errShape = RoundedCornerShape(24.dp)
+            Box(
                 modifier = Modifier
                     .align(Alignment.Center)
                     .padding(24.dp)
+                    .clip(errShape)
+                    .background(Color(0xEB18181C))
+                    .background(
+                        Brush.verticalGradient(
+                            colors = listOf(Color.White.copy(alpha = 0.06f), Color.Transparent)
+                        )
+                    )
+                    .border(1.dp, Color(0xFFFF8A80).copy(alpha = 0.35f), errShape)
             ) {
                 Column(
                     horizontalAlignment = Alignment.CenterHorizontally,
-                    modifier = Modifier.padding(20.dp)
+                    modifier = Modifier.padding(horizontal = 26.dp, vertical = 22.dp)
                 ) {
-                    Text(errorMsg, color = ObsidianColors.Error, textAlign = TextAlign.Center)
-                    Spacer(Modifier.height(14.dp))
-                    Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                        Button(
-                            onClick = { retryToken++ },
-                            colors = ButtonDefaults.buttonColors(
-                                containerColor = ObsidianColors.Accent,
-                                contentColor = ObsidianColors.OnAccent
-                            )
-                        ) {
-                            Icon(Icons.Rounded.Refresh, null, modifier = Modifier.size(18.dp))
-                            Spacer(Modifier.width(6.dp))
-                            Text("重新加载", fontWeight = FontWeight.Bold)
-                        }
-                        OutlinedButton(onClick = {
-                            mediaInfoOpenedFromError = true
-                            activeDrawer = DrawerType.MORE
-                            mediaInfoOpen = true
-                        }) {
-                            Text("诊断信息", color = ObsidianColors.TextPrimary)
-                        }
-                        OutlinedButton(onClick = onExit) {
-                            Text("返回", color = ObsidianColors.TextPrimary)
-                        }
+                    Text(
+                        text = errorMsg,
+                        color = Color(0xFFFF8A80),
+                        fontWeight = FontWeight.Medium,
+                        fontSize = 14.sp,
+                        textAlign = TextAlign.Center
+                    )
+                    Spacer(Modifier.height(16.dp))
+                    Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                        PlayerActionPill(
+                            label = "重新加载",
+                            icon = Icons.Rounded.Refresh,
+                            emphasized = true,
+                            onClick = { retryToken++ }
+                        )
+                        PlayerActionPill(
+                            label = "诊断信息",
+                            emphasized = false,
+                            onClick = {
+                                mediaInfoOpenedFromError = true
+                                activeDrawer = DrawerType.MORE
+                                mediaInfoOpen = true
+                            }
+                        )
+                        PlayerActionPill(
+                            label = "返回",
+                            emphasized = false,
+                            onClick = onExit
+                        )
                     }
                 }
             }
@@ -3519,18 +3542,18 @@ private fun CinemaPlayerRoot(
                 GestureOverlayKind.DOUBLE_TAP_RIGHT -> Alignment.CenterEnd
                 else -> Alignment.Center
             }
-            Surface(
-                shape = RoundedCornerShape(14.dp),
-                color = Color(0xD8111319),
-                border = BorderStroke(1.dp, Color.White.copy(alpha = 0.30f)),
+            Box(
                 modifier = Modifier
                     .align(align)
                     .padding(horizontal = 42.dp, vertical = 28.dp)
+                    .clip(RoundedCornerShape(50))
+                    .background(Color(0xEB18181C))
+                    .border(1.dp, Color.White.copy(alpha = 0.16f), RoundedCornerShape(50))
             ) {
                 Row(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    modifier = Modifier.padding(horizontal = 16.dp, vertical = 10.dp)
+                    modifier = Modifier.padding(horizontal = 18.dp, vertical = 10.dp)
                 ) {
                     val icon = when (gestureKind) {
                         GestureOverlayKind.BRIGHTNESS -> Icons.Rounded.Brightness6
@@ -3539,8 +3562,8 @@ private fun CinemaPlayerRoot(
                         GestureOverlayKind.DOUBLE_TAP_LEFT -> Icons.Rounded.FastRewind
                         else -> Icons.Rounded.PlayArrow
                     }
-                    Icon(icon, null, tint = Color.White, modifier = Modifier.size(20.dp))
-                    Text(gestureText, color = Color.White, fontWeight = FontWeight.Bold, fontSize = 14.sp)
+                    Icon(icon, null, tint = Color(0xFFF2F2F7), modifier = Modifier.size(18.dp))
+                    Text(gestureText, color = Color(0xFFF2F2F7), fontWeight = FontWeight.SemiBold, fontSize = 13.5.sp)
                 }
             }
         }
@@ -3592,22 +3615,22 @@ private fun CinemaPlayerRoot(
             }
         } else if (!isInPip && (resumeBannerText.isNotBlank() || subStatusToast.isNotBlank())) {
             val isResume = resumeBannerText.isNotBlank()
-            Surface(
-                shape = RoundedCornerShape(12.dp),
-                color = Color(0xDC111319),
-                border = BorderStroke(1.dp, ObsidianColors.Border),
+            Box(
                 modifier = Modifier
                     .align(Alignment.BottomStart)
                     .displayCutoutPadding()
-                    .padding(start = 20.dp, bottom = if (controlsVisible) 90.dp else 24.dp)
+                    .padding(start = 24.dp, bottom = if (controlsVisible) 98.dp else 28.dp)
+                    .clip(RoundedCornerShape(50))
+                    .background(Color(0xEB18181C))
+                    .border(1.dp, Color.White.copy(alpha = 0.14f), RoundedCornerShape(50))
             ) {
                 Row(
                     verticalAlignment = Alignment.CenterVertically,
-                    modifier = Modifier.padding(horizontal = 14.dp, vertical = 8.dp)
+                    modifier = Modifier.padding(horizontal = 16.dp, vertical = 9.dp)
                 ) {
                     Text(
                         text = if (isResume) resumeBannerText else subStatusToast,
-                        color = ObsidianColors.TextPrimary,
+                        color = Color(0xFFF2F2F7),
                         style = MaterialTheme.typography.labelLarge
                     )
                     if (isResume) {
@@ -3633,38 +3656,50 @@ private fun CinemaPlayerRoot(
         if (!isInPip && nextEpCountdown >= 0 && nextEpFile != null) {
             val nextFile = nextEpFile
             val nextIdx = if (currentFileIndex + 1 < files.size) currentFileIndex + 1 else 0
-            Surface(
-                shape = RoundedCornerShape(14.dp),
-                color = Color(0xE8111319),
-                border = BorderStroke(1.dp, Color.White.copy(alpha = 0.35f)),
+            val bannerShape = RoundedCornerShape(20.dp)
+            Box(
                 modifier = Modifier
                     .align(Alignment.BottomEnd)
                     .displayCutoutPadding()
                     .padding(24.dp)
+                    .clip(bannerShape)
+                    .background(Color(0xEB18181C))
+                    .border(1.dp, Color.White.copy(alpha = 0.14f), bannerShape)
             ) {
                 Row(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(12.dp),
-                    modifier = Modifier.padding(horizontal = 16.dp, vertical = 12.dp)
+                    modifier = Modifier.padding(horizontal = 18.dp, vertical = 14.dp)
                 ) {
                     Column {
-                        Text("${nextEpCountdown} 秒后自动播放下一集", color = Color.White, style = MaterialTheme.typography.labelLarge)
-                        Text(nextFile.displayEpisodeLabel(nextIdx), color = ObsidianColors.TextPrimary, style = MaterialTheme.typography.titleMedium)
+                        Text(
+                            "${nextEpCountdown} 秒后自动播放下一集",
+                            color = Color(0xFF9A9AA1),
+                            style = MaterialTheme.typography.labelMedium
+                        )
+                        Text(
+                            nextFile.displayEpisodeLabel(nextIdx),
+                            color = Color(0xFFF2F2F7),
+                            style = MaterialTheme.typography.titleMedium,
+                            fontWeight = FontWeight.SemiBold
+                        )
                     }
-                    Button(
+                    PlayerActionPill(
+                        label = "立即播放",
+                        icon = Icons.Rounded.PlayArrow,
+                        emphasized = true,
                         onClick = {
                             nextEpCountdown = -1
                             persistProgressNow()
                             nextFile.season?.let { if (seasonKnown) activeSeason = it }
                             currentFidState = nextFile.fid
-                        },
-                        colors = ButtonDefaults.buttonColors(containerColor = Color.White, contentColor = Color(0xFF12151C))
-                    ) {
-                        Text("立即播放", fontWeight = FontWeight.Bold)
-                    }
-                    TextButton(onClick = { nextEpCountdown = -1 }) {
-                        Text("取消", color = ObsidianColors.TextSecondary)
-                    }
+                        }
+                    )
+                    PlayerActionPill(
+                        label = "取消",
+                        emphasized = false,
+                        onClick = { nextEpCountdown = -1 }
+                    )
                 }
             }
         }
@@ -3739,7 +3774,7 @@ private fun CinemaPlayerRoot(
                 }
             }
 
-            // Bottom Controls Bar（3.4 打磨：三层布局 = 信息/按钮行 → 进度条 → 时间行，整体 ≤ 屏高 22%）
+            // Bottom Controls Bar（v75 统一 Qplayer 风格：三层布局 = 信息/按钮行 → 进度条 → 时间行，焦点顺序不变）
             AnimatedVisibility(
                 visible = (controlsVisible || store.prefs.playerProgressAlwaysOn) &&
                     activeDrawer == DrawerType.NONE,
@@ -3747,19 +3782,19 @@ private fun CinemaPlayerRoot(
                 exit = fadeOut() + slideOutVertically { it / 2 },
                 modifier = Modifier.align(Alignment.BottomCenter)
             ) {
-                val btnSize = (config.screenHeightDp * 0.045f).dp // 直径约屏高 4.5%
+                val btnSize = (config.screenHeightDp * 0.062f).dp.coerceIn(32.dp, 38.dp)
                 Column(
                     modifier = Modifier
                         .fillMaxWidth()
                         .background(
                             Brush.verticalGradient(
                                 0f to Color.Transparent,
-                                0.5f to Color.Black.copy(alpha = 0.22f),
-                                1f to Color.Black.copy(alpha = 0.55f)
+                                0.42f to Color.Black.copy(alpha = 0.34f),
+                                1f to Color.Black.copy(alpha = 0.72f)
                             )
                         )
                         .displayCutoutPadding()
-                        .padding(horizontal = 20.dp, vertical = 6.dp)
+                        .padding(horizontal = 24.dp, vertical = 10.dp)
                 ) {
                     val isTvItem = mediaItem?.isTv == true
                     // 3.4「没有的功能不加假按钮」：对当前媒体不成立的入口直接不显示
@@ -3772,7 +3807,7 @@ private fun CinemaPlayerRoot(
                         else "${it / 1000} kbps"
                     }
 
-                    // 层1：左下信息（集数+片名两行） / 右下圆形玻璃按钮排
+                    // 层1：左下信息（集数+片名两行） / 右下 Qplayer 圆角图标按钮排
                     Row(
                         verticalAlignment = Alignment.CenterVertically,
                         modifier = Modifier.fillMaxWidth()
@@ -3781,9 +3816,9 @@ private fun CinemaPlayerRoot(
                             if (isTvItem && currentFile != null) {
                                 Text(
                                     text = currentFile.displayEpisodeLabel(currentFileIndex),
-                                    color = Color.White,
+                                    color = Color(0xFFF2F2F7),
                                     fontWeight = FontWeight.SemiBold,
-                                    fontSize = 13.sp,
+                                    fontSize = 14.sp,
                                     maxLines = 1,
                                     overflow = TextOverflow.Ellipsis
                                 )
@@ -3791,20 +3826,21 @@ private fun CinemaPlayerRoot(
                             }
                             Text(
                                 text = mediaItem?.title ?: displayTitle,
-                                color = Color.White.copy(alpha = 0.70f),
-                                fontSize = 11.sp,
+                                color = Color(0xFFF2F2F7).copy(alpha = if (isTvItem) 0.72f else 0.92f),
+                                fontWeight = if (isTvItem) FontWeight.Medium else FontWeight.SemiBold,
+                                fontSize = if (isTvItem) 12.sp else 14.sp,
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis
                             )
                         }
 
                         Row(
-                            horizontalArrangement = Arrangement.spacedBy(12.dp),
+                            horizontalArrangement = Arrangement.spacedBy(10.dp),
                             verticalAlignment = Alignment.CenterVertically,
                             modifier = Modifier.onFocusChanged { menuRowFocused = it.hasFocus }
                         ) {
                             PlayerRoundButton(
-                                icon = if (isPlaying) Icons.Outlined.Pause else Icons.Outlined.PlayArrow,
+                                icon = if (isPlaying) Icons.Rounded.Pause else Icons.Rounded.PlayArrow,
                                 label = if (isPlaying) "暂停" else "播放",
                                 tag = "play",
                                 onFocusedTagChange = { focusedRoundTag = it },
@@ -3817,7 +3853,7 @@ private fun CinemaPlayerRoot(
                             )
                             if (showNext) {
                                 PlayerRoundButton(
-                                    icon = Icons.Outlined.SkipNext,
+                                    icon = Icons.Rounded.SkipNext,
                                     label = "下一集",
                                     tag = "next",
                                     onFocusedTagChange = { focusedRoundTag = it },
@@ -3834,7 +3870,7 @@ private fun CinemaPlayerRoot(
                             }
                             if (showEpisodes) {
                                 PlayerRoundButton(
-                                    icon = Icons.AutoMirrored.Outlined.List,
+                                    icon = Icons.AutoMirrored.Rounded.List,
                                     label = "选集",
                                     tag = "episodes",
                                     onFocusedTagChange = { focusedRoundTag = it },
@@ -3845,7 +3881,7 @@ private fun CinemaPlayerRoot(
                             }
                             if (showAudio) {
                                 PlayerRoundButton(
-                                    icon = Icons.Outlined.Audiotrack,
+                                    icon = Icons.Rounded.Audiotrack,
                                     label = "音轨",
                                     tag = "audio",
                                     onFocusedTagChange = { focusedRoundTag = it },
@@ -3856,7 +3892,7 @@ private fun CinemaPlayerRoot(
                                 )
                             }
                             PlayerRoundButton(
-                                icon = Icons.Outlined.Subtitles,
+                                icon = Icons.Rounded.Subtitles,
                                 label = "字幕",
                                 tag = "subtitle",
                                 onFocusedTagChange = { focusedRoundTag = it },
@@ -3866,7 +3902,7 @@ private fun CinemaPlayerRoot(
                                 onClick = { activeDrawer = DrawerType.SUBTITLE }
                             )
                             PlayerRoundButton(
-                                icon = Icons.Outlined.Speed,
+                                icon = Icons.Rounded.Speed,
                                 label = "倍速",
                                 tag = "speed",
                                 onFocusedTagChange = { focusedRoundTag = it },
@@ -3876,7 +3912,7 @@ private fun CinemaPlayerRoot(
                                 onClick = { activeDrawer = DrawerType.SPEED }
                             )
                             PlayerRoundButton(
-                                icon = Icons.Outlined.Hd,
+                                icon = Icons.Rounded.Hd,
                                 label = activeVariant?.shortBadge?.takeIf { it.isNotBlank() } ?: "画质",
                                 tag = "quality",
                                 onFocusedTagChange = { focusedRoundTag = it },
@@ -3886,7 +3922,7 @@ private fun CinemaPlayerRoot(
                                 onClick = { activeDrawer = DrawerType.QUALITY }
                             )
                             PlayerRoundButton(
-                                icon = Icons.Outlined.MoreVert,
+                                icon = Icons.Rounded.MoreHoriz,
                                 label = "更多",
                                 tag = "more",
                                 onFocusedTagChange = { focusedRoundTag = it },
@@ -4009,15 +4045,23 @@ private fun CinemaPlayerRoot(
                         if (badge != null) {
                             Box(
                                 modifier = Modifier
-                                    .clip(RoundedCornerShape(6.dp))
-                                    .background(Color.White.copy(alpha = 0.10f))
-                                    .padding(horizontal = 8.dp, vertical = 3.dp)
+                                    .clip(RoundedCornerShape(50))
+                                    .background(Color.White.copy(alpha = 0.12f))
+                                    .border(1.dp, Color.White.copy(alpha = 0.18f), RoundedCornerShape(50))
+                                    .padding(horizontal = 9.dp, vertical = 3.dp)
                             ) {
-                                Text(badge, color = Color(0xFFF2F2F7).copy(alpha = 0.85f), fontSize = 11.sp, fontWeight = FontWeight.Medium)
+                                Text(badge, color = Color(0xFFF2F2F7), fontSize = 11.sp, fontWeight = FontWeight.SemiBold)
                             }
                         }
                     }
                     Spacer(Modifier.height(10.dp))
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(1.dp)
+                            .background(Color.White.copy(alpha = 0.08f))
+                    )
+                    Spacer(Modifier.height(6.dp))
 
                     GlassSectionLabel("画面比例")
                     val aspectModes = AspectScaleMode.entries
@@ -4034,7 +4078,7 @@ private fun CinemaPlayerRoot(
 
                     GlassSectionLabel("播放设置")
                     GlassOptionRow(
-                        icon = Icons.Outlined.FastForward,
+                        icon = Icons.Rounded.FastForward,
                         title = "自动连播下一集",
                         trailing = if (store.prefs.autoPlayNext) "开" else "关",
                         selected = store.prefs.autoPlayNext,
@@ -4044,7 +4088,7 @@ private fun CinemaPlayerRoot(
                         }
                     )
                     GlassOptionRow(
-                        icon = Icons.Outlined.Tune,
+                        icon = Icons.Rounded.Tune,
                         title = "进度条常显",
                         trailing = if (store.prefs.playerProgressAlwaysOn) "开" else "关",
                         selected = store.prefs.playerProgressAlwaysOn,
@@ -4058,7 +4102,7 @@ private fun CinemaPlayerRoot(
                     val remain = sleepTimerRemainingSec
                     if (remain > 0) {
                         GlassOptionRow(
-                            icon = Icons.Outlined.TimerOff,
+                            icon = Icons.Rounded.TimerOff,
                             title = "取消定时",
                             trailing = "剩 ${remain / 60} 分",
                             selected = true,
@@ -4079,7 +4123,7 @@ private fun CinemaPlayerRoot(
                     Spacer(Modifier.height(10.dp))
                     // 3.6 三级菜单：媒体信息入口行（BACK 从信息面板回到此行，再 BACK 关面板）
                     GlassOptionRow(
-                        icon = Icons.Outlined.Info,
+                        icon = Icons.Rounded.Info,
                         title = "媒体信息",
                         trailing = "›",
                         focusRequester = mediaInfoRowFocus,
@@ -4122,15 +4166,23 @@ private fun CinemaPlayerRoot(
                         if (panelBadge != null) {
                             Box(
                                 modifier = Modifier
-                                    .clip(RoundedCornerShape(6.dp))
-                                    .background(Color.White.copy(alpha = 0.10f))
-                                    .padding(horizontal = 8.dp, vertical = 3.dp)
+                                    .clip(RoundedCornerShape(50))
+                                    .background(Color.White.copy(alpha = 0.12f))
+                                    .border(1.dp, Color.White.copy(alpha = 0.18f), RoundedCornerShape(50))
+                                    .padding(horizontal = 9.dp, vertical = 3.dp)
                             ) {
-                                Text(panelBadge, color = Color(0xFFF2F2F7).copy(alpha = 0.85f), fontSize = 11.sp, fontWeight = FontWeight.Medium)
+                                Text(panelBadge, color = Color(0xFFF2F2F7), fontSize = 11.sp, fontWeight = FontWeight.SemiBold)
                             }
                         }
                     }
                     Spacer(Modifier.height(10.dp))
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(1.dp)
+                            .background(Color.White.copy(alpha = 0.08f))
+                    )
+                    Spacer(Modifier.height(8.dp))
 
                     when (activeDrawer) {
                         DrawerType.QUALITY -> {
@@ -4708,15 +4760,15 @@ private fun CinemaScrubberBar(
         Canvas(
             modifier = Modifier
                 .fillMaxWidth()
-                .height(14.dp)
+                .height(16.dp)
         ) {
-            // 3.4 打磨：细轨道约 3dp；聚焦或拖动时略加粗并出现纯白小圆点 + 柔光
-            val trackH = if (showActive) 4.dp.toPx() else 3.dp.toPx()
+            // v75 Qplayer 进度条：未聚焦 3.5dp 细腻轨道；聚焦/拖动加粗到 5dp 并浮出纯白拇指 + 柔光
+            val trackH = if (showActive) 5.dp.toPx() else 3.5.dp.toPx()
             val cy = size.height / 2f
             val corner = CornerRadius(trackH / 2f, trackH / 2f)
 
             drawRoundRect(
-                color = Color.White.copy(alpha = if (showActive) 0.36f else 0.30f),
+                color = Color.White.copy(alpha = if (showActive) 0.34f else 0.24f),
                 topLeft = Offset(0f, cy - trackH / 2f),
                 size = Size(size.width, trackH),
                 cornerRadius = corner
@@ -4745,23 +4797,23 @@ private fun CinemaScrubberBar(
             if (showActive) {
                 val thumbX = playW.coerceIn(0f, size.width)
                 drawCircle(
-                    color = Color.White.copy(alpha = 0.28f),
-                    radius = 8.dp.toPx(),
+                    color = Color.White.copy(alpha = 0.24f),
+                    radius = 9.5.dp.toPx(),
                     center = Offset(thumbX, cy)
                 )
                 drawCircle(
                     color = Color.White,
-                    radius = 4.5.dp.toPx(),
+                    radius = 5.dp.toPx(),
                     center = Offset(thumbX, cy)
                 )
             }
         }
 
-        // 3.4 拖动预览胶囊：「目标时间 · 偏移量」
+        // 拖动预览胶囊：「目标时间 · 偏移量」（统一圆角胶囊）
         if (previewMs != null && barWidthPx > 0) {
             val density = LocalDensity.current
             val barWidthDp = with(density) { barWidthPx.toDp() }
-            val bubbleW = 120.dp
+            val bubbleW = 128.dp
             val xDp = with(density) { (shownProgress.coerceIn(0f, 1f) * barWidthPx).toDp() }
             val bubbleX = (xDp - bubbleW / 2f).coerceIn(0.dp, (barWidthDp - bubbleW).coerceAtLeast(0.dp))
             val offsetText = previewOffsetMs?.let { off ->
@@ -4772,16 +4824,16 @@ private fun CinemaScrubberBar(
                 contentAlignment = Alignment.Center,
                 modifier = Modifier
                     .align(Alignment.TopStart)
-                    .offset(x = bubbleX, y = (-26).dp)
-                    .size(width = bubbleW, height = 20.dp)
-                    .clip(RoundedCornerShape(6.dp))
-                    .background(Color.Black.copy(alpha = 0.72f))
-                    .border(1.dp, Color.White.copy(alpha = 0.18f), RoundedCornerShape(6.dp))
+                    .offset(x = bubbleX, y = (-28).dp)
+                    .size(width = bubbleW, height = 22.dp)
+                    .clip(RoundedCornerShape(50))
+                    .background(Color(0xEB18181C))
+                    .border(1.dp, Color.White.copy(alpha = 0.16f), RoundedCornerShape(50))
             ) {
                 Text(
                     text = "${formatDurationMs(previewMs)}$offsetText",
-                    color = Color.White,
-                    fontSize = 10.sp,
+                    color = Color(0xFFF2F2F7),
+                    fontSize = 10.5.sp,
                     lineHeight = 12.sp,
                     fontWeight = FontWeight.SemiBold,
                     fontFamily = FontFamily.Monospace,
@@ -4792,12 +4844,9 @@ private fun CinemaScrubberBar(
     }
 }
 
-/** 3.4 打磨：底部栏圆形玻璃按钮。
- *  - 尺寸统一（约屏高 4.5% 直径），暂停键不再大一号
- *  - 材质：白 12% 填充 + 1px 白 25% 描边（视频面为 SurfaceView 硬件层，
- *    Compose 渲染特效无法对其真模糊，用高透填充近似玻璃质感）
- *  - 聚焦：白底深色图标 + 1.10 放大 + 上方浮出功能名小标签
- *  - 禁用态半透明置灰（Q4） */
+/** v75 Qplayer 统一风格底部圆形控制按钮：
+ *  - 未聚焦：深色半透明玻璃底（#18181C @74%）+ 白 16% 细描边；启用项（highlight）用白 20% 提亮底与聚焦纯白清晰区分；
+ *  - 聚焦：纯白实底 + 深色图标 + 1.08 轻放大 + 上方圆角胶囊功能标签；150ms 平滑颜色过渡。 */
 @Composable
 private fun PlayerRoundButton(
     icon: androidx.compose.ui.graphics.vector.ImageVector,
@@ -4809,12 +4858,12 @@ private fun PlayerRoundButton(
     onFocusedTagChange: (String?) -> Unit = {},
     onClick: () -> Unit,
     modifier: Modifier = Modifier,
-    diameter: androidx.compose.ui.unit.Dp = 24.dp
+    diameter: androidx.compose.ui.unit.Dp = 34.dp
 ) {
     var focused by remember { mutableStateOf(false) }
     val scale by animateFloatAsState(
-        targetValue = if (focused && enabled) 1.10f else 1f,
-        animationSpec = tween(durationMillis = 200),
+        targetValue = if (focused && enabled) 1.08f else 1f,
+        animationSpec = tween(durationMillis = 150),
         label = "roundBtnScale"
     )
     val labelAlpha by animateFloatAsState(
@@ -4822,11 +4871,40 @@ private fun PlayerRoundButton(
         animationSpec = tween(durationMillis = 150),
         label = "roundBtnLabelAlpha"
     )
-    val iconTint = when {
-        !enabled -> Color.White.copy(alpha = 0.30f)
-        focused -> Color(0xFF1C1C1E)
-        else -> Color(0xFFF2F2F7)
-    }
+    val bgColor by animateColorAsState(
+        targetValue = when {
+            !enabled -> Color.White.copy(alpha = 0.06f)
+            focused -> Color.White
+            highlight -> Color.White.copy(alpha = 0.22f)
+            else -> Color(0xBD18181C)
+        },
+        animationSpec = tween(durationMillis = 150),
+        label = "roundBtnBg"
+    )
+    val borderColor by animateColorAsState(
+        targetValue = when {
+            !enabled -> Color.White.copy(alpha = 0.08f)
+            focused -> Color.White
+            highlight -> Color.White.copy(alpha = 0.36f)
+            else -> Color.White.copy(alpha = 0.16f)
+        },
+        animationSpec = tween(durationMillis = 150),
+        label = "roundBtnBorder"
+    )
+    val iconTint by animateColorAsState(
+        targetValue = when {
+            !enabled -> Color.White.copy(alpha = 0.30f)
+            focused -> Color(0xFF12151C)
+            else -> Color(0xFFF2F2F7)
+        },
+        animationSpec = tween(durationMillis = 150),
+        label = "roundBtnIcon"
+    )
+    val shadowAnim by animateDpAsState(
+        targetValue = if (focused && enabled) 12.dp else 0.dp,
+        animationSpec = tween(durationMillis = 150),
+        label = "roundBtnShadow"
+    )
     Box(
         contentAlignment = Alignment.Center,
         modifier = modifier
@@ -4837,6 +4915,9 @@ private fun PlayerRoundButton(
                 .graphicsLayer {
                     scaleX = scale
                     scaleY = scale
+                    shape = CircleShape
+                    clip = false
+                    shadowElevation = shadowAnim.toPx()
                 }
                 .size(diameter)
                 .onFocusChanged {
@@ -4845,35 +4926,19 @@ private fun PlayerRoundButton(
                 }
                 .then(if (focusRequester != null) Modifier.focusRequester(focusRequester) else Modifier)
                 .clip(CircleShape)
-                .background(
-                    when {
-                        focused -> Color(0xFFF2F2F7)
-                        highlight -> Color(0xE0262A36)
-                        !enabled -> Color(0x6616181F)
-                        else -> Color(0xCC16181F)
-                    }
-                )
-                .border(
-                    width = 1.dp,
-                    color = when {
-                        focused -> Color.White
-                        highlight -> Color.White.copy(alpha = 0.38f)
-                        !enabled -> Color.White.copy(alpha = 0.08f)
-                        else -> Color.White.copy(alpha = 0.16f)
-                    },
-                    shape = CircleShape
-                )
+                .background(bgColor)
+                .border(width = 1.dp, color = borderColor, shape = CircleShape)
                 .clickable(enabled = enabled, interactionSource = remember { MutableInteractionSource() }, indication = null, onClick = onClick)
         ) {
             Icon(
                 imageVector = icon,
                 contentDescription = label,
                 tint = iconTint,
-                modifier = Modifier.size(diameter * 0.52f)
+                modifier = Modifier.size(diameter * 0.54f)
             )
         }
 
-        // 聚焦时按钮上方居中浮出同款深岩胶囊标签
+        // 聚焦时按钮上方居中浮出 Qplayer 统一风格胶囊标签
         if (labelAlpha > 0.01f) {
             Box(
                 contentAlignment = Alignment.Center,
@@ -4882,14 +4947,14 @@ private fun PlayerRoundButton(
                     .graphicsLayer { alpha = labelAlpha }
                     .offset(y = -(diameter + 4.dp))
                     .clip(RoundedCornerShape(50))
-                    .background(Color(0xF216181F))
-                    .border(1.dp, Color.White.copy(alpha = 0.14f), RoundedCornerShape(50))
-                    .padding(horizontal = 9.dp, vertical = 3.dp)
+                    .background(Color(0xEB18181C))
+                    .border(1.dp, Color.White.copy(alpha = 0.16f), RoundedCornerShape(50))
+                    .padding(horizontal = 10.dp, vertical = 3.dp)
             ) {
                 Text(
                     text = label,
                     color = Color(0xFFF2F2F7),
-                    fontSize = 10.sp,
+                    fontSize = 10.5.sp,
                     fontWeight = FontWeight.SemiBold,
                     maxLines = 1,
                     softWrap = false
@@ -4899,13 +4964,13 @@ private fun PlayerRoundButton(
     }
 }
 
-/** 方案 B：右侧全高侧栏容器（Infuse / Apple TV 深岩实底风格，95% 不透明彻底杜绝穿字）。 */
+/** v75 Qplayer 统一风格右侧菜单抽屉容器：深色半透明玻璃底 + 顶部轻高光 + 24dp 左侧圆角 + 发丝描边。 */
 @Composable
 private fun PlayerSideDrawer(
     width: androidx.compose.ui.unit.Dp,
     content: @Composable () -> Unit
 ) {
-    val shape = RoundedCornerShape(topStart = 20.dp, bottomStart = 20.dp)
+    val shape = RoundedCornerShape(topStart = 24.dp, bottomStart = 24.dp)
     Box(
         modifier = Modifier
             .fillMaxHeight()
@@ -4915,40 +4980,130 @@ private fun PlayerSideDrawer(
                 clip = true
                 shadowElevation = 24.dp.toPx()
             }
-            .background(Color(0xF2101216), shape)
-            .border(1.dp, Color.White.copy(alpha = 0.10f), shape)
+            .background(Color(0xEB18181C), shape)
+            .background(
+                Brush.verticalGradient(
+                    colors = listOf(Color.White.copy(alpha = 0.05f), Color.Transparent)
+                ),
+                shape
+            )
+            .border(1.dp, Color.White.copy(alpha = 0.12f), shape)
     ) {
         content()
     }
 }
 
-/** 字幕颜色 5 档选择行（跟随原色 + 4 档实体色，带圆点色块）。 */
+/** Qplayer 统一风格播放页弹窗胶囊按钮（错误面板 / 自动连播提示共用）。 */
+@Composable
+private fun PlayerActionPill(
+    label: String,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+    icon: androidx.compose.ui.graphics.vector.ImageVector? = null,
+    emphasized: Boolean = false,
+    focusRequester: FocusRequester? = null
+) {
+    val interaction = remember { MutableInteractionSource() }
+    val focused by interaction.collectIsFocusedAsState()
+    val shape = RoundedCornerShape(50)
+    val bg by animateColorAsState(
+        targetValue = when {
+            focused -> Color.White
+            emphasized -> Color.White.copy(alpha = 0.20f)
+            else -> Color.White.copy(alpha = 0.09f)
+        },
+        animationSpec = tween(150),
+        label = "playerPillBg"
+    )
+    val border by animateColorAsState(
+        targetValue = when {
+            focused -> Color.White
+            emphasized -> Color.White.copy(alpha = 0.30f)
+            else -> Color.White.copy(alpha = 0.14f)
+        },
+        animationSpec = tween(150),
+        label = "playerPillBorder"
+    )
+    val fg by animateColorAsState(
+        targetValue = if (focused) Color(0xFF12151C) else Color(0xFFF2F2F7),
+        animationSpec = tween(150),
+        label = "playerPillFg"
+    )
+    Row(
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.Center,
+        modifier = modifier
+            .height(36.dp)
+            .clip(shape)
+            .background(bg)
+            .border(1.dp, border, shape)
+            .then(if (focusRequester != null) Modifier.focusRequester(focusRequester) else Modifier)
+            .clickable(interactionSource = interaction, indication = null, onClick = onClick)
+            .padding(horizontal = 16.dp)
+    ) {
+        if (icon != null) {
+            Icon(icon, contentDescription = null, tint = fg, modifier = Modifier.size(16.dp))
+            Spacer(Modifier.width(6.dp))
+        }
+        Text(
+            text = label,
+            color = fg,
+            fontSize = 13.sp,
+            fontWeight = if (focused || emphasized) FontWeight.SemiBold else FontWeight.Medium,
+            maxLines = 1
+        )
+    }
+}
+
+/** 字幕颜色 5 档选择行（跟随原色 + 4 档实体色，聚焦纯白底深字、选中半透白框一眼可分）。 */
 @Composable
 private fun SubtitleColorRow(
     selectedId: String,
     onPick: (String) -> Unit
 ) {
-    Row(horizontalArrangement = Arrangement.spacedBy(4.dp), modifier = Modifier.fillMaxWidth()) {
+    Row(horizontalArrangement = Arrangement.spacedBy(5.dp), modifier = Modifier.fillMaxWidth()) {
         subtitleColorPresets.forEach { (id, label, swatch) ->
             val interaction = remember { MutableInteractionSource() }
             val focused by interaction.collectIsFocusedAsState()
             val selected = id == selectedId
+            val bg by animateColorAsState(
+                targetValue = when {
+                    focused -> Color.White
+                    selected -> Color.White.copy(alpha = 0.20f)
+                    else -> Color.White.copy(alpha = 0.07f)
+                },
+                animationSpec = tween(150),
+                label = "subColorBg"
+            )
+            val border by animateColorAsState(
+                targetValue = when {
+                    focused -> Color.White
+                    selected -> Color.White.copy(alpha = 0.30f)
+                    else -> Color.White.copy(alpha = 0.10f)
+                },
+                animationSpec = tween(150),
+                label = "subColorBorder"
+            )
+            val fg by animateColorAsState(
+                targetValue = when {
+                    focused -> Color(0xFF12151C)
+                    selected -> Color.White
+                    else -> Color(0xFFF2F2F7).copy(alpha = 0.86f)
+                },
+                animationSpec = tween(150),
+                label = "subColorFg"
+            )
             Row(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.Center,
                 modifier = Modifier
                     .weight(1f)
-                    .heightIn(min = 32.dp)
+                    .heightIn(min = 34.dp)
                     .clip(RoundedCornerShape(50))
-                    .background(
-                        when {
-                            focused -> Color(0xFFF2F2F7)
-                            selected -> Color.White.copy(alpha = 0.16f)
-                            else -> Color.White.copy(alpha = 0.08f)
-                        }
-                    )
+                    .background(bg)
+                    .border(1.dp, border, RoundedCornerShape(50))
                     .clickable(interactionSource = interaction, indication = null, onClick = { onPick(id) })
-                    .padding(horizontal = 3.dp, vertical = 4.dp)
+                    .padding(horizontal = 4.dp, vertical = 4.dp)
             ) {
                 Box(
                     modifier = Modifier
@@ -4975,11 +5130,7 @@ private fun SubtitleColorRow(
                 Spacer(Modifier.width(3.dp))
                 Text(
                     text = label,
-                    color = when {
-                        focused -> Color(0xFF1C1C1E)
-                        selected -> Color.White
-                        else -> Color(0xFFF2F2F7).copy(alpha = 0.88f)
-                    },
+                    color = fg,
                     fontSize = 10.sp,
                     fontWeight = if (focused || selected) FontWeight.SemiBold else FontWeight.Medium,
                     maxLines = 1
@@ -4993,12 +5144,12 @@ private fun SubtitleColorRow(
 private fun GlassSectionLabel(text: String) {
     Text(
         text = text,
-        color = Color(0xFF8E8E93),
-        fontSize = 11.sp,
+        color = Color(0xFF9A9AA1),
+        fontSize = 11.5.sp,
         fontWeight = FontWeight.SemiBold,
-        letterSpacing = 0.8.sp,
+        letterSpacing = 0.6.sp,
         maxLines = 1,
-        modifier = Modifier.padding(start = 4.dp, top = 12.dp, bottom = 5.dp)
+        modifier = Modifier.padding(start = 4.dp, top = 12.dp, bottom = 6.dp)
     )
 }
 
@@ -5014,20 +5165,42 @@ private fun GlassPillChoice(
             val interaction = remember { MutableInteractionSource() }
             val focused by interaction.collectIsFocusedAsState()
             val selected = idx == selectedIndex
+            val bg by animateColorAsState(
+                targetValue = when {
+                    focused -> Color.White
+                    selected -> Color.White.copy(alpha = 0.20f)
+                    else -> Color.White.copy(alpha = 0.07f)
+                },
+                animationSpec = tween(150),
+                label = "pillChoiceBg"
+            )
+            val border by animateColorAsState(
+                targetValue = when {
+                    focused -> Color.White
+                    selected -> Color.White.copy(alpha = 0.30f)
+                    else -> Color.White.copy(alpha = 0.10f)
+                },
+                animationSpec = tween(150),
+                label = "pillChoiceBorder"
+            )
+            val fg by animateColorAsState(
+                targetValue = when {
+                    focused -> Color(0xFF12151C)
+                    selected -> Color.White
+                    else -> Color(0xFFF2F2F7).copy(alpha = 0.86f)
+                },
+                animationSpec = tween(150),
+                label = "pillChoiceFg"
+            )
             Row(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.Center,
                 modifier = Modifier
                     .weight(1f)
-                    .heightIn(min = 32.dp)
+                    .heightIn(min = 34.dp)
                     .clip(RoundedCornerShape(50))
-                    .background(
-                        when {
-                            focused -> Color(0xFFF2F2F7)
-                            selected -> Color.White.copy(alpha = 0.16f)
-                            else -> Color.White.copy(alpha = 0.08f)
-                        }
-                    )
+                    .background(bg)
+                    .border(1.dp, border, RoundedCornerShape(50))
                     .then(
                         if (idx == 0 && focusRequester != null) Modifier.focusRequester(focusRequester)
                         else Modifier
@@ -5037,20 +5210,16 @@ private fun GlassPillChoice(
             ) {
                 if (selected) {
                     Icon(
-                        Icons.Outlined.Check,
+                        Icons.Rounded.Check,
                         contentDescription = null,
-                        tint = if (focused) Color(0xFF1C1C1E) else Color.White,
-                        modifier = Modifier.size(12.dp)
+                        tint = fg,
+                        modifier = Modifier.size(13.dp)
                     )
                     Spacer(Modifier.width(3.dp))
                 }
                 Text(
                     text = label,
-                    color = when {
-                        focused -> Color(0xFF1C1C1E)
-                        selected -> Color.White
-                        else -> Color(0xFFF2F2F7).copy(alpha = 0.88f)
-                    },
+                    color = fg,
                     fontSize = 11.5.sp,
                     fontWeight = if (focused || selected) FontWeight.SemiBold else FontWeight.Medium,
                     maxLines = 1
@@ -5075,27 +5244,60 @@ private fun GlassOptionRow(
     val interaction = remember { MutableInteractionSource() }
     val focused by interaction.collectIsFocusedAsState()
     val isFocused = enabled && focused
+    val rowShape = RoundedCornerShape(12.dp)
+    val bg by animateColorAsState(
+        targetValue = when {
+            !enabled -> Color.White.copy(alpha = 0.04f)
+            isFocused -> Color.White
+            selected -> Color.White.copy(alpha = 0.16f)
+            else -> Color.Transparent
+        },
+        animationSpec = tween(150),
+        label = "optRowBg"
+    )
+    val border by animateColorAsState(
+        targetValue = when {
+            !enabled -> Color.Transparent
+            isFocused -> Color.White
+            selected -> Color.White.copy(alpha = 0.24f)
+            else -> Color.Transparent
+        },
+        animationSpec = tween(150),
+        label = "optRowBorder"
+    )
+    val titleColor by animateColorAsState(
+        targetValue = when {
+            !enabled -> Color(0xFFF2F2F7).copy(alpha = 0.34f)
+            isFocused -> Color(0xFF12151C)
+            else -> Color(0xFFF2F2F7).copy(alpha = 0.94f)
+        },
+        animationSpec = tween(150),
+        label = "optRowTitle"
+    )
+    val subColor by animateColorAsState(
+        targetValue = when {
+            !enabled -> Color.White.copy(alpha = 0.26f)
+            isFocused -> Color(0xFF12151C).copy(alpha = 0.65f)
+            else -> Color(0xFF9A9AA1)
+        },
+        animationSpec = tween(150),
+        label = "optRowSub"
+    )
     Row(
         verticalAlignment = Alignment.CenterVertically,
         modifier = Modifier
             .fillMaxWidth()
             .padding(vertical = 2.dp)
-            .heightIn(min = 34.dp)
-            .clip(RoundedCornerShape(11.dp))
-            .background(
-                when {
-                    !enabled -> Color.White.copy(alpha = 0.04f)
-                    isFocused -> Color(0xFFF2F2F7)
-                    selected -> Color.White.copy(alpha = 0.14f)
-                    else -> Color.Transparent
-                }
-            )
+            .heightIn(min = 38.dp)
+            .clip(rowShape)
+            .background(bg)
+            .border(1.dp, border, rowShape)
             .then(if (enabled && focusRequester != null) Modifier.focusRequester(focusRequester) else Modifier)
             .then(
                 if (enabled) Modifier.clickable(interactionSource = interaction, indication = null, onClick = onClick)
                 else Modifier
             )
-            .padding(horizontal = 10.dp, vertical = 6.dp)
+            .padding(horizontal = 12.dp, vertical = 7.dp)
     ) {
         if (icon != null) {
             Icon(
@@ -5103,21 +5305,17 @@ private fun GlassOptionRow(
                 contentDescription = null,
                 tint = when {
                     !enabled -> Color(0xFFF2F2F7).copy(alpha = 0.30f)
-                    isFocused -> Color(0xFF1C1C1E)
-                    else -> Color(0xFFF2F2F7).copy(alpha = 0.85f)
+                    isFocused -> Color(0xFF12151C)
+                    else -> Color(0xFFF2F2F7).copy(alpha = 0.88f)
                 },
-                modifier = Modifier.size(15.dp)
+                modifier = Modifier.size(16.dp)
             )
-            Spacer(Modifier.width(9.dp))
+            Spacer(Modifier.width(10.dp))
         }
         if (subtitle.isNullOrBlank()) {
             Text(
                 text = title,
-                color = when {
-                    !enabled -> Color(0xFFF2F2F7).copy(alpha = 0.34f)
-                    isFocused -> Color(0xFF1C1C1E)
-                    else -> Color(0xFFF2F2F7).copy(alpha = 0.92f)
-                },
+                color = titleColor,
                 fontSize = 13.sp,
                 fontWeight = if (isFocused || (enabled && selected)) FontWeight.SemiBold else FontWeight.Medium,
                 maxLines = titleMaxLines,
@@ -5128,11 +5326,7 @@ private fun GlassOptionRow(
             Column(modifier = Modifier.weight(1f)) {
                 Text(
                     text = title,
-                    color = when {
-                        !enabled -> Color(0xFFF2F2F7).copy(alpha = 0.34f)
-                        isFocused -> Color(0xFF1C1C1E)
-                        else -> Color(0xFFF2F2F7).copy(alpha = 0.92f)
-                    },
+                    color = titleColor,
                     fontSize = 13.sp,
                     fontWeight = if (isFocused || (enabled && selected)) FontWeight.SemiBold else FontWeight.Medium,
                     maxLines = titleMaxLines,
@@ -5140,11 +5334,7 @@ private fun GlassOptionRow(
                 )
                 Text(
                     text = subtitle,
-                    color = when {
-                        !enabled -> Color.White.copy(alpha = 0.26f)
-                        isFocused -> Color(0xFF1C1C1E).copy(alpha = 0.65f)
-                        else -> Color.White.copy(alpha = 0.56f)
-                    },
+                    color = subColor,
                     fontSize = 10.5.sp,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis
@@ -5157,62 +5347,26 @@ private fun GlassOptionRow(
                 text = trailing,
                 color = when {
                     !enabled -> Color.White.copy(alpha = 0.30f)
-                    isFocused -> Color(0xFF1C1C1E).copy(alpha = 0.78f)
-                    selected -> Color.White.copy(alpha = 0.88f)
-                    else -> Color.White.copy(alpha = 0.58f)
+                    isFocused -> Color(0xFF12151C).copy(alpha = 0.78f)
+                    selected -> Color.White.copy(alpha = 0.90f)
+                    else -> Color(0xFF9A9AA1)
                 },
-                fontSize = 11.sp
+                fontSize = 11.5.sp
             )
         }
         if (enabled && selected) {
-            Spacer(Modifier.width(5.dp))
+            Spacer(Modifier.width(6.dp))
             Icon(
-                Icons.Outlined.Check,
+                Icons.Rounded.Check,
                 contentDescription = null,
-                tint = if (isFocused) Color(0xFF1C1C1E) else Color.White,
-                modifier = Modifier.size(14.dp)
+                tint = if (isFocused) Color(0xFF12151C) else Color(0xFF8FD3B6),
+                modifier = Modifier.size(15.dp)
             )
         }
     }
 }
 
-@Composable
-private fun DrawerOptionTile(
-    title: String,
-    subtitle: String,
-    selected: Boolean,
-    onClick: () -> Unit,
-    focusRequester: FocusRequester? = null
-) {
-    Surface(
-        onClick = onClick,
-        shape = RoundedCornerShape(10.dp),
-        color = if (selected) ObsidianColors.AccentDim else ObsidianColors.Card,
-        border = BorderStroke(1.dp, if (selected) ObsidianColors.Accent else ObsidianColors.BorderSubtle),
-        modifier = Modifier
-            .fillMaxWidth()
-            .then(if (focusRequester != null) Modifier.focusRequester(focusRequester) else Modifier)
-            .tvFocusHighlight(scaleWhenFocused = 1.02f, cornerRadius = 10.dp)
-    ) {
-        Column(modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp)) {
-            Text(
-                text = title,
-                color = if (selected) ObsidianColors.AccentBright else ObsidianColors.TextPrimary,
-                style = MaterialTheme.typography.titleMedium,
-                maxLines = 2,
-                overflow = TextOverflow.Ellipsis
-            )
-            if (subtitle.isNotBlank()) {
-                Spacer(Modifier.height(2.dp))
-                Text(subtitle, color = ObsidianColors.TextMuted, style = MaterialTheme.typography.labelSmall)
-            }
-        }
-    }
-}
-
-/** 3.6 选集网格小片：整片走 GlassSurface 基准档：
- *  聚焦 = 纯白实底深色字（红线）；当前集 = 勾 + 浅灰底（#8A94A4 @36% + 浅 rim）；
- *  未选 = 透明底 + 白 15% rim（H14 与「更多」面板选中语义统一） */
+/** v75 选集网格小片：聚焦纯白底深字，当前集半透白底+薄荷绿勾+发丝描边一眼可分，未选轻玻璃底。 */
 @Composable
 private fun GlassEpisodeChip(
     label: String,
@@ -5222,41 +5376,60 @@ private fun GlassEpisodeChip(
 ) {
     val interaction = remember { MutableInteractionSource() }
     val focused by interaction.collectIsFocusedAsState()
+    val chipShape = RoundedCornerShape(11.dp)
+    val bg by animateColorAsState(
+        targetValue = when {
+            focused -> Color.White
+            selected -> Color.White.copy(alpha = 0.20f)
+            else -> Color.White.copy(alpha = 0.08f)
+        },
+        animationSpec = tween(150),
+        label = "epChipBg"
+    )
+    val border by animateColorAsState(
+        targetValue = when {
+            focused -> Color.White
+            selected -> Color.White.copy(alpha = 0.30f)
+            else -> Color.White.copy(alpha = 0.12f)
+        },
+        animationSpec = tween(150),
+        label = "epChipBorder"
+    )
+    val fg by animateColorAsState(
+        targetValue = when {
+            focused -> Color(0xFF12151C)
+            selected -> Color.White
+            else -> Color(0xFFF2F2F7).copy(alpha = 0.88f)
+        },
+        animationSpec = tween(150),
+        label = "epChipFg"
+    )
     Row(
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.Center,
         modifier = Modifier
             .fillMaxWidth()
-            .heightIn(min = 34.dp)
-            .clip(RoundedCornerShape(10.dp))
-            .background(
-                when {
-                    focused -> Color(0xFFF2F2F7)
-                    selected -> Color.White.copy(alpha = 0.16f)
-                    else -> Color.White.copy(alpha = 0.08f)
-                }
-            )
+            .heightIn(min = 38.dp)
+            .clip(chipShape)
+            .background(bg)
+            .border(1.dp, border, chipShape)
             .then(if (focusRequester != null) Modifier.focusRequester(focusRequester) else Modifier)
             .clickable(interactionSource = interaction, indication = null, onClick = onClick)
             .padding(horizontal = 6.dp, vertical = 6.dp)
     ) {
         if (selected) {
             Icon(
-                Icons.Outlined.Check,
+                Icons.Rounded.Check,
                 contentDescription = null,
-                tint = if (focused) Color(0xFF1C1C1E) else Color.White,
-                modifier = Modifier.size(12.dp)
+                tint = if (focused) Color(0xFF12151C) else Color(0xFF8FD3B6),
+                modifier = Modifier.size(13.dp)
             )
             Spacer(Modifier.width(3.dp))
         }
         Text(
             text = label,
-            color = when {
-                focused -> Color(0xFF1C1C1E)
-                selected -> Color.White
-                else -> Color(0xFFF2F2F7).copy(alpha = 0.88f)
-            },
-            fontSize = 12.sp,
+            color = fg,
+            fontSize = 12.5.sp,
             fontWeight = if (focused || selected) FontWeight.SemiBold else FontWeight.Medium,
             maxLines = 1
         )

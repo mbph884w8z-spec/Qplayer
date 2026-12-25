@@ -47,6 +47,7 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.MutableTransitionState
 import androidx.compose.animation.core.animateDpAsState
@@ -170,6 +171,7 @@ import com.quarkbox.app.ui.components.RottenTomatoMark
 import com.quarkbox.app.ui.components.TmdbMark
 import com.quarkbox.app.ui.components.MetaPill
 import com.quarkbox.app.ui.components.PosterArtwork
+import com.quarkbox.app.ui.library.DownscaleBlurDesatTransformation
 import com.quarkbox.app.ui.theme.AdaptiveLayout
 import com.quarkbox.app.ui.theme.ObsidianColors
 import com.quarkbox.app.ui.tv.tvFocusHighlight
@@ -367,8 +369,27 @@ fun MediaDetailScreen(
     }
     val scope = rememberCoroutineScope()
 
-    // H15 详情页改版：取消液态玻璃方向——播放键（白色实心）、编辑/识别（浅灰白实心）、
-    // 季选择器与选季菜单（深色实心面板）全部改为实色绘制，不再采样背景做模糊/折射。
+    // Emby 详情页背景模糊状态：焦点在顶部（播放/编辑/选季）时清晰剧照，下移到演职人员/资料区时切换为缓存模糊版 + 深色罩；
+    // 本地媒体详情页不启用该逻辑（严格通过 isEmbySource 隔离）。
+    var detailFocusZone by remember(item.id) { mutableStateOf(DetailFocusZone.TOP_HERO) }
+    val embyBlurAlpha by animateFloatAsState(
+        targetValue = if (EmbyDetailBackdropBlurPolicy.shouldBlurBackdrop(isEmbySource, detailFocusZone)) 1f else 0f,
+        animationSpec = tween(
+            durationMillis = EmbyDetailBackdropBlurPolicy.CROSSFADE_DURATION_MS,
+            easing = FastOutSlowInEasing
+        ),
+        label = "embyDetailBackdropBlurAlpha"
+    )
+    val embyBlurTransformation = remember {
+        DownscaleBlurDesatTransformation(
+            downscaleFactor = EmbyDetailBackdropBlurPolicy.BLUR_DOWNSCALE_FACTOR,
+            blurRadius = EmbyDetailBackdropBlurPolicy.BLUR_RADIUS,
+            saturation = EmbyDetailBackdropBlurPolicy.BLUR_SATURATION
+        )
+    }
+
+    // H15 详情页改版：取消液态玻璃方向——播放键、编辑/识别、
+    // 季选择器与选季菜单全部改为纯色/半透明实色绘制，不再采样背景做实时折射。
     val detailOverlayHost = remember { DetailOverlayHost() }
     CompositionLocalProvider(LocalDetailOverlay provides detailOverlayHost) {
     Box(modifier = Modifier.fillMaxSize().background(Color(0xFF040812))) {
@@ -386,6 +407,15 @@ fun MediaDetailScreen(
                 backdropUrl = item.meta?.backdropUrl,
                 hasCoverModel = coverModel != null
             )
+        }
+        val embyBlurModel: Any? = remember(isEmbySource, backdropSource, coverModel) {
+            if (!isEmbySource) null
+            else when (backdropSource) {
+                is DetailBackdropSource.LocalFile -> java.io.File(backdropSource.path)
+                is DetailBackdropSource.RemoteUrl -> backdropSource.url
+                DetailBackdropSource.CoverFallback -> coverModel
+                DetailBackdropSource.GradientFallback -> null
+            }
         }
         val fallbackGradientBrush = remember {
             Brush.verticalGradient(
@@ -457,6 +487,36 @@ fun MediaDetailScreen(
                         )
                     )
             )
+            // Emby 详情页专用：降采样模糊缓存层 + 30% 深色罩（350ms 交叉淡入淡出，无实时 RenderEffect）
+            if (isEmbySource && embyBlurModel != null) {
+                val blurRequest = remember(embyBlurModel, detailContext) {
+                    ImageRequest.Builder(detailContext)
+                        .data(embyBlurModel)
+                        .size(1920, 1080)
+                        .allowHardware(false)
+                        .transformations(embyBlurTransformation)
+                        .crossfade(false)
+                        .build()
+                }
+                Box(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .graphicsLayer { alpha = embyBlurAlpha }
+                ) {
+                    AsyncImage(
+                        model = blurRequest,
+                        contentDescription = null,
+                        contentScale = ContentScale.Crop,
+                        filterQuality = FilterQuality.Low,
+                        modifier = Modifier.fillMaxSize()
+                    )
+                    Box(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .background(Color.Black.copy(alpha = EmbyDetailBackdropBlurPolicy.BLUR_DARK_SCRIM_ALPHA))
+                    )
+                }
+            }
         }
 
         Column(modifier = Modifier.fillMaxSize()) {
@@ -490,6 +550,7 @@ fun MediaDetailScreen(
                         // 焦点系统的 bringIntoView 只做最小滚动（标题可能仍被裁切）。
                         // 首屏任一控件重新获得焦点后，把列表拉回顶部，标题区完整可见。
                         onHeroControlFocused = {
+                            detailFocusZone = DetailFocusZone.TOP_HERO
                             scope.launch {
                                 kotlinx.coroutines.delay(350L)
                                 runCatching { listState.scrollToItem(0) }
@@ -507,7 +568,12 @@ fun MediaDetailScreen(
                             selectedSeason = selectedSeason,
                             episodes = episodes,
                             progress = progress,
-                            onPlayFile = { onPlay(item, it) }
+                            onPlayFile = { onPlay(item, it) },
+                            onFocused = if (isEmbySource) {
+                                { detailFocusZone = DetailFocusZone.EPISODES }
+                            } else {
+                                {}
+                            }
                         )
                     }
                 }
@@ -516,37 +582,47 @@ fun MediaDetailScreen(
                 val castList = cast
                 if (!castList.isNullOrEmpty()) {
                     item(key = "cast") {
-                        DetailCastSection(castList)
+                        DetailCastSection(
+                            cast = castList,
+                            onFocused = if (isEmbySource) {
+                                { detailFocusZone = DetailFocusZone.LOWER_INFO }
+                            } else {
+                                {}
+                            }
+                        )
                     }
                 }
 
-                // ===== 资源信息（Emby 来源分组还原服务器 MediaSources/MediaStreams/章节/发行信息；自建片库保持现状）=====
+                // ===== 资源信息（Emby 来源重做为毛玻璃「媒体信息」合并面板 + 可聚焦章节 chips + 紧凑发行行；自建片库保持现状）=====
                 if (embyDisplay != null && embyDisplay.hasAnySection) {
-                    val hasRes = embyDisplay.resourceRows.isNotEmpty() || embyDisplay.versions.size > 1
-                    val hasVid = embyDisplay.videoStreamGroups.isNotEmpty()
-                    if (hasRes || hasVid) {
-                        item(key = "emby_source_video") {
-                            DetailEmbySourceAndVideoRow(
+                    val hasMediaInfo = embyDisplay.resourceRows.isNotEmpty() ||
+                        embyDisplay.versions.size > 1 ||
+                        embyDisplay.videoStreamGroups.isNotEmpty() ||
+                        embyDisplay.audioStreamLines.isNotEmpty() ||
+                        embyDisplay.subtitleStreamLines.isNotEmpty()
+                    if (hasMediaInfo) {
+                        item(key = "emby_media_info") {
+                            DetailEmbyMediaInfoPanel(
                                 display = embyDisplay,
-                                onSelectVersion = { selectedEmbyVersionIdx = it }
+                                onSelectVersion = { selectedEmbyVersionIdx = it },
+                                onFocused = { detailFocusZone = DetailFocusZone.LOWER_INFO }
                             )
-                        }
-                    }
-                    val hasAudio = embyDisplay.audioStreamLines.isNotEmpty()
-                    val hasSub = embyDisplay.subtitleStreamLines.isNotEmpty()
-                    if (hasAudio || hasSub) {
-                        item(key = "emby_audio_sub") {
-                            DetailEmbyAudioAndSubtitleRow(display = embyDisplay)
                         }
                     }
                     if (embyDisplay.chapterRows.isNotEmpty()) {
                         item(key = "emby_chapters") {
-                            DetailEmbyChaptersCard(chapters = embyDisplay.chapterRows)
+                            DetailEmbyChaptersSection(
+                                chapters = embyDisplay.chapterRows,
+                                onFocused = { detailFocusZone = DetailFocusZone.LOWER_INFO }
+                            )
                         }
                     }
                     if (embyDisplay.extraMetaRows.isNotEmpty()) {
                         item(key = "emby_extra_meta") {
-                            DetailEmbyExtraMetaCard(rows = embyDisplay.extraMetaRows)
+                            DetailEmbyExtraMetaRow(
+                                rows = embyDisplay.extraMetaRows,
+                                onFocused = { detailFocusZone = DetailFocusZone.LOWER_INFO }
+                            )
                         }
                     }
                 } else {
@@ -621,21 +697,45 @@ private fun PlayPrimaryButton(
 
     val interaction = remember { MutableInteractionSource() }
     val focused by interaction.collectIsFocusedAsState()
-    // 焦点在播放键上：轻微放大 + 阴影（键本身始终纯白不透明，焦点离开内容与底色都不变）
+    // v75：播放键与编辑键焦点区分（同一时刻仅聚焦键白底，150ms 平滑颜色过渡）
+    // - 聚焦：纯白底 + 浅灰满高进度填充 + 黑色图标与文字
+    // - 未聚焦：半透明灰底（白 20%）+ 白色（85%）左向右进度填充 + 白色图标与文字
     val scaleAnim by animateFloatAsState(
         targetValue = if (focused) 1.04f else 1f,
-        animationSpec = tween(durationMillis = 180),
+        animationSpec = tween(durationMillis = 150),
         label = "playBtnScale"
     )
     val shadowAnim by animateDpAsState(
         targetValue = if (focused) 24.dp else 0.dp,
-        animationSpec = tween(durationMillis = 180),
+        animationSpec = tween(durationMillis = 150),
         label = "playBtnShadow"
     )
+    val bgColor by animateColorAsState(
+        targetValue = if (focused) Color.White else Color.White.copy(alpha = 0.20f),
+        animationSpec = tween(durationMillis = 150),
+        label = "playBtnBg"
+    )
+    val contentColor by animateColorAsState(
+        targetValue = if (focused) Color(0xFF12151C) else Color.White,
+        animationSpec = tween(durationMillis = 150),
+        label = "playBtnContent"
+    )
+    val fullProgressFillColor by animateColorAsState(
+        targetValue = if (focused) Color(0xFFC9CED8) else Color.White.copy(alpha = 0.14f),
+        animationSpec = tween(durationMillis = 150),
+        label = "playBtnFullProgress"
+    )
+    val bottomProgressFillColor by animateColorAsState(
+        targetValue = if (focused) Color.Transparent else Color.White.copy(alpha = 0.85f),
+        animationSpec = tween(durationMillis = 150),
+        label = "playBtnBottomProgress"
+    )
+    val borderColor by animateColorAsState(
+        targetValue = if (focused) Color.White else Color.White.copy(alpha = 0.16f),
+        animationSpec = tween(durationMillis = 150),
+        label = "playBtnBorder"
+    )
 
-    val ink = Color(0xFF12151C)
-    // 键内已播进度填充色：浅灰，压在纯白底上从左往右铺满对应比例，深色文字在两种底色上都可读
-    val progressFill = Color(0xFFC9CED8)
     val shape = RoundedCornerShape(50)
     val focusMod = if (focusRequester != null) Modifier.focusRequester(focusRequester) else Modifier
 
@@ -650,7 +750,8 @@ private fun PlayPrimaryButton(
                 shadowElevation = shadowAnim.toPx()
             }
             .clip(shape)
-            .background(Color.White)
+            .background(bgColor)
+            .border(1.dp, borderColor, shape)
             .then(focusMod)
             // H17：宽度由调用方给定（约 1/4 屏宽，与次级键行同宽）、高度收一档到 44dp；内容居中
             .width(width)
@@ -665,18 +766,25 @@ private fun PlayPrimaryButton(
             }
             .clickable(interactionSource = interaction, indication = null, onClick = onClick)
     ) {
-        // 看过一部分：键内浅灰填充从左往右按已播比例铺满。
-        // 注意：horizontal padding 必须放在内部 Row 上而不是外层 Box——matchParentSize 匹配的是
-        // 内边距以内的内容区，若 padding 加在 Box 上，填充会被内缩、比例错位。
+        // 看过一部分：按真实已播比例从左向右填充（聚焦态浅灰满高；未聚焦态柔光底 + 底部 85% 白色进度条，保障白字高对比且不与聚焦白底混淆）
         if (resume != null && progressFraction > 0f) {
             Box(
                 modifier = Modifier
                     .matchParentSize()
                     .drawBehind {
+                        val fillW = size.width * progressFraction
                         drawRect(
-                            color = progressFill,
-                            size = Size(size.width * progressFraction, size.height)
+                            color = fullProgressFillColor,
+                            size = Size(fillW, size.height)
                         )
+                        if (bottomProgressFillColor.alpha > 0.01f) {
+                            val barH = 4.dp.toPx()
+                            drawRect(
+                                color = bottomProgressFillColor,
+                                topLeft = Offset(0f, size.height - barH),
+                                size = Size(fillW, barH)
+                            )
+                        }
                     }
             )
         }
@@ -687,7 +795,7 @@ private fun PlayPrimaryButton(
             Icon(
                 Icons.Rounded.PlayArrow,
                 contentDescription = null,
-                tint = ink,
+                tint = contentColor,
                 modifier = Modifier.size(20.dp)
             )
             Spacer(Modifier.width(6.dp))
@@ -695,7 +803,7 @@ private fun PlayPrimaryButton(
                 // 没看过：「▶ 播放」（电影）/「▶ 播放 S01E01」（电视剧）
                 Text(
                     text = if (item.isTv) "播放 ${primaryFile.displayEpisodeLabel(0)}" else "播放",
-                    color = ink,
+                    color = contentColor,
                     fontWeight = FontWeight.Bold,
                     fontSize = 14.sp,
                     maxLines = 1
@@ -709,7 +817,7 @@ private fun PlayPrimaryButton(
                             append(" · 剩余 $remainingMinutes 分钟")
                         }
                     },
-                    color = ink,
+                    color = contentColor,
                     fontWeight = FontWeight.Bold,
                     fontSize = 14.sp,
                     maxLines = 1,
@@ -853,6 +961,30 @@ internal sealed class DetailBackdropSource {
     data class RemoteUrl(val url: String) : DetailBackdropSource()
     object CoverFallback : DetailBackdropSource()
     object GradientFallback : DetailBackdropSource()
+}
+
+/**
+ * Emby 详情页背景模糊跟随焦点策略（纯 Kotlin 便于 JVM 单测）：
+ * - 仅 Emby 详情页启用，本地媒体详情页恒为 false；
+ * - 焦点在顶部区域（播放/编辑/选季）时保持清晰剧照，下移到演职人员/资料区时切换为降采样缓存模糊 + 深色罩；
+ * - 清晰↔模糊交叉淡入淡出 350ms（300~400ms 区间），禁用实时 RenderEffect。
+ */
+internal enum class DetailFocusZone {
+    TOP_HERO,
+    EPISODES,
+    LOWER_INFO
+}
+
+internal object EmbyDetailBackdropBlurPolicy {
+    const val CROSSFADE_DURATION_MS: Int = 350
+    const val BLUR_DARK_SCRIM_ALPHA: Float = 0.30f
+    const val BLUR_DOWNSCALE_FACTOR: Int = 8
+    const val BLUR_RADIUS: Int = 32
+    const val BLUR_SATURATION: Float = 0.88f
+
+    fun shouldBlurBackdrop(isEmbySource: Boolean, focusZone: DetailFocusZone): Boolean {
+        return isEmbySource && focusZone == DetailFocusZone.LOWER_INFO
+    }
 }
 
 internal object DetailBackdropResolver {
@@ -1139,8 +1271,8 @@ private fun DetailHeroMetaColumn(
     }
 }
 
-/** 详情页次级胶囊按钮（编辑 / 识别）：H17 深色半透明——黑底约 40% 透明 + 白字 + 大圆角，
- *  高度 36dp（比播放键 44dp 矮一档）；焦点 = 纯白底黑字 + 轻微放大 + 阴影。
+/** 详情页次级胶囊按钮（编辑 / 识别）：v75 统一焦点语言——
+ *  未聚焦 = 半透明灰底（白 20%）+ 白字；聚焦 = 纯白底黑字 + 轻微放大 + 阴影，150ms 平滑颜色过渡。
  *  宽度由调用方分配：与播放键同宽，有选季时两键平分，只有本键时占满整行。 */
 @Composable
 private fun GlassPillButton(
@@ -1154,16 +1286,29 @@ private fun GlassPillButton(
     val focused by interaction.collectIsFocusedAsState()
     val scaleAnim by animateFloatAsState(
         targetValue = if (focused) 1.04f else 1f,
-        animationSpec = tween(durationMillis = 160),
+        animationSpec = tween(durationMillis = 150),
         label = "pillBtnScale"
     )
     val shadowAnim by animateDpAsState(
         targetValue = if (focused) 10.dp else 0.dp,
-        animationSpec = tween(durationMillis = 160),
+        animationSpec = tween(durationMillis = 150),
         label = "pillBtnShadow"
     )
-    val ink = Color(0xFF12151C)
-    val contentColor = if (focused) ink else Color.White
+    val bgColor by animateColorAsState(
+        targetValue = if (focused) Color.White else Color.White.copy(alpha = 0.20f),
+        animationSpec = tween(durationMillis = 150),
+        label = "pillBtnBg"
+    )
+    val borderColor by animateColorAsState(
+        targetValue = if (focused) Color.White else Color.White.copy(alpha = 0.16f),
+        animationSpec = tween(durationMillis = 150),
+        label = "pillBtnBorder"
+    )
+    val contentColor by animateColorAsState(
+        targetValue = if (focused) Color(0xFF12151C) else Color.White,
+        animationSpec = tween(durationMillis = 150),
+        label = "pillBtnFg"
+    )
     val shape = RoundedCornerShape(50)
     Row(
         verticalAlignment = Alignment.CenterVertically,
@@ -1176,7 +1321,8 @@ private fun GlassPillButton(
                 clip = false
                 shadowElevation = shadowAnim.toPx()
             }
-            .background(if (focused) Color.White else Color(0x66000000), shape)
+            .background(bgColor, shape)
+            .border(1.dp, borderColor, shape)
             // 注意：onFocusChanged 必须放在 clickable（focusTarget）之前——
             // 焦点事件沿祖先链向上传播，放在 clickable 之后收不到事件。
             .onFocusChanged { if (it.isFocused) onFocused() }
@@ -1301,20 +1447,33 @@ private fun SeasonSelector(
         val sz = it.size
         triggerRect = IntRect(pos.x.toInt(), pos.y.toInt(), pos.x.toInt() + sz.width, pos.y.toInt() + sz.height)
     }) {
-        // 打开菜单时选择器降为常态深色半透明（focused = false），杜绝双白
+        // 打开菜单时选择器降为常态半透明灰底（focused = false），杜绝双白；150ms 平滑颜色过渡
         val triggerActive = focused && !open
         val triggerScale by animateFloatAsState(
             targetValue = if (triggerActive) 1.04f else 1f,
-            animationSpec = tween(durationMillis = 160),
+            animationSpec = tween(durationMillis = 150),
             label = "seasonTriggerScale"
         )
         val triggerShadow by animateDpAsState(
             targetValue = if (triggerActive) 10.dp else 0.dp,
-            animationSpec = tween(durationMillis = 160),
+            animationSpec = tween(durationMillis = 150),
             label = "seasonTriggerShadow"
         )
-        val ink = Color(0xFF12151C)
-        val contentColor = if (triggerActive) ink else Color.White
+        val triggerBg by animateColorAsState(
+            targetValue = if (triggerActive) Color.White else Color.White.copy(alpha = 0.20f),
+            animationSpec = tween(durationMillis = 150),
+            label = "seasonTriggerBg"
+        )
+        val triggerBorder by animateColorAsState(
+            targetValue = if (triggerActive) Color.White else Color.White.copy(alpha = 0.16f),
+            animationSpec = tween(durationMillis = 150),
+            label = "seasonTriggerBorder"
+        )
+        val contentColor by animateColorAsState(
+            targetValue = if (triggerActive) Color(0xFF12151C) else Color.White,
+            animationSpec = tween(durationMillis = 150),
+            label = "seasonTriggerFg"
+        )
         val shape = RoundedCornerShape(50)
         Row(
             verticalAlignment = Alignment.CenterVertically,
@@ -1328,7 +1487,8 @@ private fun SeasonSelector(
                     clip = false
                     shadowElevation = triggerShadow.toPx()
                 }
-                .background(if (triggerActive) Color.White else Color(0x66000000), shape)
+                .background(triggerBg, shape)
+                .border(1.dp, triggerBorder, shape)
                 .focusRequester(triggerFocus)
                 .then(
                     if (externalFocusRequester != null) Modifier.focusRequester(externalFocusRequester)
@@ -1599,9 +1759,10 @@ private fun DetailEpisodesSection(
     selectedSeason: Int,
     episodes: List<MetadataService.EpisodeInfo>?,
     progress: WatchProgress?,
-    onPlayFile: (MediaFile) -> Unit
+    onPlayFile: (MediaFile) -> Unit,
+    onFocused: () -> Unit = {}
 ) {
-    Column {
+    Column(modifier = Modifier.onFocusChanged { if (it.hasFocus) onFocused() }) {
         // H9 口径修正：区分全剧总数与当前季集数（显式标注两口径）
         val seasonFiles = remember(item.files, selectedSeason) {
             item.files.filter { (it.season ?: 1) == selectedSeason }
@@ -1869,9 +2030,13 @@ private fun DetailEpisodeCard(
     }
 }
 
-/** 演职人员区（H8，TMDB 数据源）：头像 + 姓名 + 所饰角色（不可点击，纯展示） */
+/** 演职人员区（H8，TMDB/Emby 共用）：头像 + 姓名 + 所饰角色（不可点击，纯展示）；
+ *  onFocused 默认空实现，仅 Emby 详情页传入以触发背景模糊，本地媒体详情页无变化。 */
 @Composable
-private fun DetailCastSection(cast: List<MetadataService.CastMember>) {
+private fun DetailCastSection(
+    cast: List<MetadataService.CastMember>,
+    onFocused: () -> Unit = {}
+) {
     Column {
         Text("演职人员", color = Color.White, fontWeight = FontWeight.Bold, style = MaterialTheme.typography.titleLarge)
         Spacer(Modifier.height(8.dp))
@@ -1882,6 +2047,7 @@ private fun DetailCastSection(cast: List<MetadataService.CastMember>) {
                     // 可聚焦（无点击动作）：TV 上信息卡持有焦点以便 D-pad 纵向导航穿透本区
                     modifier = Modifier
                         .width(110.dp)
+                        .onFocusChanged { if (it.isFocused) onFocused() }
                         .focusable()
                         .tvFocusHighlight(scaleWhenFocused = 1.05f, cornerRadius = 16.dp)
                 ) {
@@ -2011,128 +2177,235 @@ private fun DetailResourceSection(item: MediaItem) {
     }
 }
 
-/* ==================== Emby 详情页服务器信息分组卡片（沿用详情页深色半透明渐变卡片风格，无液态玻璃） ==================== */
+/* ==================== Emby 详情页下方资料区（v75 重做：毛玻璃合并面板 + 可聚焦章节 chips + 紧凑发行行） ==================== */
 
+/** Emby 详情页专用毛玻璃卡片：白 12% 半透明填充 + 白 15% 发丝描边 + 14dp 圆角（与现有卡片一致）。 */
 @Composable
-private fun DetailInfoGradientCard(
+private fun EmbyFrostedGlassCard(
     modifier: Modifier = Modifier,
     focusableCard: Boolean = true,
+    onFocused: () -> Unit = {},
     content: @Composable androidx.compose.foundation.layout.ColumnScope.() -> Unit
 ) {
-    Surface(
-        shape = RoundedCornerShape(14.dp),
-        color = Color.Transparent,
-        border = BorderStroke(1.dp, Color.White.copy(alpha = 0.15f)),
-        modifier = modifier.then(
-            if (focusableCard) {
-                Modifier
-                    .focusable()
-                    .tvFocusHighlight(scaleWhenFocused = 1.01f, cornerRadius = 14.dp)
-            } else {
-                Modifier
-            }
-        )
+    val interaction = remember { MutableInteractionSource() }
+    val focused by interaction.collectIsFocusedAsState()
+    val cardShape = RoundedCornerShape(14.dp)
+    val bgColor by animateColorAsState(
+        targetValue = if (focusableCard && focused) Color.White.copy(alpha = 0.16f) else Color.White.copy(alpha = 0.12f),
+        animationSpec = tween(durationMillis = 150),
+        label = "embyFrostedBg"
+    )
+    val borderColor by animateColorAsState(
+        targetValue = if (focusableCard && focused) Color.White.copy(alpha = 0.72f) else Color.White.copy(alpha = 0.15f),
+        animationSpec = tween(durationMillis = 150),
+        label = "embyFrostedBorder"
+    )
+    Box(
+        modifier = modifier
+            .clip(cardShape)
+            .background(bgColor)
+            .border(
+                width = if (focusableCard && focused) 1.5.dp else 1.dp,
+                color = borderColor,
+                shape = cardShape
+            )
+            .onFocusChanged { if (it.isFocused || it.hasFocus) onFocused() }
+            .then(
+                if (focusableCard) Modifier.focusable(interactionSource = interaction)
+                else Modifier
+            )
     ) {
-        Box {
-            Box(
-                modifier = Modifier
-                    .matchParentSize()
-                    .background(
-                        Brush.verticalGradient(
-                            0f to Color.Black.copy(alpha = 0.45f),
-                            1f to Color.Black.copy(alpha = 0.72f)
-                        )
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 16.dp, vertical = 11.dp),
+            verticalArrangement = Arrangement.spacedBy(4.dp),
+            content = content
+        )
+    }
+}
+
+@Composable
+private fun EmbySubsectionHeader(title: String) {
+    Text(
+        text = title,
+        color = Color.White.copy(alpha = 0.58f),
+        fontSize = 11.5.sp,
+        lineHeight = 15.sp,
+        fontWeight = FontWeight.SemiBold,
+        letterSpacing = 0.4.sp
+    )
+}
+
+@Composable
+private fun EmbySubsectionDivider() {
+    Box(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(vertical = 2.dp)
+            .height(1.dp)
+            .background(Color.White.copy(alpha = 0.10f))
+    )
+}
+
+/** 紧凑两列字段网格：每字段 = 灰白小字标签 + 白色值，行高收紧、高度贴合内容。 */
+@Composable
+private fun EmbyTwoColumnFieldGrid(
+    rows: List<Pair<String, String>>,
+    labelWidth: Dp = 80.dp
+) {
+    val isWide = LocalConfiguration.current.screenWidthDp >= 600
+    if (isWide) {
+        val pairs = remember(rows) { rows.chunked(2) }
+        Column(verticalArrangement = Arrangement.spacedBy(4.dp), modifier = Modifier.fillMaxWidth()) {
+            pairs.forEach { pair ->
+                Row(
+                    horizontalArrangement = Arrangement.spacedBy(24.dp),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    EmbyKeyValueCell(
+                        label = pair[0].first,
+                        value = pair[0].second,
+                        labelWidth = labelWidth,
+                        modifier = Modifier.weight(1f)
                     )
-            )
-            Column(
-                modifier = Modifier.padding(16.dp),
-                verticalArrangement = Arrangement.spacedBy(6.dp),
-                content = content
-            )
+                    if (pair.size > 1) {
+                        EmbyKeyValueCell(
+                            label = pair[1].first,
+                            value = pair[1].second,
+                            labelWidth = labelWidth,
+                            modifier = Modifier.weight(1f)
+                        )
+                    } else {
+                        Spacer(Modifier.weight(1f))
+                    }
+                }
+            }
+        }
+    } else {
+        Column(verticalArrangement = Arrangement.spacedBy(4.dp), modifier = Modifier.fillMaxWidth()) {
+            rows.forEach { (k, v) ->
+                EmbyKeyValueCell(
+                    label = k,
+                    value = v,
+                    labelWidth = labelWidth,
+                    modifier = Modifier.fillMaxWidth()
+                )
+            }
         }
     }
 }
 
 @Composable
-private fun DetailInfoKeyValueRow(label: String, value: String) {
+private fun EmbyKeyValueCell(
+    label: String,
+    value: String,
+    labelWidth: Dp,
+    modifier: Modifier = Modifier
+) {
     Row(
         verticalAlignment = Alignment.Top,
-        modifier = Modifier.fillMaxWidth()
+        modifier = modifier
     ) {
         Text(
             text = label,
-            color = Color.White.copy(alpha = 0.54f),
-            style = MaterialTheme.typography.labelMedium,
+            color = Color.White.copy(alpha = 0.60f),
+            fontSize = 11.5.sp,
+            lineHeight = 16.sp,
+            fontWeight = FontWeight.Medium,
             maxLines = 1,
-            modifier = Modifier.width(86.dp)
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.width(labelWidth)
         )
         Text(
             text = value,
-            color = Color.White.copy(alpha = 0.86f),
-            style = MaterialTheme.typography.labelMedium,
+            color = Color.White.copy(alpha = 0.95f),
+            fontSize = 12.5.sp,
+            lineHeight = 16.sp,
+            fontWeight = FontWeight.Medium,
+            maxLines = 2,
+            overflow = TextOverflow.Ellipsis,
             modifier = Modifier.weight(1f)
         )
     }
 }
 
+/** Emby 合并「媒体信息」面板：来源信息 + 视频流 + 音频流（+ 字幕流），内分小节、两列字段、高度随内容。 */
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
-private fun DetailEmbySourceAndVideoRow(
+private fun DetailEmbyMediaInfoPanel(
     display: EmbyDetailDisplayModel,
-    onSelectVersion: (Int) -> Unit
+    onSelectVersion: (Int) -> Unit,
+    onFocused: () -> Unit
 ) {
-    val isWide = LocalConfiguration.current.screenWidthDp >= 600
-    val hasRes = display.resourceRows.isNotEmpty() || display.versions.size > 1
-    val hasVid = display.videoStreamGroups.isNotEmpty()
-
-    @Composable
-    fun ResourceCard(mod: Modifier) {
-        DetailInfoGradientCard(
-            modifier = mod,
-            focusableCard = display.versions.size <= 1
+    val hasVersions = display.versions.size > 1
+    EmbyFrostedGlassCard(
+        modifier = Modifier.fillMaxWidth(),
+        focusableCard = !hasVersions,
+        onFocused = onFocused
+    ) {
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(12.dp),
+            modifier = Modifier.fillMaxWidth()
         ) {
             Text(
-                text = if (display.versions.size > 1) "资源信息（${display.versions.size} 个版本）" else "资源信息",
+                text = "媒体信息",
                 color = Color.White,
                 fontWeight = FontWeight.Bold,
-                style = MaterialTheme.typography.labelLarge
+                fontSize = 15.sp,
+                lineHeight = 20.sp
             )
-            if (display.versions.size > 1) {
+            if (hasVersions) {
                 FlowRow(
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                     verticalArrangement = Arrangement.spacedBy(6.dp),
-                    modifier = Modifier.padding(top = 2.dp, bottom = 2.dp)
+                    modifier = Modifier.weight(1f)
                 ) {
                     display.versions.forEach { ver ->
                         val selected = ver.index == display.activeVersionIndex
                         val interaction = remember { MutableInteractionSource() }
                         val focused by interaction.collectIsFocusedAsState()
+                        val chipBg by animateColorAsState(
+                            targetValue = when {
+                                focused -> Color.White
+                                selected -> Color.White.copy(alpha = 0.22f)
+                                else -> Color.White.copy(alpha = 0.12f)
+                            },
+                            animationSpec = tween(150),
+                            label = "embyVerBg"
+                        )
+                        val chipFg by animateColorAsState(
+                            targetValue = if (focused) Color(0xFF12151C) else Color.White.copy(alpha = if (selected) 0.96f else 0.80f),
+                            animationSpec = tween(150),
+                            label = "embyVerFg"
+                        )
+                        val chipBorder by animateColorAsState(
+                            targetValue = when {
+                                focused -> Color.White
+                                selected -> Color.White.copy(alpha = 0.40f)
+                                else -> Color.White.copy(alpha = 0.15f)
+                            },
+                            animationSpec = tween(150),
+                            label = "embyVerBorder"
+                        )
                         val chipShape = RoundedCornerShape(8.dp)
                         Box(
                             modifier = Modifier
                                 .clip(chipShape)
-                                .background(
-                                    when {
-                                        focused -> Color.White
-                                        selected -> Color.White.copy(alpha = 0.20f)
-                                        else -> Color.White.copy(alpha = 0.08f)
-                                    }
-                                )
-                                .border(
-                                    1.dp,
-                                    if (focused || selected) Color.White.copy(alpha = 0.65f) else Color.White.copy(alpha = 0.16f),
-                                    chipShape
-                                )
+                                .background(chipBg)
+                                .border(1.dp, chipBorder, chipShape)
+                                .onFocusChanged { if (it.isFocused) onFocused() }
                                 .clickable(interactionSource = interaction, indication = null) {
                                     onSelectVersion(ver.index)
                                 }
-                                .padding(horizontal = 10.dp, vertical = 5.dp)
+                                .padding(horizontal = 10.dp, vertical = 4.dp)
                         ) {
                             Text(
                                 text = ver.label,
-                                color = if (focused) Color(0xFF12151C) else Color.White.copy(alpha = if (selected) 0.96f else 0.72f),
+                                color = chipFg,
                                 fontWeight = if (focused || selected) FontWeight.SemiBold else FontWeight.Medium,
-                                style = MaterialTheme.typography.labelSmall,
+                                fontSize = 11.5.sp,
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis
                             )
@@ -2140,164 +2413,175 @@ private fun DetailEmbySourceAndVideoRow(
                     }
                 }
             }
-            display.resourceRows.forEach { (k, v) ->
-                DetailInfoKeyValueRow(label = k, value = v)
-            }
         }
-    }
 
-    @Composable
-    fun VideoCard(mod: Modifier) {
-        DetailInfoGradientCard(modifier = mod) {
-            Text(
-                text = "视频流",
-                color = Color.White,
-                fontWeight = FontWeight.Bold,
-                style = MaterialTheme.typography.labelLarge
-            )
+        var hasPrevSection = false
+
+        if (display.resourceRows.isNotEmpty()) {
+            Spacer(Modifier.height(2.dp))
+            EmbySubsectionHeader("来源信息")
+            EmbyTwoColumnFieldGrid(rows = display.resourceRows)
+            hasPrevSection = true
+        }
+
+        if (display.videoStreamGroups.isNotEmpty()) {
+            if (hasPrevSection) EmbySubsectionDivider()
             display.videoStreamGroups.forEachIndexed { idx, rows ->
-                if (display.videoStreamGroups.size > 1) {
-                    Text(
-                        text = "视频轨 ${idx + 1}",
-                        color = Color.White.copy(alpha = 0.56f),
-                        style = MaterialTheme.typography.labelSmall,
-                        modifier = Modifier.padding(top = if (idx == 0) 0.dp else 4.dp)
-                    )
-                }
-                rows.forEach { (k, v) ->
-                    DetailInfoKeyValueRow(label = k, value = v)
-                }
+                val title = if (display.videoStreamGroups.size > 1) "视频流 · 轨 ${idx + 1}" else "视频流"
+                if (idx > 0) Spacer(Modifier.height(4.dp))
+                EmbySubsectionHeader(title)
+                EmbyTwoColumnFieldGrid(rows = rows)
             }
+            hasPrevSection = true
         }
-    }
 
-    if (isWide && hasRes && hasVid) {
-        Row(
-            horizontalArrangement = Arrangement.spacedBy(14.dp),
-            modifier = Modifier.fillMaxWidth()
-        ) {
-            ResourceCard(Modifier.weight(1f))
-            VideoCard(Modifier.weight(1f))
+        if (display.audioStreamLines.isNotEmpty()) {
+            if (hasPrevSection) EmbySubsectionDivider()
+            EmbySubsectionHeader("音频流（${display.audioStreamLines.size}）")
+            val audioRows = remember(display.audioStreamLines) {
+                display.audioStreamLines.mapIndexed { idx, line -> "音轨 ${idx + 1}" to line }
+            }
+            EmbyTwoColumnFieldGrid(rows = audioRows, labelWidth = 58.dp)
+            hasPrevSection = true
         }
-    } else {
-        Column(verticalArrangement = Arrangement.spacedBy(14.dp), modifier = Modifier.fillMaxWidth()) {
-            if (hasRes) ResourceCard(Modifier.fillMaxWidth())
-            if (hasVid) VideoCard(Modifier.fillMaxWidth())
+
+        if (display.subtitleStreamLines.isNotEmpty()) {
+            if (hasPrevSection) EmbySubsectionDivider()
+            EmbySubsectionHeader("字幕流（${display.subtitleStreamLines.size}）")
+            val subRows = remember(display.subtitleStreamLines) {
+                display.subtitleStreamLines.mapIndexed { idx, line -> "字幕 ${idx + 1}" to line }
+            }
+            EmbyTwoColumnFieldGrid(rows = subRows, labelWidth = 58.dp)
         }
     }
 }
 
-@Composable
-private fun DetailEmbyAudioAndSubtitleRow(display: EmbyDetailDisplayModel) {
-    val isWide = LocalConfiguration.current.screenWidthDp >= 600
-    val hasAudio = display.audioStreamLines.isNotEmpty()
-    val hasSub = display.subtitleStreamLines.isNotEmpty()
-
-    @Composable
-    fun AudioCard(mod: Modifier) {
-        DetailInfoGradientCard(modifier = mod) {
-            Text(
-                text = "音频流（${display.audioStreamLines.size}）",
-                color = Color.White,
-                fontWeight = FontWeight.Bold,
-                style = MaterialTheme.typography.labelLarge
-            )
-            display.audioStreamLines.forEachIndexed { idx, line ->
-                Text(
-                    text = "${idx + 1}. $line",
-                    color = Color.White.copy(alpha = 0.80f),
-                    style = MaterialTheme.typography.labelMedium,
-                    maxLines = 2,
-                    overflow = TextOverflow.Ellipsis
-                )
-            }
-        }
-    }
-
-    @Composable
-    fun SubtitleCard(mod: Modifier) {
-        DetailInfoGradientCard(modifier = mod) {
-            Text(
-                text = "字幕流（${display.subtitleStreamLines.size}）",
-                color = Color.White,
-                fontWeight = FontWeight.Bold,
-                style = MaterialTheme.typography.labelLarge
-            )
-            display.subtitleStreamLines.forEachIndexed { idx, line ->
-                Text(
-                    text = "${idx + 1}. $line",
-                    color = Color.White.copy(alpha = 0.80f),
-                    style = MaterialTheme.typography.labelMedium,
-                    maxLines = 2,
-                    overflow = TextOverflow.Ellipsis
-                )
-            }
-        }
-    }
-
-    if (isWide && hasAudio && hasSub) {
-        Row(
-            horizontalArrangement = Arrangement.spacedBy(14.dp),
-            modifier = Modifier.fillMaxWidth()
-        ) {
-            AudioCard(Modifier.weight(1f))
-            SubtitleCard(Modifier.weight(1f))
-        }
-    } else {
-        Column(verticalArrangement = Arrangement.spacedBy(14.dp), modifier = Modifier.fillMaxWidth()) {
-            if (hasAudio) AudioCard(Modifier.fillMaxWidth())
-            if (hasSub) SubtitleCard(Modifier.fillMaxWidth())
-        }
-    }
-}
-
+/** Emby 章节区：每个章节 chip 采用同款毛玻璃底（白 12% + 白 15% 描边），聚焦纯白底黑字。 */
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
-private fun DetailEmbyChaptersCard(chapters: List<Pair<String, String>>) {
-    DetailInfoGradientCard(modifier = Modifier.fillMaxWidth()) {
+private fun DetailEmbyChaptersSection(
+    chapters: List<Pair<String, String>>,
+    onFocused: () -> Unit
+) {
+    Column(verticalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
         Text(
             text = "章节（${chapters.size}）",
             color = Color.White,
             fontWeight = FontWeight.Bold,
-            style = MaterialTheme.typography.labelLarge
+            fontSize = 14.sp
         )
         FlowRow(
-            horizontalArrangement = Arrangement.spacedBy(10.dp),
-            verticalArrangement = Arrangement.spacedBy(6.dp),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
             modifier = Modifier.fillMaxWidth()
         ) {
             chapters.forEach { (time, name) ->
-                val text = if (name.isNotBlank()) "$time  $name" else time
-                Box(
+                val interaction = remember { MutableInteractionSource() }
+                val focused by interaction.collectIsFocusedAsState()
+                val chipShape = RoundedCornerShape(10.dp)
+                val bgColor by animateColorAsState(
+                    targetValue = if (focused) Color.White else Color.White.copy(alpha = 0.12f),
+                    animationSpec = tween(150),
+                    label = "chapterChipBg"
+                )
+                val borderColor by animateColorAsState(
+                    targetValue = if (focused) Color.White else Color.White.copy(alpha = 0.15f),
+                    animationSpec = tween(150),
+                    label = "chapterChipBorder"
+                )
+                val timeColor by animateColorAsState(
+                    targetValue = if (focused) Color(0xFF12151C).copy(alpha = 0.72f) else Color.White.copy(alpha = 0.65f),
+                    animationSpec = tween(150),
+                    label = "chapterChipTime"
+                )
+                val nameColor by animateColorAsState(
+                    targetValue = if (focused) Color(0xFF12151C) else Color.White.copy(alpha = 0.94f),
+                    animationSpec = tween(150),
+                    label = "chapterChipName"
+                )
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
                     modifier = Modifier
-                        .clip(RoundedCornerShape(8.dp))
-                        .background(Color.White.copy(alpha = 0.08f))
-                        .padding(horizontal = 10.dp, vertical = 5.dp)
+                        .clip(chipShape)
+                        .background(bgColor)
+                        .border(1.dp, borderColor, chipShape)
+                        .onFocusChanged { if (it.isFocused) onFocused() }
+                        .focusable(interactionSource = interaction)
+                        .padding(horizontal = 11.dp, vertical = 6.dp)
                 ) {
                     Text(
-                        text = text,
-                        color = Color.White.copy(alpha = 0.80f),
-                        style = MaterialTheme.typography.labelSmall,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis
+                        text = time,
+                        color = timeColor,
+                        fontSize = 11.5.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        maxLines = 1
                     )
+                    if (name.isNotBlank()) {
+                        Text(
+                            text = name,
+                            color = nameColor,
+                            fontSize = 12.sp,
+                            fontWeight = if (focused) FontWeight.SemiBold else FontWeight.Medium,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
                 }
             }
         }
     }
 }
 
+/** Emby 发行与标签紧凑行：不单独占大框，紧凑呈现首映日期 / 工作室 / 标签。 */
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
-private fun DetailEmbyExtraMetaCard(rows: List<Pair<String, String>>) {
-    DetailInfoGradientCard(modifier = Modifier.fillMaxWidth()) {
-        Text(
-            text = "发行与标签",
-            color = Color.White,
-            fontWeight = FontWeight.Bold,
-            style = MaterialTheme.typography.labelLarge
-        )
-        rows.forEach { (k, v) ->
-            DetailInfoKeyValueRow(label = k, value = v)
+private fun DetailEmbyExtraMetaRow(
+    rows: List<Pair<String, String>>,
+    onFocused: () -> Unit
+) {
+    val interaction = remember { MutableInteractionSource() }
+    val focused by interaction.collectIsFocusedAsState()
+    val shape = RoundedCornerShape(10.dp)
+    val bgColor by animateColorAsState(
+        targetValue = if (focused) Color.White.copy(alpha = 0.12f) else Color.Transparent,
+        animationSpec = tween(150),
+        label = "embyExtraMetaBg"
+    )
+    FlowRow(
+        horizontalArrangement = Arrangement.spacedBy(20.dp),
+        verticalArrangement = Arrangement.spacedBy(6.dp),
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(shape)
+            .background(bgColor)
+            .onFocusChanged { if (it.isFocused) onFocused() }
+            .focusable(interactionSource = interaction)
+            .padding(horizontal = 4.dp, vertical = 6.dp)
+    ) {
+        rows.forEach { (label, value) ->
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                Text(
+                    text = label,
+                    color = Color.White.copy(alpha = 0.58f),
+                    fontSize = 11.5.sp,
+                    lineHeight = 16.sp,
+                    fontWeight = FontWeight.Medium,
+                    maxLines = 1
+                )
+                Text(
+                    text = value,
+                    color = Color.White.copy(alpha = 0.90f),
+                    fontSize = 12.sp,
+                    lineHeight = 16.sp,
+                    fontWeight = FontWeight.Medium,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
         }
     }
 }

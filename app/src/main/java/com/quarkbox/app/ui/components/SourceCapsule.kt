@@ -17,6 +17,7 @@ import androidx.compose.foundation.interaction.collectIsFocusedAsState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.IntrinsicSize
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
@@ -52,6 +53,7 @@ import androidx.compose.ui.input.key.KeyEventType
 import androidx.compose.ui.input.key.key
 import androidx.compose.ui.input.key.onPreviewKeyEvent
 import androidx.compose.ui.input.key.type
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.text.PlatformTextStyle
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
@@ -103,6 +105,25 @@ object SourceCapsuleFocusLogic {
         val alpha = if (isHomeTab) (1f - homeScrollProgress).coerceIn(0f, 1f) else 1f
         val enabled = if (isHomeTab) alpha > 0.5f else true
         return alpha to enabled
+    }
+}
+
+/**
+ * 纯 Kotlin 来源切换菜单宽度边界计算（便于 JVM 单元测试）：
+ * - 菜单宽度由 `IntrinsicSize.Max` 按最长一行（图标 + 名字 + 勾选标记）自适应；
+ * - 最小宽度保底不小于「管理来源」一行的自然宽度；
+ * - 最大宽度上限不超过屏幕宽度的 40%，超长名字单行省略号截断。
+ */
+object SourceSwitcherMenuSizing {
+    const val MIN_WIDTH_DP: Float = 136f
+    const val MAX_WIDTH_SCREEN_FRACTION: Float = 0.40f
+    const val RIGHT_SCREEN_MARGIN_DP: Float = 16f
+
+    fun maxWidthDp(screenWidthDp: Int, anchorStartDp: Float = 0f): Float {
+        val fractionCap = screenWidthDp * MAX_WIDTH_SCREEN_FRACTION
+        val viewportCap = (screenWidthDp - anchorStartDp - RIGHT_SCREEN_MARGIN_DP)
+            .coerceAtLeast(MIN_WIDTH_DP)
+        return minOf(fractionCap, viewportCap).coerceAtLeast(MIN_WIDTH_DP)
     }
 }
 
@@ -263,6 +284,12 @@ fun SourceSwitcherMenuOverlay(
     }
 
     val panelShape = RoundedCornerShape(18.dp)
+    val screenWidthDp = LocalConfiguration.current.screenWidthDp
+    val minMenuWidth = SourceSwitcherMenuSizing.MIN_WIDTH_DP.dp
+    val maxMenuWidth = SourceSwitcherMenuSizing.maxWidthDp(
+        screenWidthDp = screenWidthDp,
+        anchorStartDp = anchorStartPadding.value
+    ).dp
 
     Box(
         modifier = Modifier
@@ -286,7 +313,8 @@ fun SourceSwitcherMenuOverlay(
             modifier = Modifier
                 .align(Alignment.TopStart)
                 .padding(start = anchorStartPadding, top = anchorTopPadding)
-                .width(280.dp)
+                .widthIn(min = minMenuWidth, max = maxMenuWidth)
+                .width(IntrinsicSize.Max)
                 .shadow(16.dp, panelShape, clip = false)
                 .clip(panelShape)
                 .background(Color(0xF21C1C1E), panelShape)
@@ -418,6 +446,7 @@ private fun SourceMenuRow(
             fontSize = 14.sp,
             fontWeight = if (focused || isSelected) FontWeight.SemiBold else FontWeight.Medium,
             maxLines = 1,
+            softWrap = false,
             overflow = TextOverflow.Ellipsis,
             modifier = Modifier.weight(1f)
         )

@@ -199,6 +199,27 @@ class MainActivity : ComponentActivity() {
                 }
                 "library_step2_empty" -> com.quarkbox.app.ui.screens.LibraryStep2EmptyShowcase()
                 "home_source_capsule_showcase" -> HomeSourceCapsuleShowcase()
+                "v75_detail_local" -> com.quarkbox.app.ui.screens.V75DetailShowcase(isEmby = false)
+                "v75_detail_emby" -> com.quarkbox.app.ui.screens.V75DetailShowcase(isEmby = true)
+                "v75_login_dialog" -> com.quarkbox.app.ui.screens.V75LoginDialogShowcase()
+                "v75_source_menu_short" -> com.quarkbox.app.ui.screens.V75SourceMenuShowcase(longNames = false)
+                "v75_source_menu_long" -> com.quarkbox.app.ui.screens.V75SourceMenuShowcase(longNames = true)
+                "v75_player_demo" -> {
+                    val demoUrl = remember { intent?.getStringExtra("debug_video_url").orEmpty() }
+                    LaunchedEffect(demoUrl) {
+                        if (demoUrl.isNotBlank()) {
+                            startActivity(
+                                PlayerActivity.createDirectIntent(
+                                    context = this@MainActivity,
+                                    fid = demoUrl,
+                                    title = "沙丘2 · 霓虹星海",
+                                    provider = "debug_http"
+                                )
+                            )
+                        }
+                    }
+                    Box(modifier = Modifier.fillMaxSize().background(Color.Black))
+                }
                 else -> QuarkBoxRootApp(debugUpdateApiUrl = dbgUpdateApi)
             }
         }

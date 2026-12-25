@@ -1,0 +1,403 @@
+package com.quarkbox.app.ui.screens
+
+import android.content.Context
+import android.graphics.Bitmap
+import android.graphics.Canvas
+import android.graphics.LinearGradient
+import android.graphics.Paint
+import android.graphics.RadialGradient
+import android.graphics.Shader
+import androidx.compose.foundation.background
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.zIndex
+import com.quarkbox.app.QuarkBoxApp
+import com.quarkbox.app.data.EmbyAudioStreamInfo
+import com.quarkbox.app.data.EmbyChapterInfo
+import com.quarkbox.app.data.EmbyMediaDetail
+import com.quarkbox.app.data.EmbyMediaSourceInfo
+import com.quarkbox.app.data.EmbySubtitleStreamInfo
+import com.quarkbox.app.data.EmbyVideoStreamInfo
+import com.quarkbox.app.data.LOCAL_LIBRARY_SOURCE_ID
+import com.quarkbox.app.data.MediaFile
+import com.quarkbox.app.data.MediaItem
+import com.quarkbox.app.data.MediaMeta
+import com.quarkbox.app.data.MediaQuality
+import com.quarkbox.app.data.MetadataService
+import com.quarkbox.app.data.Source
+import com.quarkbox.app.data.SourceType
+import com.quarkbox.app.data.WatchProgress
+import com.quarkbox.app.ui.components.SourceCapsule
+import com.quarkbox.app.ui.components.SourceSwitcherMenuOverlay
+import com.quarkbox.app.ui.library.LibraryTheme
+import com.quarkbox.app.ui.theme.ObsidianColors
+import com.quarkbox.app.ui.theme.QuarkBoxTheme
+import com.quarkbox.app.ui.theme.computeAdaptiveLayout
+import java.io.File
+import java.io.FileOutputStream
+
+/**
+ * 仅 BuildConfig.DEBUG 使用的 v75 验收展示页：
+ * 不含任何账号凭据或敏感数据，用于 API 30 模拟器验证详情页、登录弹窗、来源切换菜单的真实组件渲染。
+ */
+internal fun ensureColorfulBackdropPng(context: Context): String {
+    val outFile = File(context.cacheDir, "v75_colorful_backdrop.png")
+    if (outFile.exists() && outFile.length() > 50_000L) return outFile.absolutePath
+
+    val w = 1280
+    val h = 720
+    val bmp = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+    val c = Canvas(bmp)
+    val p = Paint(Paint.ANTI_ALIAS_FLAG)
+
+    // 鲜明多彩电影剧照风格背景（暖金/洋红/青蓝霓虹 + 高对比细节纹理，专门检验模糊与白字可读性）
+    p.shader = LinearGradient(
+        0f, 0f, w.toFloat(), h.toFloat(),
+        intArrayOf(0xFF1A0B2E.toInt(), 0xFF7B1E7A.toInt(), 0xFFD93B6B.toInt(), 0xFFFF8C42.toInt(), 0xFF00A8E8.toInt()),
+        floatArrayOf(0f, 0.25f, 0.52f, 0.76f, 1f),
+        Shader.TileMode.CLAMP
+    )
+    c.drawRect(0f, 0f, w.toFloat(), h.toFloat(), p)
+
+    // 亮色光斑 / 霓虹焦外圆点（高饱和度、多处高亮细节）
+    val orbs = listOf(
+        Triple(240f, 180f, 220f) to 0xCCFF3D9A.toInt(),
+        Triple(680f, 220f, 260f) to 0xCCFFD166.toInt(),
+        Triple(1040f, 190f, 240f) to 0xCC06D6A0.toInt(),
+        Triple(420f, 480f, 240f) to 0xCC3A86FF.toInt(),
+        Triple(920f, 520f, 260f) to 0xCCFF006E.toInt(),
+        Triple(180f, 560f, 180f) to 0xCCFFBE0B.toInt()
+    )
+    orbs.forEach { (geom, color) ->
+        p.shader = RadialGradient(
+            geom.first, geom.second, geom.third,
+            intArrayOf(color, color and 0x00FFFFFF),
+            floatArrayOf(0f, 1f),
+            Shader.TileMode.CLAMP
+        )
+        c.drawCircle(geom.first, geom.second, geom.third, p)
+    }
+    p.shader = null
+
+    // 锐利的高对比几何光束与细线条（清晰态一目了然，模糊态完全柔化）
+    p.style = Paint.Style.STROKE
+    p.strokeWidth = 3.5f
+    for (i in -6..18) {
+        val x = i * 96f
+        p.color = if (i % 2 == 0) 0x88FFFFFF.toInt() else 0x88FFE66D.toInt()
+        c.drawLine(x, 0f, x + 360f, h.toFloat(), p)
+    }
+    p.strokeWidth = 2.5f
+    for (y in 60 until h step 64) {
+        p.color = 0x55FFFFFF
+        c.drawLine(0f, y.toFloat(), w.toFloat(), y.toFloat(), p)
+    }
+
+    // 锐利光点与菱形星芒
+    p.style = Paint.Style.FILL
+    val stars = listOf(
+        180f to 140f, 360f to 280f, 540f to 120f, 760f to 310f, 980f to 160f,
+        1140f to 290f, 280f to 460f, 620f to 420f, 880f to 470f, 1080f to 540f
+    )
+    stars.forEachIndexed { idx, (sx, sy) ->
+        p.color = if (idx % 2 == 0) 0xEEFFFFFF.toInt() else 0xEEFFE066.toInt()
+        c.drawCircle(sx, sy, 10f + (idx % 3) * 5f, p)
+        p.color = 0xAA00F5D4.toInt()
+        c.drawRect(sx - 28f, sy - 2f, sx + 28f, sy + 2f, p)
+        c.drawRect(sx - 2f, sy - 28f, sx + 2f, sy + 28f, p)
+    }
+
+    FileOutputStream(outFile).use { fos ->
+        bmp.compress(Bitmap.CompressFormat.PNG, 95, fos)
+    }
+    bmp.recycle()
+    return outFile.absolutePath
+}
+
+private fun buildSampleCast(): List<MetadataService.CastMember> = listOf(
+    MetadataService.CastMember(name = "提莫西·查拉梅", character = "保罗·厄崔迪", avatarLocal = "", avatarUrl = ""),
+    MetadataService.CastMember(name = "赞达亚", character = "契妮", avatarLocal = "", avatarUrl = ""),
+    MetadataService.CastMember(name = "丽贝卡·弗格森", character = "杰西卡夫人", avatarLocal = "", avatarUrl = ""),
+    MetadataService.CastMember(name = "哈维尔·巴登", character = "斯蒂尔格", avatarLocal = "", avatarUrl = ""),
+    MetadataService.CastMember(name = "乔什·布洛林", character = "哥尼·哈莱克", avatarLocal = "", avatarUrl = ""),
+    MetadataService.CastMember(name = "奥斯汀·巴特勒", character = "菲德-罗萨", avatarLocal = "", avatarUrl = "")
+)
+
+private fun buildSampleEmbyDetail(): EmbyMediaDetail = EmbyMediaDetail(
+    mediaSources = listOf(
+        EmbyMediaSourceInfo(
+            id = "ms-4k-dv",
+            name = "4K Dolby Vision Remux",
+            container = "MKV",
+            size = 58_420_000_000L,
+            bitrate = 48_600_000L,
+            supportsDirectPlay = true,
+            supportsDirectStream = true,
+            supportsTranscoding = true,
+            videoStreams = listOf(
+                EmbyVideoStreamInfo(
+                    codec = "HEVC",
+                    profile = "Main 10",
+                    width = 3840,
+                    height = 2160,
+                    frameRate = 23.976,
+                    bitDepth = 10,
+                    hdrType = "Dolby Vision · HDR10",
+                    bitrate = 42_100_000L
+                )
+            ),
+            audioStreams = listOf(
+                EmbyAudioStreamInfo(
+                    codec = "truehd",
+                    profile = "Dolby TrueHD + Dolby Atmos",
+                    channelLayout = "7.1",
+                    channels = 8,
+                    sampleRate = 48000,
+                    language = "eng",
+                    displayLanguage = "English",
+                    isDefault = true
+                ),
+                EmbyAudioStreamInfo(
+                    codec = "eac3",
+                    profile = "Dolby Digital Plus",
+                    channelLayout = "5.1",
+                    channels = 6,
+                    sampleRate = 48000,
+                    language = "zh",
+                    displayLanguage = "Chinese",
+                    isDefault = false
+                ),
+                EmbyAudioStreamInfo(
+                    codec = "dts",
+                    profile = "DTS-HD MA",
+                    channelLayout = "5.1",
+                    channels = 6,
+                    sampleRate = 48000,
+                    language = "eng",
+                    displayLanguage = "English",
+                    isDefault = false
+                )
+            ),
+            subtitleStreams = listOf(
+                EmbySubtitleStreamInfo(language = "zh-Hans", displayLanguage = "简体中文", format = "ASS", isExternal = false, isDefault = true),
+                EmbySubtitleStreamInfo(language = "zh-Hant", displayLanguage = "繁体中文", format = "SRT", isExternal = true),
+                EmbySubtitleStreamInfo(language = "eng", displayLanguage = "English", format = "PGS", isExternal = false),
+                EmbySubtitleStreamInfo(language = "jpn", displayLanguage = "日本語", format = "SRT", isExternal = false)
+            )
+        ),
+        EmbyMediaSourceInfo(
+            id = "ms-1080p",
+            name = "1080P SDR",
+            container = "MP4",
+            size = 9_650_000_000L,
+            bitrate = 8_200_000L,
+            supportsDirectPlay = true,
+            supportsDirectStream = true,
+            supportsTranscoding = false,
+            videoStreams = listOf(
+                EmbyVideoStreamInfo(
+                    codec = "H.264",
+                    profile = "High",
+                    width = 1920,
+                    height = 1080,
+                    frameRate = 23.976,
+                    bitDepth = 8,
+                    hdrType = "SDR",
+                    bitrate = 7_600_000L
+                )
+            ),
+            audioStreams = listOf(
+                EmbyAudioStreamInfo(codec = "aac", channelLayout = "5.1", channels = 6, sampleRate = 48000, language = "eng", isDefault = true)
+            )
+        )
+    ),
+    chapters = listOf(
+        EmbyChapterInfo(name = "序幕 · 沙海暗影", startPositionMs = 0L),
+        EmbyChapterInfo(name = "弗雷曼伏击", startPositionMs = 920_000L),
+        EmbyChapterInfo(name = "骑行沙虫", startPositionMs = 2_460_000L),
+        EmbyChapterInfo(name = "生命之水", startPositionMs = 4_810_000L),
+        EmbyChapterInfo(name = "南方议会", startPositionMs = 6_900_000L),
+        EmbyChapterInfo(name = "帝国决战", startPositionMs = 8_520_000L)
+    ),
+    studios = listOf("Legendary Pictures", "Warner Bros. Pictures"),
+    tags = listOf("科幻史诗", "杜比视界", "IMAX", "太空歌剧", "沙漠"),
+    premiereDate = "2024-03-01"
+)
+
+@Composable
+fun V75DetailShowcase(isEmby: Boolean) {
+    val context = LocalContext.current
+    val app = QuarkBoxApp.instance
+    val backdropPath = remember(context) { ensureColorfulBackdropPng(context) }
+    val sampleCast = remember { buildSampleCast() }
+    val sampleItem = remember(isEmby, backdropPath) {
+        val fid = if (isEmby) "emby-demo-fid-1" else "local-demo-fid-1"
+        MediaItem(
+            id = if (isEmby) "v75_emby_demo" else "v75_local_demo",
+            key = if (isEmby) "v75_emby_demo" else "v75_local_demo",
+            title = if (isEmby) "沙丘2 · 霓虹星海" else "沙丘2 · 本地片库",
+            kind = "movie",
+            category = "movie",
+            year = 2024,
+            provider = if (isEmby) "emby:showcase-1" else "quark",
+            defaultFid = fid,
+            files = listOf(
+                MediaFile(
+                    fid = fid,
+                    name = "Dune.Part.Two.2024.2160p.UHD.BluRay.DV.HEVC.TrueHD.7.1.mkv",
+                    ext = "mkv",
+                    size = 58_420_000_000L,
+                    quality = MediaQuality(resolution = "4K", hdr = true, codec = "HEVC", label = "4K 杜比视界"),
+                    provider = if (isEmby) "emby:showcase-1" else "quark"
+                )
+            ),
+            meta = MediaMeta(
+                rating = 8.6,
+                intro = "保罗·厄崔迪与契妮及弗雷曼人携手踏上复仇之路，在命运与权力的抉择中守护宇宙与所爱之人。本剧照采用高饱和度多色光斑纹理，专门检验模糊背景与毛玻璃资料卡片的可读性。",
+                genres = listOf("科幻", "冒险", "动作"),
+                durations = listOf("166 分钟"),
+                imdbRating = "8.5",
+                rottenTomatoes = "92%",
+                metacritic = "79",
+                backdropLocal = backdropPath
+            ),
+            embyDetail = if (isEmby) buildSampleEmbyDetail() else null
+        )
+    }
+    val sampleProgress = remember(sampleItem.id) {
+        WatchProgress(
+            itemId = sampleItem.id,
+            fid = sampleItem.defaultFid,
+            positionMs = 4_200_000L, // 70 min watched -> ~42%
+            durationMs = 9_960_000L  // 166 min total -> 96 min left
+        )
+    }
+
+    QuarkBoxTheme {
+        BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
+            val adaptive = computeAdaptiveLayout(maxWidth, maxHeight)
+            MediaDetailScreen(
+                item = sampleItem,
+                progress = sampleProgress,
+                store = app.store,
+                metadataService = app.metadataService,
+                adaptive = adaptive,
+                onBack = {},
+                onPlay = { _, _ -> },
+                onItemUpdated = {},
+                onOpenItem = {},
+                preloadedCast = sampleCast
+            )
+        }
+    }
+}
+
+@Composable
+fun V75LoginDialogShowcase() {
+    val app = QuarkBoxApp.instance
+    QuarkBoxTheme {
+        BoxWithConstraints(
+            modifier = Modifier
+                .fillMaxSize()
+                .background(
+                    Brush.verticalGradient(
+                        listOf(Color(0xFF151822), Color(0xFF0A0B0E))
+                    )
+                )
+        ) {
+            val adaptive = computeAdaptiveLayout(maxWidth, maxHeight)
+            QuarkLoginDialog(
+                quarkClient = app.quarkClient,
+                netdisk115Client = app.netdisk115Client,
+                initialProvider = "quark",
+                adaptive = adaptive,
+                onDismiss = {},
+                onLoginSuccess = {}
+            )
+        }
+    }
+}
+
+@Composable
+fun V75SourceMenuShowcase(longNames: Boolean) {
+    val sources = remember(longNames) {
+        if (longNames) {
+            listOf(
+                Source(
+                    id = "emby:long-1",
+                    type = SourceType.EMBY,
+                    name = "客厅 4K HDR 蓝光原盘影院超长名称媒体服务器 Emby Server 01",
+                    serverId = "long-1"
+                ),
+                Source(id = LOCAL_LIBRARY_SOURCE_ID, type = SourceType.LOCAL_QUARK, name = "自建片库"),
+                Source(id = "emby:short-2", type = SourceType.EMBY, name = "书房 Emby", serverId = "short-2")
+            )
+        } else {
+            listOf(
+                Source(id = LOCAL_LIBRARY_SOURCE_ID, type = SourceType.LOCAL_QUARK, name = "自建片库"),
+                Source(id = "emby:short-1", type = SourceType.EMBY, name = "Emby", serverId = "short-1")
+            )
+        }
+    }
+    var activeId by remember(longNames) { mutableStateOf(sources.first().id) }
+    val activeSource = sources.firstOrNull { it.id == activeId } ?: sources.first()
+    val capsuleReq = remember { FocusRequester() }
+
+    QuarkBoxTheme {
+        LibraryTheme {
+            val metrics = LibraryTheme.metrics
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .background(
+                        Brush.verticalGradient(
+                            colors = listOf(Color(0xFF1A2233), Color(0xFF0C0E14), Color(0xFF06070A))
+                        )
+                    )
+                    .statusBarsPadding()
+            ) {
+                SourceCapsule(
+                    activeSource = activeSource,
+                    focusRequester = capsuleReq,
+                    enabled = true,
+                    menuOpen = true,
+                    onOpenMenu = {},
+                    onFocusNav = {},
+                    onFocusHero = {},
+                    modifier = Modifier
+                        .align(Alignment.TopStart)
+                        .padding(start = metrics.safeMarginH, top = 16.dp)
+                )
+
+                Box(modifier = Modifier.fillMaxSize().zIndex(30f)) {
+                    SourceSwitcherMenuOverlay(
+                        visible = true,
+                        sources = sources,
+                        activeSourceId = activeId,
+                        anchorStartPadding = metrics.safeMarginH,
+                        anchorTopPadding = 58.dp,
+                        onSelectSource = { activeId = it.id },
+                        onManageSources = {},
+                        onDismiss = {}
+                    )
+                }
+            }
+        }
+    }
+}
