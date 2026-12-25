@@ -107,7 +107,7 @@ object UpdateService {
     }
 
     /**
-     * 解析 GitHub Release tag：格式必须为 `v<versionName>-<versionCode>`（例如 `v3.5.0-74`）。
+     * 解析 GitHub Release tag：格式必须为 `v<versionName>-<versionCode>`（例如 `v1.0.0-74`）。
      * versionCode 必须为正整数，否则返回 null。
      */
     fun parseReleaseTag(tag: String): ParsedReleaseTag? {

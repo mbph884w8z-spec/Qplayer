@@ -50,30 +50,30 @@ class UpdateServiceTest {
 
     @Test
     fun parseReleaseTag_validAndInvalidFormats() {
-        val standard = UpdateService.parseReleaseTag("v3.5.0-74")
+        val standard = UpdateService.parseReleaseTag("v1.0.0-74")
         assertNotNull(standard)
-        assertEquals("3.5.0", standard?.versionName)
+        assertEquals("1.0.0", standard?.versionName)
         assertEquals(74, standard?.versionCode)
-        assertEquals("v3.5.0-74", standard?.normalizedTag)
+        assertEquals("v1.0.0-74", standard?.normalizedTag)
 
-        val upperV = UpdateService.parseReleaseTag("  V3.6.1-100  ")
+        val upperV = UpdateService.parseReleaseTag("  V1.1.1-100  ")
         assertNotNull(upperV)
-        assertEquals("3.6.1", upperV?.versionName)
+        assertEquals("1.1.1", upperV?.versionName)
         assertEquals(100, upperV?.versionCode)
-        assertEquals("v3.6.1-100", upperV?.normalizedTag)
+        assertEquals("v1.1.1-100", upperV?.normalizedTag)
 
-        val noPrefix = UpdateService.parseReleaseTag("3.5.0-75")
+        val noPrefix = UpdateService.parseReleaseTag("1.0.0-75")
         assertNotNull(noPrefix)
-        assertEquals("3.5.0", noPrefix?.versionName)
+        assertEquals("1.0.0", noPrefix?.versionName)
         assertEquals(75, noPrefix?.versionCode)
-        assertEquals("v3.5.0-75", noPrefix?.normalizedTag)
+        assertEquals("v1.0.0-75", noPrefix?.normalizedTag)
 
         // Invalid tags
         assertNull(UpdateService.parseReleaseTag(""))
-        assertNull(UpdateService.parseReleaseTag("v3.5.0"))
-        assertNull(UpdateService.parseReleaseTag("v3.5.0-abc"))
-        assertNull(UpdateService.parseReleaseTag("v3.5.0-0"))
-        assertNull(UpdateService.parseReleaseTag("v3.5.0--5"))
+        assertNull(UpdateService.parseReleaseTag("v1.0.0"))
+        assertNull(UpdateService.parseReleaseTag("v1.0.0-abc"))
+        assertNull(UpdateService.parseReleaseTag("v1.0.0-0"))
+        assertNull(UpdateService.parseReleaseTag("v1.0.0--5"))
         assertNull(UpdateService.parseReleaseTag("release-74"))
         assertNull(UpdateService.parseReleaseTag("v3-74"))
     }
@@ -82,25 +82,25 @@ class UpdateServiceTest {
     fun checkForUpdate_newerVersionCode_returnsUpdateAvailableWithBestApk() = runBlocking {
         val releaseJson = """
             {
-              "tag_name": "v3.5.1-75",
-              "name": "Qplayer v3.5.1-75",
+              "tag_name": "v1.0.1-75",
+              "name": "Qplayer v1.0.1-75",
               "body": "- 新增自动检查更新\n- 优化播放稳定性",
-              "html_url": "https://github.com/mbph884w8z-spec/Qplayer/releases/tag/v3.5.1-75",
+              "html_url": "https://github.com/mbph884w8z-spec/Qplayer/releases/tag/v1.0.1-75",
               "assets": [
                 {
                   "name": "SHA256SUMS.txt",
                   "size": 128,
-                  "browser_download_url": "https://github.com/mbph884w8z-spec/Qplayer/releases/download/v3.5.1-75/SHA256SUMS.txt"
+                  "browser_download_url": "https://github.com/mbph884w8z-spec/Qplayer/releases/download/v1.0.1-75/SHA256SUMS.txt"
                 },
                 {
-                  "name": "Qplayer-v3.5.1-75-unsigned.apk",
+                  "name": "Qplayer-v1.0.1-75-unsigned.apk",
                   "size": 25000000,
-                  "browser_download_url": "https://github.com/mbph884w8z-spec/Qplayer/releases/download/v3.5.1-75/Qplayer-v3.5.1-75-unsigned.apk"
+                  "browser_download_url": "https://github.com/mbph884w8z-spec/Qplayer/releases/download/v1.0.1-75/Qplayer-v1.0.1-75-unsigned.apk"
                 },
                 {
-                  "name": "Qplayer-v3.5.1-75-release.apk",
+                  "name": "Qplayer-v1.0.1-75-release.apk",
                   "size": 26123456,
-                  "browser_download_url": "https://github.com/mbph884w8z-spec/Qplayer/releases/download/v3.5.1-75/Qplayer-v3.5.1-75-release.apk"
+                  "browser_download_url": "https://github.com/mbph884w8z-spec/Qplayer/releases/download/v1.0.1-75/Qplayer-v1.0.1-75-release.apk"
                 }
               ]
             }
@@ -108,7 +108,7 @@ class UpdateServiceTest {
 
         val client = mockHttpClient { 200 to releaseJson }
         val result = UpdateService.checkForUpdate(
-            currentVersionName = "3.5.0",
+            currentVersionName = "1.0.0",
             currentVersionCode = 74,
             apiUrl = "https://mock.github.local/repos/mbph884w8z-spec/Qplayer/releases/latest",
             client = client
@@ -117,10 +117,10 @@ class UpdateServiceTest {
         assertTrue(result is UpdateCheckResult.UpdateAvailable)
         val info = (result as UpdateCheckResult.UpdateAvailable).info
         assertTrue(info.hasUpdate)
-        assertEquals("v3.5.0-74", info.currentDisplayVersion)
-        assertEquals("v3.5.1-75", info.latestDisplayVersion)
+        assertEquals("v1.0.0-74", info.currentDisplayVersion)
+        assertEquals("v1.0.1-75", info.latestDisplayVersion)
         assertEquals(75, info.latestVersionCode)
-        assertEquals("Qplayer-v3.5.1-75-release.apk", info.assetName)
+        assertEquals("Qplayer-v1.0.1-75-release.apk", info.assetName)
         assertEquals(26123456L, info.assetSize)
         assertTrue(info.releaseNotes.contains("新增自动检查更新"))
     }
@@ -131,19 +131,19 @@ class UpdateServiceTest {
         val clientNewer = mockHttpClient {
             200 to """
                 {
-                  "tag_name": "v3.5.0-100",
+                  "tag_name": "v1.0.0-100",
                   "assets": [
                     {
-                      "name": "Qplayer-v3.5.0-100.apk",
+                      "name": "Qplayer-v1.0.0-100.apk",
                       "size": 1024,
-                      "browser_download_url": "https://github.com/mbph884w8z-spec/Qplayer/releases/download/v3.5.0-100/Qplayer-v3.5.0-100.apk"
+                      "browser_download_url": "https://github.com/mbph884w8z-spec/Qplayer/releases/download/v1.0.0-100/Qplayer-v1.0.0-100.apk"
                     }
                   ]
                 }
             """.trimIndent()
         }
         val resNewer = UpdateService.checkForUpdate(
-            currentVersionName = "3.5.0",
+            currentVersionName = "1.0.0",
             currentVersionCode = 99,
             apiUrl = "https://mock.github.local/releases/latest",
             client = clientNewer
@@ -152,23 +152,23 @@ class UpdateServiceTest {
 
         // Same versionCode -> UpToDate
         val clientSame = mockHttpClient {
-            200 to """{"tag_name": "v3.5.0-74", "assets": []}"""
+            200 to """{"tag_name": "v1.0.0-74", "assets": []}"""
         }
         val resSame = UpdateService.checkForUpdate(
-            currentVersionName = "3.5.0",
+            currentVersionName = "1.0.0",
             currentVersionCode = 74,
             apiUrl = "https://mock.github.local/releases/latest",
             client = clientSame
         )
         assertTrue(resSame is UpdateCheckResult.UpToDate)
-        assertTrue((resSame as UpdateCheckResult.UpToDate).message.contains("v3.5.0-74"))
+        assertTrue((resSame as UpdateCheckResult.UpToDate).message.contains("v1.0.0-74"))
 
         // Lower versionCode even with higher versionName -> UpToDate (strictly versionCode numeric)
         val clientLowerCode = mockHttpClient {
             200 to """{"tag_name": "v4.0.0-73", "assets": []}"""
         }
         val resLower = UpdateService.checkForUpdate(
-            currentVersionName = "3.5.0",
+            currentVersionName = "1.0.0",
             currentVersionCode = 74,
             apiUrl = "https://mock.github.local/releases/latest",
             client = clientLowerCode
@@ -180,7 +180,7 @@ class UpdateServiceTest {
     fun checkForUpdate_noRelease404_returnsNoReleaseWithoutErrorCode() = runBlocking {
         val client = mockHttpClient { 404 to """{"message":"Not Found"}""" }
         val result = UpdateService.checkForUpdate(
-            currentVersionName = "3.5.0",
+            currentVersionName = "1.0.0",
             currentVersionCode = 74,
             apiUrl = "https://mock.github.local/releases/latest",
             client = client
@@ -196,19 +196,19 @@ class UpdateServiceTest {
     fun checkForUpdate_noApkAsset_returnsNoApkAssetWithoutErrorCode() = runBlocking {
         val releaseWithoutApk = """
             {
-              "tag_name": "v3.6.0-75",
-              "name": "v3.6.0-75",
+              "tag_name": "v1.1.0-75",
+              "name": "v1.1.0-75",
               "body": "源码发布，暂未上传 APK",
               "assets": [
                 {
                   "name": "source-notes.txt",
                   "size": 512,
-                  "browser_download_url": "https://github.com/mbph884w8z-spec/Qplayer/releases/download/v3.6.0-75/source-notes.txt"
+                  "browser_download_url": "https://github.com/mbph884w8z-spec/Qplayer/releases/download/v1.1.0-75/source-notes.txt"
                 },
                 {
-                  "name": "Qplayer-v3.6.0-75.zip",
+                  "name": "Qplayer-v1.1.0-75.zip",
                   "size": 1048576,
-                  "browser_download_url": "https://github.com/mbph884w8z-spec/Qplayer/releases/download/v3.6.0-75/Qplayer-v3.6.0-75.zip"
+                  "browser_download_url": "https://github.com/mbph884w8z-spec/Qplayer/releases/download/v1.1.0-75/Qplayer-v1.1.0-75.zip"
                 }
               ]
             }
@@ -216,7 +216,7 @@ class UpdateServiceTest {
 
         val client = mockHttpClient { 200 to releaseWithoutApk }
         val result = UpdateService.checkForUpdate(
-            currentVersionName = "3.5.0",
+            currentVersionName = "1.0.0",
             currentVersionCode = 74,
             apiUrl = "https://mock.github.local/releases/latest",
             client = client
@@ -224,7 +224,7 @@ class UpdateServiceTest {
 
         assertTrue(result is UpdateCheckResult.NoApkAsset)
         val noApk = result as UpdateCheckResult.NoApkAsset
-        assertEquals("v3.6.0-75", noApk.info.latestDisplayVersion)
+        assertEquals("v1.1.0-75", noApk.info.latestDisplayVersion)
         assertTrue(noApk.message.contains("APK"))
     }
 
@@ -234,7 +234,7 @@ class UpdateServiceTest {
             .addInterceptor(Interceptor { throw IOException("simulated timeout") })
             .build()
         val ioRes = UpdateService.checkForUpdate(
-            currentVersionName = "3.5.0",
+            currentVersionName = "1.0.0",
             currentVersionCode = 74,
             apiUrl = "https://mock.github.local/releases/latest",
             client = ioErrorClient
@@ -244,7 +244,7 @@ class UpdateServiceTest {
 
         val server500Client = mockHttpClient { 500 to "Internal Server Error" }
         val res500 = UpdateService.checkForUpdate(
-            currentVersionName = "3.5.0",
+            currentVersionName = "1.0.0",
             currentVersionCode = 74,
             apiUrl = "https://mock.github.local/releases/latest",
             client = server500Client
@@ -258,19 +258,19 @@ class UpdateServiceTest {
     fun preDownloadValidation_rejectsNonApkBeforeNetworkCall() = runBlocking {
         assertTrue(
             UpdateService.isApkAttachment(
-                "Qplayer-v3.6.0-75.apk",
-                "https://github.com/mbph884w8z-spec/Qplayer/releases/download/v3.6.0-75/Qplayer-v3.6.0-75.apk"
+                "Qplayer-v1.1.0-75.apk",
+                "https://github.com/mbph884w8z-spec/Qplayer/releases/download/v1.1.0-75/Qplayer-v1.1.0-75.apk"
             )
         )
         assertFalse(
             UpdateService.isApkAttachment(
-                "Qplayer-v3.6.0-75.zip",
-                "https://github.com/mbph884w8z-spec/Qplayer/releases/download/v3.6.0-75/Qplayer-v3.6.0-75.zip"
+                "Qplayer-v1.1.0-75.zip",
+                "https://github.com/mbph884w8z-spec/Qplayer/releases/download/v1.1.0-75/Qplayer-v1.1.0-75.zip"
             )
         )
         assertFalse(
             UpdateService.isApkAttachment(
-                "Qplayer-v3.6.0-75.apk",
+                "Qplayer-v1.1.0-75.apk",
                 "https://example.com/payload.exe"
             )
         )
@@ -286,12 +286,12 @@ class UpdateServiceTest {
         val tempDir = Files.createTempDirectory("qplayer_update_invalid_").toFile()
         tempDir.deleteOnExit()
         val badInfo = AppUpdateInfo(
-            currentVersion = "3.5.0",
+            currentVersion = "1.0.0",
             currentVersionCode = 74,
-            latestVersion = "3.6.0",
+            latestVersion = "1.1.0",
             latestVersionCode = 75,
-            tagName = "v3.6.0-75",
-            releaseName = "v3.6.0-75",
+            tagName = "v1.1.0-75",
+            releaseName = "v1.1.0-75",
             releaseNotes = "",
             htmlUrl = UpdateService.REPO_URL,
             assetName = "not-an-apk.zip",
@@ -328,16 +328,16 @@ class UpdateServiceTest {
         val dir = Files.createTempDirectory("qplayer_update_ok_").toFile()
         dir.deleteOnExit()
         val info = AppUpdateInfo(
-            currentVersion = "3.5.0",
+            currentVersion = "1.0.0",
             currentVersionCode = 74,
-            latestVersion = "3.6.0",
+            latestVersion = "1.1.0",
             latestVersionCode = 75,
-            tagName = "v3.6.0-75",
-            releaseName = "v3.6.0-75",
+            tagName = "v1.1.0-75",
+            releaseName = "v1.1.0-75",
             releaseNotes = "notes",
             htmlUrl = UpdateService.REPO_URL,
-            assetName = "Qplayer-v3.6.0-75.apk",
-            assetUrl = "https://mock.github.local/Qplayer-v3.6.0-75.apk",
+            assetName = "Qplayer-v1.1.0-75.apk",
+            assetUrl = "https://mock.github.local/Qplayer-v1.1.0-75.apk",
             assetSize = payload.size.toLong(),
             hasUpdate = true
         )
