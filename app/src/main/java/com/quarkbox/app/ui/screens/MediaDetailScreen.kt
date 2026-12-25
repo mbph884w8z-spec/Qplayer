@@ -721,7 +721,7 @@ private fun PlayPrimaryButton(
         label = "playBtnContent"
     )
     val progressFillColor by animateColorAsState(
-        targetValue = if (focused) Color(0xFFC9CED8) else Color.White.copy(alpha = 0.85f),
+        targetValue = if (focused) Color(0xFFC9CED8) else Color.White.copy(alpha = 0.45f),
         animationSpec = tween(durationMillis = 150),
         label = "playBtnProgress"
     )
@@ -770,7 +770,7 @@ private fun PlayPrimaryButton(
             }
             .clickable(interactionSource = interaction, indication = null, onClick = onClick)
     ) {
-        // 看过一部分：键内整块进度填充从左向右按真实已播比例铺满（聚焦态浅灰、未聚焦态白色 85% 同形整块填充）
+        // 看过一部分：键内整块进度填充从左向右按真实已播比例铺满（聚焦态浅灰、未聚焦态半透明白 45% 同形整块填充）
         if (resume != null && progressFraction > 0f) {
             Box(
                 modifier = Modifier
