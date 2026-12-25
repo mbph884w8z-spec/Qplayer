@@ -62,7 +62,7 @@ class V75VisualFixTest {
     fun embyAuthHeader_usesQplayerBrandWithoutQuarkBox() {
         val header = EmbyUrlHelper.buildAuthorizationHeader("tv-123", "tok-abc")
         assertTrue(header.contains("Client=\"Qplayer\""))
-        assertTrue(header.contains("Version=\"1.0.1\""))
+        assertTrue(header.contains("Version=\"${BuildConfig.VERSION_NAME}\""))
         assertFalse(header.contains("QuarkBox", ignoreCase = true))
     }
 }

@@ -26,7 +26,10 @@ import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.io.IOException
+import java.net.SocketTimeoutException
 import java.nio.file.Files
+import java.security.MessageDigest
+import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 
@@ -393,5 +396,199 @@ class UpdateServiceTest {
         job.join()
         assertTrue("Expected download job to cancel cleanly", cancelled)
         assertFalse("Expected temp .part file to be cleaned up", cancelDir.resolve("Qplayer-update.apk.part").exists())
+    }
+
+    private fun sha256Hex(bytes: ByteArray): String {
+        val digest = MessageDigest.getInstance("SHA-256").digest(bytes)
+        return digest.joinToString("") { "%02x".format(it) }
+    }
+
+    @Test
+    fun parseExpectedSha256_extractsFromReleaseNotesFormats() {
+        val hash = "5d6b02b9482b41c19d675b5e3871f90cf4838140accaac1c0085918fe5907a48"
+        val notesFullWidth = """
+            ## 更新内容
+            - 媒体信息四列竖排
+
+            APK SHA-256：$hash
+        """.trimIndent()
+        assertEquals(hash, UpdateService.parseExpectedSha256(notesFullWidth, "Qplayer-v1.0.2-76.apk"))
+
+        val notesMarkdown = "校验值：**SHA-256**: `${hash.uppercase()}`"
+        assertEquals(hash, UpdateService.parseExpectedSha256(notesMarkdown, "Qplayer-v1.0.2-76.apk"))
+
+        val otherHash = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        val notesSumList = """
+            $otherHash  Qplayer-v1.0.2-76-unsigned.apk
+            $hash  Qplayer-v1.0.2-76.apk
+        """.trimIndent()
+        assertEquals(hash, UpdateService.parseExpectedSha256(notesSumList, "Qplayer-v1.0.2-76.apk"))
+
+        assertNull(UpdateService.parseExpectedSha256("本次更新修复若干问题", "Qplayer-v1.0.2-76.apk"))
+    }
+
+    @Test
+    fun downloadApkToDir_mirrorSuccessAndFallbackOnTimeoutOrError() = runBlocking {
+        val directUrl = "https://github.com/mbph884w8z-spec/Qplayer/releases/download/v1.0.2-76/Qplayer-v1.0.2-76.apk"
+        val validBytes = "QPLAYER-VALID-APK-PAYLOAD-V76".toByteArray()
+        val expectedHash = sha256Hex(validBytes)
+        val info = AppUpdateInfo(
+            currentVersion = "1.0.1",
+            currentVersionCode = 75,
+            latestVersion = "1.0.2",
+            latestVersionCode = 76,
+            tagName = "v1.0.2-76",
+            releaseName = "Qplayer v1.0.2-76",
+            releaseNotes = "APK SHA-256：$expectedHash",
+            htmlUrl = UpdateService.REPO_URL,
+            assetName = "Qplayer-v1.0.2-76.apk",
+            assetUrl = directUrl,
+            assetSize = validBytes.size.toLong(),
+            hasUpdate = true
+        )
+        val testMirrors = listOf("https://mirror1.test/", "https://mirror2.test/")
+
+        // Case 1: Mirror 1 succeeds and hash matches -> never touches mirror 2 or direct
+        val requested1 = CopyOnWriteArrayList<String>()
+        val client1 = OkHttpClient.Builder()
+            .addInterceptor(Interceptor { chain ->
+                val url = chain.request().url.toString()
+                requested1.add(url)
+                Response.Builder()
+                    .request(chain.request())
+                    .protocol(Protocol.HTTP_1_1)
+                    .code(200)
+                    .message("OK")
+                    .body(validBytes.toResponseBody("application/vnd.android.package-archive".toMediaType()))
+                    .build()
+            })
+            .build()
+        val dir1 = Files.createTempDirectory("qplayer_mirror_ok_").toFile().apply { deleteOnExit() }
+        val file1 = UpdateService.downloadApkToDir(dir1, info, client1, testMirrors) {}
+        assertTrue(file1.exists())
+        assertEquals(validBytes.size.toLong(), file1.length())
+        assertEquals(listOf("https://mirror1.test/$directUrl"), requested1.toList())
+
+        // Case 2: Mirror 1 times out, Mirror 2 returns HTML error page -> falls back to GitHub direct and succeeds
+        val requested2 = CopyOnWriteArrayList<String>()
+        val client2 = OkHttpClient.Builder()
+            .addInterceptor(Interceptor { chain ->
+                val url = chain.request().url.toString()
+                requested2.add(url)
+                when {
+                    url.startsWith("https://mirror1.test/") -> throw SocketTimeoutException("mirror1 timeout")
+                    url.startsWith("https://mirror2.test/") -> Response.Builder()
+                        .request(chain.request())
+                        .protocol(Protocol.HTTP_1_1)
+                        .code(200)
+                        .message("OK")
+                        .header("Content-Type", "text/html; charset=utf-8")
+                        .body("<html>proxy blocked</html>".toResponseBody("text/html".toMediaType()))
+                        .build()
+                    else -> Response.Builder()
+                        .request(chain.request())
+                        .protocol(Protocol.HTTP_1_1)
+                        .code(200)
+                        .message("OK")
+                        .body(validBytes.toResponseBody("application/vnd.android.package-archive".toMediaType()))
+                        .build()
+                }
+            })
+            .build()
+        val dir2 = Files.createTempDirectory("qplayer_mirror_fb_").toFile().apply { deleteOnExit() }
+        val file2 = UpdateService.downloadApkToDir(dir2, info, client2, testMirrors) {}
+        assertTrue(file2.exists())
+        assertEquals(validBytes.size.toLong(), file2.length())
+        assertEquals(
+            listOf(
+                "https://mirror1.test/$directUrl",
+                "https://mirror2.test/$directUrl",
+                directUrl
+            ),
+            requested2.toList()
+        )
+    }
+
+    @Test
+    fun downloadApkToDir_sha256Mismatch_fallsBackToDirectAndFailsCleanlyIfDirectAlsoMismatches() = runBlocking {
+        val directUrl = "https://github.com/mbph884w8z-spec/Qplayer/releases/download/v1.0.2-76/Qplayer-v1.0.2-76.apk"
+        val validBytes = "QPLAYER-GENUINE-SIGNED-APK-V76".toByteArray()
+        val corruptedBytes = "TAMPERED-MIRROR-APK-PAYLOAD".toByteArray()
+        val expectedHash = sha256Hex(validBytes)
+        val info = AppUpdateInfo(
+            currentVersion = "1.0.1",
+            currentVersionCode = 75,
+            latestVersion = "1.0.2",
+            latestVersionCode = 76,
+            tagName = "v1.0.2-76",
+            releaseName = "Qplayer v1.0.2-76",
+            releaseNotes = "APK SHA-256：$expectedHash",
+            htmlUrl = UpdateService.REPO_URL,
+            assetName = "Qplayer-v1.0.2-76.apk",
+            assetUrl = directUrl,
+            assetSize = validBytes.size.toLong(),
+            hasUpdate = true
+        )
+        val testMirrors = listOf("https://mirror1.test/", "https://mirror2.test/")
+
+        // Case 1: Mirror 1 returns corrupted bytes -> discards file, jumps straight to direct (skips mirror 2) -> succeeds
+        val requested1 = CopyOnWriteArrayList<String>()
+        val client1 = OkHttpClient.Builder()
+            .addInterceptor(Interceptor { chain ->
+                val url = chain.request().url.toString()
+                requested1.add(url)
+                val payload = if (url == directUrl) validBytes else corruptedBytes
+                Response.Builder()
+                    .request(chain.request())
+                    .protocol(Protocol.HTTP_1_1)
+                    .code(200)
+                    .message("OK")
+                    .body(payload.toResponseBody("application/vnd.android.package-archive".toMediaType()))
+                    .build()
+            })
+            .build()
+        val dir1 = Files.createTempDirectory("qplayer_hash_recover_").toFile().apply { deleteOnExit() }
+        val file1 = UpdateService.downloadApkToDir(dir1, info, client1, testMirrors) {}
+        assertTrue(file1.exists())
+        assertEquals(validBytes.size.toLong(), file1.length())
+        assertEquals(expectedHash, sha256Hex(file1.readBytes()))
+        assertEquals(
+            listOf("https://mirror1.test/$directUrl", directUrl),
+            requested1.toList()
+        )
+
+        // Case 2: Both mirror and direct return mismatched hashes -> discards file and throws human-friendly error without code
+        val requested2 = CopyOnWriteArrayList<String>()
+        val client2 = OkHttpClient.Builder()
+            .addInterceptor(Interceptor { chain ->
+                val url = chain.request().url.toString()
+                requested2.add(url)
+                Response.Builder()
+                    .request(chain.request())
+                    .protocol(Protocol.HTTP_1_1)
+                    .code(200)
+                    .message("OK")
+                    .body(corruptedBytes.toResponseBody("application/vnd.android.package-archive".toMediaType()))
+                    .build()
+            })
+            .build()
+        val dir2 = Files.createTempDirectory("qplayer_hash_fail_").toFile().apply { deleteOnExit() }
+        var caught: UpdateDownloadException? = null
+        try {
+            UpdateService.downloadApkToDir(dir2, info, client2, testMirrors) {}
+        } catch (e: UpdateDownloadException) {
+            caught = e
+        }
+        assertNotNull("Expected UpdateDownloadException when direct hash also mismatches", caught)
+        val msg = caught!!.message.orEmpty()
+        assertTrue("Expected human-friendly verification error message: $msg", msg.contains("校验"))
+        assertFalse("Error message must not expose status/error codes: $msg", Regex("""\b\d{3}\b""").containsMatchIn(msg))
+        assertFalse("Error message must not expose raw hash: $msg", msg.contains(expectedHash))
+        assertFalse("Corrupted target file must not remain", dir2.resolve("Qplayer-update.apk").exists())
+        assertFalse("Corrupted temp file must be discarded", dir2.resolve("Qplayer-update.apk.part").exists())
+        assertEquals(
+            listOf("https://mirror1.test/$directUrl", directUrl),
+            requested2.toList()
+        )
     }
 }

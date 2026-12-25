@@ -1,5 +1,7 @@
 package com.quarkbox.app.data
 
+import com.quarkbox.app.BuildConfig
+
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
@@ -203,7 +205,7 @@ object EmbyUrlHelper {
 
     fun buildAuthorizationHeader(deviceId: String, token: String? = null): String {
         val safeDevice = deviceId.ifBlank { "qb-android-tv" }
-        val base = "MediaBrowser Client=\"Qplayer\", Device=\"Android TV\", DeviceId=\"$safeDevice\", Version=\"1.0.1\""
+        val base = "MediaBrowser Client=\"Qplayer\", Device=\"Android TV\", DeviceId=\"$safeDevice\", Version=\"${BuildConfig.VERSION_NAME}\""
         return if (!token.isNullOrBlank()) "$base, Token=\"$token\"" else base
     }
 

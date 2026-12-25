@@ -157,6 +157,8 @@ import com.quarkbox.app.data.EmbyDetailDisplayModel
 import com.quarkbox.app.data.EmbyDetailInfoFormatter
 import com.quarkbox.app.data.EmbyMediaDetail
 import com.quarkbox.app.data.MediaFile
+import com.quarkbox.app.data.MediaInfoColumn
+import com.quarkbox.app.data.MediaInfoColumnBuilder
 import com.quarkbox.app.data.MediaItem
 import com.quarkbox.app.data.MetaSearchResult
 import com.quarkbox.app.data.MetadataService
@@ -593,17 +595,14 @@ fun MediaDetailScreen(
                     }
                 }
 
-                // ===== 资源信息（Emby 来源重做为毛玻璃「媒体信息」合并面板 + 可聚焦章节 chips + 紧凑发行行；自建片库保持现状）=====
+                // ===== 媒体信息（v76：Emby 与自建片库统一四列竖排毛玻璃面板；缺失类别列自动省略，其余列等宽平分）=====
                 if (embyDisplay != null && embyDisplay.hasAnySection) {
-                    val hasMediaInfo = embyDisplay.resourceRows.isNotEmpty() ||
-                        embyDisplay.versions.size > 1 ||
-                        embyDisplay.videoStreamGroups.isNotEmpty() ||
-                        embyDisplay.audioStreamLines.isNotEmpty() ||
-                        embyDisplay.subtitleStreamLines.isNotEmpty()
-                    if (hasMediaInfo) {
+                    val embyColumns = MediaInfoColumnBuilder.fromEmbyDisplay(embyDisplay)
+                    if (embyColumns.isNotEmpty() || embyDisplay.versions.size > 1) {
                         item(key = "emby_media_info") {
                             DetailEmbyMediaInfoPanel(
                                 display = embyDisplay,
+                                columns = embyColumns,
                                 onSelectVersion = { selectedEmbyVersionIdx = it },
                                 onFocused = { detailFocusZone = DetailFocusZone.LOWER_INFO }
                             )
@@ -626,8 +625,11 @@ fun MediaDetailScreen(
                         }
                     }
                 } else {
-                    item(key = "resource") {
-                        DetailResourceSection(item)
+                    val localColumns = MediaInfoColumnBuilder.fromLocalItem(item, primaryFile)
+                    if (localColumns.isNotEmpty()) {
+                        item(key = "resource") {
+                            DetailResourceSection(columns = localColumns)
+                        }
                     }
                 }
 
@@ -2102,82 +2104,28 @@ private fun DetailCastSection(
     }
 }
 
-/** 资源信息（H9 方案一：只用现有信息——文件名、格式、大小、编码、字幕、来源目录） */
+/** 自建片库详情页媒体信息区（v76：与 Emby 同一套四列竖排毛玻璃样式，仅呈现真实字段，缺失列不出现）。 */
 @Composable
-private fun DetailResourceSection(item: MediaItem) {
-    // 3.8 修复：信息区背后的实色深蓝色块 → 垂直渐变玻璃蒙层（黑色 45%→72%），不再是色块
-    Surface(
-        shape = RoundedCornerShape(14.dp),
-        color = Color.Transparent,
-        border = BorderStroke(1.dp, Color.White.copy(alpha = 0.15f)),
-        // 可聚焦（无点击动作）：保证 D-pad 纵向导航可以穿过资源信息区
-        // H14：不再横贯整屏——宽度贴合内容最长一行（文件名行）+ 内边距，左对齐
-        modifier = Modifier
-            .wrapContentWidth(Alignment.Start)
-            .focusable()
-            .tvFocusHighlight(scaleWhenFocused = 1.01f, cornerRadius = 14.dp)
+private fun DetailResourceSection(columns: List<MediaInfoColumn>) {
+    EmbyFrostedGlassCard(
+        modifier = Modifier.fillMaxWidth(),
+        focusableCard = true
     ) {
-        Box {
-            // 渐变玻璃填充（铺满卡片，内容叠在其上）
-            Box(
-                modifier = Modifier.matchParentSize().background(
-                    Brush.verticalGradient(
-                        0f to Color.Black.copy(alpha = 0.45f),
-                        1f to Color.Black.copy(alpha = 0.72f)
-                    )
-                )
-            )
-            Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-            Text("资源信息", color = Color.White, fontWeight = FontWeight.Bold, style = MaterialTheme.typography.labelLarge)
-            val f = item.files.firstOrNull()
-            if (f != null) {
-                Text(
-                    "文件名：${f.name}",
-                    color = Color.White.copy(alpha = 0.7f),
-                    style = MaterialTheme.typography.labelMedium,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis
-                )
-                if (item.files.size > 1) {
-                    Text("共 ${item.files.size} 个文件", color = Color.White.copy(alpha = 0.5f), style = MaterialTheme.typography.labelSmall)
-                }
-                val metaSpecLine = listOfNotNull(
-                    "格式 ${f.ext.uppercase()}".takeIf { f.ext.isNotBlank() },
-                    "大小 ${formatFileSize(f.size)}".takeIf { f.size > 0L },
-                    "编码 ${f.quality.codec}".takeIf { f.quality.codec.isNotBlank() },
-                    f.quality.label.takeIf { it.isNotBlank() }
-                ).joinToString(" · ")
-                if (metaSpecLine.isNotBlank()) {
-                    Text(
-                        metaSpecLine,
-                        color = Color.White.copy(alpha = 0.7f),
-                        style = MaterialTheme.typography.labelMedium
-                    )
-                }
-            }
-            if (item.subtitles.isNotEmpty()) {
-                Text("外挂字幕：${item.subtitles.size} 条已匹配", color = Color.White.copy(alpha = 0.7f), style = MaterialTheme.typography.labelMedium)
-                item.subtitles.take(4).forEach { sub ->
-                    Text(
-                        "• ${sub.name}",
-                        color = Color.White.copy(alpha = 0.5f),
-                        style = MaterialTheme.typography.labelSmall,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis
-                    )
-                }
-            }
-            if (item.sourceRootName.isNotBlank()) {
-                Text("来源目录：${item.sourceRootName}", color = Color.White.copy(alpha = 0.5f), style = MaterialTheme.typography.labelSmall)
-            }
-            }
-        }
+        Text(
+            text = "媒体信息",
+            color = Color.White,
+            fontWeight = FontWeight.Bold,
+            fontSize = 15.sp,
+            lineHeight = 20.sp
+        )
+        Spacer(Modifier.height(6.dp))
+        MediaInfoColumnsGrid(columns = columns)
     }
 }
 
-/* ==================== Emby 详情页下方资料区（v75 重做：毛玻璃合并面板 + 可聚焦章节 chips + 紧凑发行行） ==================== */
+/* ==================== 详情页下方资料区（v75 毛玻璃 + v76 四列竖排：来源 / 视频 / 音频 / 字幕） ==================== */
 
-/** Emby 详情页专用毛玻璃卡片：白 12% 半透明填充 + 白 15% 发丝描边 + 14dp 圆角（与现有卡片一致）。 */
+/** 详情页毛玻璃卡片：白 12% 半透明填充 + 白 15% 发丝描边 + 14dp 圆角（Emby 与自建片库共用）。 */
 @Composable
 private fun EmbyFrostedGlassCard(
     modifier: Modifier = Modifier,
@@ -2216,62 +2164,53 @@ private fun EmbyFrostedGlassCard(
         Column(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(horizontal = 16.dp, vertical = 11.dp),
+                .padding(horizontal = 18.dp, vertical = 14.dp),
             verticalArrangement = Arrangement.spacedBy(4.dp),
             content = content
         )
     }
 }
 
+/**
+ * 媒体信息竖排分列网格：
+ * - 宽屏 / TV（>= 600dp）：按实际存在的列（最多 4 列：来源 / 视频 / 音频 / 字幕）单行等宽平分；
+ * - 窄屏（< 600dp）：每行最多 2 列平分避免挤压；
+ * - 每列顶部是类别标题 + 细分隔线，下方字段「标签在上（灰白小字）、值在下（白色）」，长值自动换行不截断。
+ */
 @Composable
-private fun EmbySubsectionHeader(title: String) {
-    Text(
-        text = title,
-        color = Color.White.copy(alpha = 0.58f),
-        fontSize = 11.5.sp,
-        lineHeight = 15.sp,
-        fontWeight = FontWeight.SemiBold,
-        letterSpacing = 0.4.sp
-    )
-}
-
-@Composable
-private fun EmbySubsectionDivider() {
-    Box(
-        modifier = Modifier
-            .fillMaxWidth()
-            .padding(vertical = 2.dp)
-            .height(1.dp)
-            .background(Color.White.copy(alpha = 0.10f))
-    )
-}
-
-/** 紧凑两列字段网格：每字段 = 灰白小字标签 + 白色值，行高收紧、高度贴合内容。 */
-@Composable
-private fun EmbyTwoColumnFieldGrid(
-    rows: List<Pair<String, String>>,
-    labelWidth: Dp = 80.dp
-) {
+private fun MediaInfoColumnsGrid(columns: List<MediaInfoColumn>) {
+    if (columns.isEmpty()) return
     val isWide = LocalConfiguration.current.screenWidthDp >= 600
     if (isWide) {
-        val pairs = remember(rows) { rows.chunked(2) }
-        Column(verticalArrangement = Arrangement.spacedBy(4.dp), modifier = Modifier.fillMaxWidth()) {
-            pairs.forEach { pair ->
+        Row(
+            horizontalArrangement = Arrangement.spacedBy(20.dp),
+            modifier = Modifier.fillMaxWidth()
+        ) {
+            columns.forEach { col ->
+                MediaInfoVerticalColumn(
+                    column = col,
+                    modifier = Modifier.weight(1f)
+                )
+            }
+        }
+    } else {
+        val rows = remember(columns) { columns.chunked(2) }
+        Column(
+            verticalArrangement = Arrangement.spacedBy(14.dp),
+            modifier = Modifier.fillMaxWidth()
+        ) {
+            rows.forEach { pair ->
                 Row(
-                    horizontalArrangement = Arrangement.spacedBy(24.dp),
+                    horizontalArrangement = Arrangement.spacedBy(16.dp),
                     modifier = Modifier.fillMaxWidth()
                 ) {
-                    EmbyKeyValueCell(
-                        label = pair[0].first,
-                        value = pair[0].second,
-                        labelWidth = labelWidth,
+                    MediaInfoVerticalColumn(
+                        column = pair[0],
                         modifier = Modifier.weight(1f)
                     )
                     if (pair.size > 1) {
-                        EmbyKeyValueCell(
-                            label = pair[1].first,
-                            value = pair[1].second,
-                            labelWidth = labelWidth,
+                        MediaInfoVerticalColumn(
+                            column = pair[1],
                             modifier = Modifier.weight(1f)
                         )
                     } else {
@@ -2280,59 +2219,66 @@ private fun EmbyTwoColumnFieldGrid(
                 }
             }
         }
-    } else {
-        Column(verticalArrangement = Arrangement.spacedBy(4.dp), modifier = Modifier.fillMaxWidth()) {
-            rows.forEach { (k, v) ->
-                EmbyKeyValueCell(
-                    label = k,
-                    value = v,
-                    labelWidth = labelWidth,
-                    modifier = Modifier.fillMaxWidth()
+    }
+}
+
+@Composable
+private fun MediaInfoVerticalColumn(
+    column: MediaInfoColumn,
+    modifier: Modifier = Modifier
+) {
+    Column(
+        verticalArrangement = Arrangement.spacedBy(9.dp),
+        modifier = modifier
+    ) {
+        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+            Text(
+                text = column.title,
+                color = Color.White.copy(alpha = 0.72f),
+                fontSize = 12.sp,
+                lineHeight = 16.sp,
+                fontWeight = FontWeight.SemiBold,
+                letterSpacing = 0.3.sp,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(1.dp)
+                    .background(Color.White.copy(alpha = 0.10f))
+            )
+        }
+        column.fields.forEach { (label, value) ->
+            Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                Text(
+                    text = label,
+                    color = Color.White.copy(alpha = 0.56f),
+                    fontSize = 11.sp,
+                    lineHeight = 14.sp,
+                    fontWeight = FontWeight.Medium,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+                Text(
+                    text = value,
+                    color = Color.White.copy(alpha = 0.95f),
+                    fontSize = 12.5.sp,
+                    lineHeight = 17.sp,
+                    fontWeight = FontWeight.Medium,
+                    softWrap = true
                 )
             }
         }
     }
 }
 
-@Composable
-private fun EmbyKeyValueCell(
-    label: String,
-    value: String,
-    labelWidth: Dp,
-    modifier: Modifier = Modifier
-) {
-    Row(
-        verticalAlignment = Alignment.Top,
-        modifier = modifier
-    ) {
-        Text(
-            text = label,
-            color = Color.White.copy(alpha = 0.60f),
-            fontSize = 11.5.sp,
-            lineHeight = 16.sp,
-            fontWeight = FontWeight.Medium,
-            maxLines = 1,
-            overflow = TextOverflow.Ellipsis,
-            modifier = Modifier.width(labelWidth)
-        )
-        Text(
-            text = value,
-            color = Color.White.copy(alpha = 0.95f),
-            fontSize = 12.5.sp,
-            lineHeight = 16.sp,
-            fontWeight = FontWeight.Medium,
-            maxLines = 2,
-            overflow = TextOverflow.Ellipsis,
-            modifier = Modifier.weight(1f)
-        )
-    }
-}
-
-/** Emby 合并「媒体信息」面板：来源信息 + 视频流 + 音频流（+ 字幕流），内分小节、两列字段、高度随内容。 */
+/** Emby 合并「媒体信息」面板：多版本切换 chips + 四列竖排（来源信息 / 视频流 / 音频流 / 字幕流）。 */
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun DetailEmbyMediaInfoPanel(
     display: EmbyDetailDisplayModel,
+    columns: List<MediaInfoColumn>,
     onSelectVersion: (Int) -> Unit,
     onFocused: () -> Unit
 ) {
@@ -2413,43 +2359,9 @@ private fun DetailEmbyMediaInfoPanel(
             }
         }
 
-        var hasPrevSection = false
-
-        if (display.resourceRows.isNotEmpty()) {
-            Spacer(Modifier.height(2.dp))
-            EmbySubsectionHeader("来源信息")
-            EmbyTwoColumnFieldGrid(rows = display.resourceRows)
-            hasPrevSection = true
-        }
-
-        if (display.videoStreamGroups.isNotEmpty()) {
-            if (hasPrevSection) EmbySubsectionDivider()
-            display.videoStreamGroups.forEachIndexed { idx, rows ->
-                val title = if (display.videoStreamGroups.size > 1) "视频流 · 轨 ${idx + 1}" else "视频流"
-                if (idx > 0) Spacer(Modifier.height(4.dp))
-                EmbySubsectionHeader(title)
-                EmbyTwoColumnFieldGrid(rows = rows)
-            }
-            hasPrevSection = true
-        }
-
-        if (display.audioStreamLines.isNotEmpty()) {
-            if (hasPrevSection) EmbySubsectionDivider()
-            EmbySubsectionHeader("音频流（${display.audioStreamLines.size}）")
-            val audioRows = remember(display.audioStreamLines) {
-                display.audioStreamLines.mapIndexed { idx, line -> "音轨 ${idx + 1}" to line }
-            }
-            EmbyTwoColumnFieldGrid(rows = audioRows, labelWidth = 58.dp)
-            hasPrevSection = true
-        }
-
-        if (display.subtitleStreamLines.isNotEmpty()) {
-            if (hasPrevSection) EmbySubsectionDivider()
-            EmbySubsectionHeader("字幕流（${display.subtitleStreamLines.size}）")
-            val subRows = remember(display.subtitleStreamLines) {
-                display.subtitleStreamLines.mapIndexed { idx, line -> "字幕 ${idx + 1}" to line }
-            }
-            EmbyTwoColumnFieldGrid(rows = subRows, labelWidth = 58.dp)
+        if (columns.isNotEmpty()) {
+            Spacer(Modifier.height(6.dp))
+            MediaInfoColumnsGrid(columns = columns)
         }
     }
 }

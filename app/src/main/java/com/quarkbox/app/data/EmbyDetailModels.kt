@@ -683,3 +683,153 @@ object EmbyDetailInfoFormatter {
         )
     }
 }
+
+/**
+ * 媒体信息竖排分列模型（Emby 详情与自建库详情共用，纯 Kotlin 便于单测）：
+ * 固定顺序：来源信息 → 视频流 → 音频流 → 字幕流；
+ * 无数据的类别直接不生成列，由 UI 将其余列等宽平分，绝不编造缺失字段。
+ */
+enum class MediaInfoColumnKind {
+    SOURCE,
+    VIDEO,
+    AUDIO,
+    SUBTITLE
+}
+
+data class MediaInfoColumn(
+    val kind: MediaInfoColumnKind,
+    val title: String,
+    val fields: List<Pair<String, String>>
+)
+
+object MediaInfoColumnBuilder {
+
+    fun fromEmbyDisplay(display: EmbyDetailDisplayModel): List<MediaInfoColumn> = buildList {
+        if (display.resourceRows.isNotEmpty()) {
+            add(
+                MediaInfoColumn(
+                    kind = MediaInfoColumnKind.SOURCE,
+                    title = "来源信息",
+                    fields = display.resourceRows
+                )
+            )
+        }
+        val videoFields = if (display.videoStreamGroups.size == 1) {
+            display.videoStreamGroups[0]
+        } else {
+            display.videoStreamGroups.flatMapIndexed { idx, rows ->
+                rows.map { (k, v) -> "轨 ${idx + 1} · $k" to v }
+            }
+        }
+        if (videoFields.isNotEmpty()) {
+            add(
+                MediaInfoColumn(
+                    kind = MediaInfoColumnKind.VIDEO,
+                    title = "视频流",
+                    fields = videoFields
+                )
+            )
+        }
+        if (display.audioStreamLines.isNotEmpty()) {
+            add(
+                MediaInfoColumn(
+                    kind = MediaInfoColumnKind.AUDIO,
+                    title = "音频流（${display.audioStreamLines.size}）",
+                    fields = display.audioStreamLines.mapIndexed { idx, line -> "音轨 ${idx + 1}" to line }
+                )
+            )
+        }
+        if (display.subtitleStreamLines.isNotEmpty()) {
+            add(
+                MediaInfoColumn(
+                    kind = MediaInfoColumnKind.SUBTITLE,
+                    title = "字幕流（${display.subtitleStreamLines.size}）",
+                    fields = display.subtitleStreamLines.mapIndexed { idx, line -> "字幕 ${idx + 1}" to line }
+                )
+            )
+        }
+    }
+
+    fun fromLocalItem(
+        item: MediaItem,
+        activeFile: MediaFile? = item.files.firstOrNull()
+    ): List<MediaInfoColumn> = buildList {
+        val f = activeFile ?: item.files.firstOrNull()
+
+        val sourceFields = buildList {
+            if (f != null) {
+                f.name.trim().takeIf { it.isNotBlank() }?.let { add("文件名" to it) }
+                if (item.files.size > 1) {
+                    add("文件数" to "共 ${item.files.size} 个文件")
+                }
+                f.ext.trim().uppercase(Locale.US).takeIf { it.isNotBlank() }?.let { add("容器" to it) }
+                formatFileSize(f.size).takeIf { it.isNotBlank() }?.let { add("大小" to it) }
+                f.quality.source.trim().takeIf { it.isNotBlank() }?.let { add("片源" to it) }
+            }
+            item.sourceRootName.trim().takeIf { it.isNotBlank() }?.let { add("来源目录" to it) }
+        }
+        if (sourceFields.isNotEmpty()) {
+            add(
+                MediaInfoColumn(
+                    kind = MediaInfoColumnKind.SOURCE,
+                    title = "来源信息",
+                    fields = sourceFields
+                )
+            )
+        }
+
+        val videoFields = buildList {
+            if (f != null) {
+                val q = f.quality
+                val codec = q.codec.trim()
+                val res = q.resolution.trim()
+                if (codec.isNotBlank()) add("编码" to codec)
+                if (res.isNotBlank()) add("分辨率" to res)
+                if (q.hdr) {
+                    val hdrLabel = if (q.label.contains("杜比视界") || q.label.contains("Dolby Vision", ignoreCase = true)) {
+                        "杜比视界"
+                    } else {
+                        "HDR"
+                    }
+                    add("动态范围" to hdrLabel)
+                }
+                if (isEmpty()) {
+                    q.label.trim().takeIf { it.isNotBlank() }?.let { add("画质规格" to it) }
+                }
+            }
+        }
+        if (videoFields.isNotEmpty()) {
+            add(
+                MediaInfoColumn(
+                    kind = MediaInfoColumnKind.VIDEO,
+                    title = "视频流",
+                    fields = videoFields
+                )
+            )
+        }
+
+        // 自建库暂无音轨元数据，音频流列不编造、不出现
+
+        val subtitleLines = item.subtitles.mapNotNull { sub ->
+            val cleanName = sub.name.trim()
+            val cleanExt = sub.ext.trim().uppercase(Locale.US)
+            val parts = buildList {
+                if (cleanName.isNotBlank()) add(cleanName)
+                if (cleanExt.isNotBlank() && !cleanName.lowercase(Locale.US).endsWith(".${cleanExt.lowercase(Locale.US)}")) {
+                    add(cleanExt)
+                }
+                if (sub.isDefault) add("默认")
+            }
+            parts.joinToString(" · ").takeIf { it.isNotBlank() }
+        }
+        if (subtitleLines.isNotEmpty()) {
+            add(
+                MediaInfoColumn(
+                    kind = MediaInfoColumnKind.SUBTITLE,
+                    title = "字幕流（${subtitleLines.size}）",
+                    fields = subtitleLines.mapIndexed { idx, line -> "字幕 ${idx + 1}" to line }
+                )
+            )
+        }
+    }
+}

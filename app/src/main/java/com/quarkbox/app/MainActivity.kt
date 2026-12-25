@@ -201,6 +201,8 @@ class MainActivity : ComponentActivity() {
                 "home_source_capsule_showcase" -> HomeSourceCapsuleShowcase()
                 "v75_detail_local" -> com.quarkbox.app.ui.screens.V75DetailShowcase(isEmby = false)
                 "v75_detail_emby" -> com.quarkbox.app.ui.screens.V75DetailShowcase(isEmby = true)
+                "v76_hero_unfocused" -> com.quarkbox.app.ui.screens.V76HeroArrowsShowcase(heroFocused = false)
+                "v76_hero_focused" -> com.quarkbox.app.ui.screens.V76HeroArrowsShowcase(heroFocused = true)
                 "v75_login_dialog" -> com.quarkbox.app.ui.screens.V75LoginDialogShowcase()
                 "v75_source_menu_short" -> com.quarkbox.app.ui.screens.V75SourceMenuShowcase(longNames = false)
                 "v75_source_menu_long" -> com.quarkbox.app.ui.screens.V75SourceMenuShowcase(longNames = true)

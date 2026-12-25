@@ -42,7 +42,10 @@ import com.quarkbox.app.data.MediaQuality
 import com.quarkbox.app.data.MetadataService
 import com.quarkbox.app.data.Source
 import com.quarkbox.app.data.SourceType
+import com.quarkbox.app.data.SubtitleTrack
 import com.quarkbox.app.data.WatchProgress
+import com.quarkbox.app.ui.components.HeroFocusArrows
+import com.quarkbox.app.ui.components.HeroPaginationDots
 import com.quarkbox.app.ui.components.SourceCapsule
 import com.quarkbox.app.ui.components.SourceSwitcherMenuOverlay
 import com.quarkbox.app.ui.library.LibraryTheme
@@ -256,6 +259,7 @@ fun V75DetailShowcase(isEmby: Boolean) {
             category = "movie",
             year = 2024,
             provider = if (isEmby) "emby:showcase-1" else "quark",
+            sourceRootName = if (isEmby) "" else "夸克影视 / 4K 蓝光原盘",
             defaultFid = fid,
             files = listOf(
                 MediaFile(
@@ -263,8 +267,34 @@ fun V75DetailShowcase(isEmby: Boolean) {
                     name = "Dune.Part.Two.2024.2160p.UHD.BluRay.DV.HEVC.TrueHD.7.1.mkv",
                     ext = "mkv",
                     size = 58_420_000_000L,
-                    quality = MediaQuality(resolution = "4K", hdr = true, codec = "HEVC", label = "4K 杜比视界"),
+                    quality = MediaQuality(
+                        resolution = "4K",
+                        source = "BluRay",
+                        hdr = true,
+                        codec = "HEVC",
+                        label = "4K 杜比视界"
+                    ),
                     provider = if (isEmby) "emby:showcase-1" else "quark"
+                )
+            ),
+            subtitles = if (isEmby) emptyList() else listOf(
+                SubtitleTrack(
+                    fid = "sub-chs",
+                    name = "Dune.Part.Two.2024.简体中英特效.ass",
+                    ext = "ass",
+                    isDefault = true
+                ),
+                SubtitleTrack(
+                    fid = "sub-cht",
+                    name = "Dune.Part.Two.2024.繁體中文.srt",
+                    ext = "srt",
+                    isDefault = false
+                ),
+                SubtitleTrack(
+                    fid = "sub-eng",
+                    name = "Dune.Part.Two.2024.English.SDH.srt",
+                    ext = "srt",
+                    isDefault = false
                 )
             ),
             meta = MediaMeta(
@@ -398,6 +428,84 @@ fun V75SourceMenuShowcase(longNames: Boolean) {
                     )
                 }
             }
+        }
+    }
+}
+
+/**
+ * 仅 BuildConfig.DEBUG 使用的 v76 首页 Hero 箭头验收页：
+ * 在亮色剧照背景下分别验证 Hero 未聚焦与聚焦时的左右箭头渲染（无圆底/无背景块，纯白箭头 + 轻微阴影）。
+ */
+@Composable
+fun V76HeroArrowsShowcase(heroFocused: Boolean) {
+    val context = LocalContext.current
+    val backdropPath = remember(context) { ensureColorfulBackdropPng(context) }
+    var pageIdx by remember { mutableStateOf(2) }
+    QuarkBoxTheme {
+        Box(modifier = Modifier.fillMaxSize()) {
+            coil.compose.AsyncImage(
+                model = File(backdropPath),
+                contentDescription = null,
+                contentScale = androidx.compose.ui.layout.ContentScale.Crop,
+                modifier = Modifier.fillMaxSize()
+            )
+            // 叠加一片亮色柔光区域专门验证浅色海报上的箭头阴影可读性
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .background(
+                        Brush.horizontalGradient(
+                            0f to Color.White.copy(alpha = 0.28f),
+                            0.25f to Color.Transparent,
+                            0.75f to Color.Transparent,
+                            1f to Color.White.copy(alpha = 0.28f)
+                        )
+                    )
+            )
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .background(
+                        Brush.verticalGradient(
+                            0f to Color.Black.copy(alpha = 0.20f),
+                            0.55f to Color.Transparent,
+                            1f to Color.Black.copy(alpha = 0.85f)
+                        )
+                    )
+            )
+            androidx.compose.foundation.layout.Column(
+                modifier = Modifier
+                    .align(Alignment.BottomStart)
+                    .padding(start = 48.dp, bottom = 36.dp)
+            ) {
+                androidx.compose.material3.Text(
+                    text = "沙丘2 · 霓虹星海",
+                    color = Color.White,
+                    fontSize = androidx.compose.ui.unit.TextUnit(36f, androidx.compose.ui.unit.TextUnitType.Sp),
+                    fontWeight = androidx.compose.ui.text.font.FontWeight.Bold
+                )
+                androidx.compose.foundation.layout.Spacer(
+                    modifier = Modifier.padding(top = 6.dp)
+                )
+                androidx.compose.material3.Text(
+                    text = if (heroFocused) "2024 · 科幻 · 4K · HDR（Hero 聚焦态）" else "2024 · 科幻 · 4K · HDR（Hero 未聚焦态）",
+                    color = Color.White.copy(alpha = 0.82f),
+                    fontSize = androidx.compose.ui.unit.TextUnit(14f, androidx.compose.ui.unit.TextUnitType.Sp)
+                )
+            }
+            HeroPaginationDots(
+                pageIndex = pageIdx,
+                pageCount = 6,
+                modifier = Modifier
+                    .align(Alignment.BottomEnd)
+                    .padding(end = 48.dp, bottom = 32.dp)
+            )
+            HeroFocusArrows(
+                visible = heroFocused,
+                onPrev = { pageIdx = (pageIdx + 5) % 6 },
+                onNext = { pageIdx = (pageIdx + 1) % 6 },
+                modifier = Modifier.fillMaxSize()
+            )
         }
     }
 }

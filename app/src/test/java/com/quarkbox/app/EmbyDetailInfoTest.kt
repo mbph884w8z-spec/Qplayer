@@ -5,6 +5,12 @@ import com.quarkbox.app.data.EmbyDetailParser
 import com.quarkbox.app.data.EmbyEpisodeDto
 import com.quarkbox.app.data.EmbyParser
 import com.quarkbox.app.data.EmbyUrlHelper
+import com.quarkbox.app.data.MediaFile
+import com.quarkbox.app.data.MediaInfoColumnBuilder
+import com.quarkbox.app.data.MediaInfoColumnKind
+import com.quarkbox.app.data.MediaItem
+import com.quarkbox.app.data.MediaQuality
+import com.quarkbox.app.data.SubtitleTrack
 import com.quarkbox.app.data.toReadOnlyDetailMediaItem
 import org.json.JSONObject
 import org.junit.Assert.assertEquals
@@ -370,5 +376,108 @@ class EmbyDetailInfoTest {
         assertEquals("2008-01-20", item.embyDetail?.premiereDate)
         assertEquals(listOf("AMC"), item.embyDetail?.studios)
         assertEquals(listOf("犯罪"), item.embyDetail?.tags)
+    }
+
+    @Test
+    fun mediaInfoColumnBuilder_embyFourColumnsAndOmitsEmptyColumns() {
+        val ep = EmbyUrlHelper.parseEndpoint("http://10.0.2.2:18096")
+        val item = EmbyParser.parseItems(fullItemJson, recordId = "srv1", endpoint = ep, includeDetail = true).first()
+        val detail = item.embyDetail!!
+
+        // Version 0 has all 4 categories: SOURCE, VIDEO, AUDIO, SUBTITLE
+        val cols0 = MediaInfoColumnBuilder.fromEmbyDisplay(
+            EmbyDetailInfoFormatter.buildDisplayModel(detail, selectedSourceIndex = 0)
+        )
+        assertEquals(
+            listOf(
+                MediaInfoColumnKind.SOURCE,
+                MediaInfoColumnKind.VIDEO,
+                MediaInfoColumnKind.AUDIO,
+                MediaInfoColumnKind.SUBTITLE
+            ),
+            cols0.map { it.kind }
+        )
+        assertEquals("来源信息", cols0[0].title)
+        assertEquals("视频流", cols0[1].title)
+        assertEquals("音频流（2）", cols0[2].title)
+        assertEquals("字幕流（2）", cols0[3].title)
+
+        // Version 1 has no subtitles -> SUBTITLE column omitted cleanly, leaving 3 columns
+        val cols1 = MediaInfoColumnBuilder.fromEmbyDisplay(
+            EmbyDetailInfoFormatter.buildDisplayModel(detail, selectedSourceIndex = 1)
+        )
+        assertEquals(
+            listOf(
+                MediaInfoColumnKind.SOURCE,
+                MediaInfoColumnKind.VIDEO,
+                MediaInfoColumnKind.AUDIO
+            ),
+            cols1.map { it.kind }
+        )
+    }
+
+    @Test
+    fun mediaInfoColumnBuilder_localItemUsesOnlyRealFieldsAndNeverFabricatesAudio() {
+        val localItem = MediaItem(
+            id = "m_local_1",
+            key = "movie:dune:2024",
+            kind = "movie",
+            title = "沙丘2",
+            sourceRootName = "夸克影视 / 4K 原盘",
+            files = listOf(
+                MediaFile(
+                    fid = "f1",
+                    name = "Dune.Part.Two.2024.2160p.BluRay.HEVC.mkv",
+                    ext = "mkv",
+                    size = 58_420_000_000L,
+                    quality = MediaQuality(
+                        resolution = "4K",
+                        source = "BluRay",
+                        hdr = true,
+                        codec = "HEVC",
+                        label = "4K 杜比视界"
+                    )
+                )
+            ),
+            subtitles = listOf(
+                SubtitleTrack(name = "Dune.Part.Two.chs.ass", ext = "ass", isDefault = true),
+                SubtitleTrack(name = "Dune.Part.Two.eng.srt", ext = "srt", isDefault = false)
+            )
+        )
+        val cols = MediaInfoColumnBuilder.fromLocalItem(localItem)
+        // Audio has no local metadata -> omitted, leaving SOURCE / VIDEO / SUBTITLE
+        assertEquals(
+            listOf(
+                MediaInfoColumnKind.SOURCE,
+                MediaInfoColumnKind.VIDEO,
+                MediaInfoColumnKind.SUBTITLE
+            ),
+            cols.map { it.kind }
+        )
+        val srcMap = cols[0].fields.toMap()
+        assertEquals("Dune.Part.Two.2024.2160p.BluRay.HEVC.mkv", srcMap["文件名"])
+        assertEquals("MKV", srcMap["容器"])
+        assertEquals("BluRay", srcMap["片源"])
+        assertEquals("夸克影视 / 4K 原盘", srcMap["来源目录"])
+
+        val vidMap = cols[1].fields.toMap()
+        assertEquals("HEVC", vidMap["编码"])
+        assertEquals("4K", vidMap["分辨率"])
+        assertEquals("杜比视界", vidMap["动态范围"])
+
+        assertEquals("字幕流（2）", cols[2].title)
+        assertEquals("Dune.Part.Two.chs.ass · 默认", cols[2].fields[0].second)
+        assertEquals("Dune.Part.Two.eng.srt", cols[2].fields[1].second)
+
+        // Sparse local item without quality or subtitles -> only SOURCE column appears
+        val sparseLocal = MediaItem(
+            id = "m_local_2",
+            key = "movie:sparse",
+            kind = "movie",
+            title = "极简片源",
+            files = listOf(MediaFile(fid = "f2", name = "clip.mp4", ext = "mp4"))
+        )
+        val sparseCols = MediaInfoColumnBuilder.fromLocalItem(sparseLocal)
+        assertEquals(listOf(MediaInfoColumnKind.SOURCE), sparseCols.map { it.kind })
     }
 }
