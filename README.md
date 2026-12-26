@@ -1,6 +1,6 @@
 <div align="center">
 
-<img src="app/src/main/res/mipmap-xxxhdpi/ic_launcher_graphite_white.png" width="112" alt="Qplayer 图标">
+<img src="docs/images/icon.png" width="112" alt="Qplayer 图标">
 
 # Qplayer
 
