@@ -17,6 +17,7 @@ import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
@@ -159,6 +160,7 @@ import com.quarkbox.app.data.EmbyMediaDetail
 import com.quarkbox.app.data.MediaFile
 import com.quarkbox.app.data.MediaInfoColumn
 import com.quarkbox.app.data.MediaInfoColumnBuilder
+import com.quarkbox.app.data.MediaInfoCardWidthAllocator
 import com.quarkbox.app.data.MediaItem
 import com.quarkbox.app.data.MetaSearchResult
 import com.quarkbox.app.data.MetadataService
@@ -235,7 +237,8 @@ fun MediaDetailScreen(
     onOpenItem: (MediaItem) -> Unit = {},
     preloadedCast: List<MetadataService.CastMember>? = null,
     preloadedEpisodes: List<MetadataService.EpisodeInfo>? = null,
-    initialSeasonMenuOpen: Boolean = false
+    initialSeasonMenuOpen: Boolean = false,
+    initialScrollToMediaInfo: Boolean = false
 ) {
     val isEmbySource = parseEmbyRecordId(item.provider) != null
     var showRematchDialog by remember { mutableStateOf(false) }
@@ -360,8 +363,16 @@ fun MediaDetailScreen(
     // 因此先 scrollToItem(0) 归零，再请求播放按钮焦点（播放按钮在首屏内，不会再触发滚动）。
     val playFocus = remember { FocusRequester() }
     val listState = rememberLazyListState()
-    LaunchedEffect(item.id, initialSeasonMenuOpen) {
+    LaunchedEffect(item.id, initialSeasonMenuOpen, initialScrollToMediaInfo, cast) {
         if (initialSeasonMenuOpen) return@LaunchedEffect
+        if (initialScrollToMediaInfo) {
+            kotlinx.coroutines.delay(180L)
+            var targetIdx = 1
+            if (item.isTv && item.files.isNotEmpty()) targetIdx++
+            if (!cast.isNullOrEmpty()) targetIdx++
+            runCatching { listState.scrollToItem(targetIdx) }
+            return@LaunchedEffect
+        }
         kotlinx.coroutines.delay(100L)
         runCatching {
             // 请求焦点后，焦点系统会触发一次 bringIntoView 动画把列表滚 ~200-250px；
@@ -555,10 +566,12 @@ fun MediaDetailScreen(
                         // 焦点系统的 bringIntoView 只做最小滚动（标题可能仍被裁切）。
                         // 首屏任一控件重新获得焦点后，把列表拉回顶部，标题区完整可见。
                         onHeroControlFocused = {
-                            detailFocusZone = DetailFocusZone.TOP_HERO
-                            scope.launch {
-                                kotlinx.coroutines.delay(350L)
-                                runCatching { listState.scrollToItem(0) }
+                            if (!initialScrollToMediaInfo) {
+                                detailFocusZone = DetailFocusZone.TOP_HERO
+                                scope.launch {
+                                    kotlinx.coroutines.delay(350L)
+                                    runCatching { listState.scrollToItem(0) }
+                                }
                             }
                         }
                     )
@@ -598,7 +611,7 @@ fun MediaDetailScreen(
                     }
                 }
 
-                // ===== 媒体信息（v76：Emby 与自建片库统一四列竖排毛玻璃面板；缺失类别列自动省略，其余列等宽平分）=====
+                // ===== 媒体信息（v76 补充：来源/视频/音频/字幕每类独立毛玻璃卡，按内容分配宽度、等高顶对齐）=====
                 if (embyDisplay != null && embyDisplay.hasAnySection) {
                     val embyColumns = MediaInfoColumnBuilder.fromEmbyDisplay(embyDisplay)
                     if (embyColumns.isNotEmpty() || embyDisplay.versions.size > 1) {
@@ -607,7 +620,8 @@ fun MediaDetailScreen(
                                 display = embyDisplay,
                                 columns = embyColumns,
                                 onSelectVersion = { selectedEmbyVersionIdx = it },
-                                onFocused = { detailFocusZone = DetailFocusZone.LOWER_INFO }
+                                onFocused = { detailFocusZone = DetailFocusZone.LOWER_INFO },
+                                autoFocusFirstCard = initialScrollToMediaInfo
                             )
                         }
                     }
@@ -631,7 +645,10 @@ fun MediaDetailScreen(
                     val localColumns = MediaInfoColumnBuilder.fromLocalItem(item, primaryFile)
                     if (localColumns.isNotEmpty()) {
                         item(key = "resource") {
-                            DetailResourceSection(columns = localColumns)
+                            DetailResourceSection(
+                                columns = localColumns,
+                                autoFocusFirstCard = initialScrollToMediaInfo
+                            )
                         }
                     }
                 }
@@ -2151,12 +2168,15 @@ private fun DetailCastSection(
     }
 }
 
-/** 自建片库详情页媒体信息区（v76：与 Emby 同一套四列竖排毛玻璃样式，仅呈现真实字段，缺失列不出现）。 */
+/** 自建片库详情页媒体信息区（v76 补充：每类一张独立毛玻璃卡片，单卡按内容自适应不拉满整行）。 */
 @Composable
-private fun DetailResourceSection(columns: List<MediaInfoColumn>) {
-    EmbyFrostedGlassCard(
-        modifier = Modifier.fillMaxWidth(),
-        focusableCard = true
+private fun DetailResourceSection(
+    columns: List<MediaInfoColumn>,
+    autoFocusFirstCard: Boolean = false
+) {
+    Column(
+        verticalArrangement = Arrangement.spacedBy(10.dp),
+        modifier = Modifier.fillMaxWidth()
     ) {
         Text(
             text = "媒体信息",
@@ -2165,18 +2185,21 @@ private fun DetailResourceSection(columns: List<MediaInfoColumn>) {
             fontSize = 15.sp,
             lineHeight = 20.sp
         )
-        Spacer(Modifier.height(6.dp))
-        MediaInfoColumnsGrid(columns = columns)
+        MediaInfoIndependentCardsRow(
+            columns = columns,
+            autoFocusFirstCard = autoFocusFirstCard
+        )
     }
 }
 
-/* ==================== 详情页下方资料区（v75 毛玻璃 + v76 四列竖排：来源 / 视频 / 音频 / 字幕） ==================== */
+/* ==================== 详情页下方资料区（v76 补充：独立毛玻璃卡片并排：来源 / 视频 / 音频 / 字幕） ==================== */
 
 /** 详情页毛玻璃卡片：白 12% 半透明填充 + 白 15% 发丝描边 + 14dp 圆角（Emby 与自建片库共用）。 */
 @Composable
 private fun EmbyFrostedGlassCard(
     modifier: Modifier = Modifier,
     focusableCard: Boolean = true,
+    focusRequester: FocusRequester? = null,
     onFocused: () -> Unit = {},
     content: @Composable androidx.compose.foundation.layout.ColumnScope.() -> Unit
 ) {
@@ -2202,6 +2225,7 @@ private fun EmbyFrostedGlassCard(
                 color = borderColor,
                 shape = cardShape
             )
+            .then(if (focusRequester != null) Modifier.focusRequester(focusRequester) else Modifier)
             .onFocusChanged { if (it.isFocused || it.hasFocus) onFocused() }
             .then(
                 if (focusableCard) Modifier.focusable(interactionSource = interaction)
@@ -2219,49 +2243,91 @@ private fun EmbyFrostedGlassCard(
 }
 
 /**
- * 媒体信息竖排分列网格：
- * - 宽屏 / TV（>= 600dp）：按实际存在的列（最多 4 列：来源 / 视频 / 音频 / 字幕）单行等宽平分；
- * - 窄屏（< 600dp）：每行最多 2 列平分避免挤压；
- * - 每列顶部是类别标题 + 细分隔线，下方字段「标签在上（灰白小字）、值在下（白色）」，长值自动换行不截断。
+ * 独立毛玻璃卡片横向并排容器（来源信息 / 视频流 / 音频流 / 字幕流各占一张卡）：
+ * - 宽屏 / TV（>= 600dp）：单行横向并排，卡间留 14dp 间距；
+ *   - 只有 1 张卡时按内容自适应宽度，绝不拉满整行；
+ *   - 多张卡时由 [MediaInfoCardWidthAllocator] 按各自内容分配宽度，长值自动换行不截断；
+ *   - 外层 Row 使用 `IntrinsicSize.Max` + 每卡 `fillMaxHeight()`，高度对齐最高卡片且内容顶对齐。
+ * - 窄屏（< 600dp）：每行最多 2 张卡，同样独立卡片 + 等高顶对齐。
  */
 @Composable
-private fun MediaInfoColumnsGrid(columns: List<MediaInfoColumn>) {
+private fun MediaInfoIndependentCardsRow(
+    columns: List<MediaInfoColumn>,
+    onCardFocused: () -> Unit = {},
+    autoFocusFirstCard: Boolean = false
+) {
     if (columns.isEmpty()) return
+    val firstCardFocus = remember { FocusRequester() }
+    LaunchedEffect(autoFocusFirstCard, columns.size) {
+        if (autoFocusFirstCard) {
+            kotlinx.coroutines.delay(320L)
+            runCatching { firstCardFocus.requestFocus() }
+        }
+    }
+
     val isWide = LocalConfiguration.current.screenWidthDp >= 600
-    if (isWide) {
-        Row(
-            horizontalArrangement = Arrangement.spacedBy(20.dp),
-            modifier = Modifier.fillMaxWidth()
-        ) {
-            columns.forEach { col ->
-                MediaInfoVerticalColumn(
-                    column = col,
-                    modifier = Modifier.weight(1f)
+    val gapDp = MediaInfoCardWidthAllocator.CARD_GAP_DP.dp
+    BoxWithConstraints(modifier = Modifier.fillMaxWidth()) {
+        val availableWidthDp = maxWidth.value
+        if (isWide) {
+            val widthsDp = remember(columns, availableWidthDp) {
+                MediaInfoCardWidthAllocator.allocateRowWidthsDp(
+                    columns = columns,
+                    availableWidthDp = availableWidthDp,
+                    gapDp = MediaInfoCardWidthAllocator.CARD_GAP_DP
                 )
             }
-        }
-    } else {
-        val rows = remember(columns) { columns.chunked(2) }
-        Column(
-            verticalArrangement = Arrangement.spacedBy(14.dp),
-            modifier = Modifier.fillMaxWidth()
-        ) {
-            rows.forEach { pair ->
-                Row(
-                    horizontalArrangement = Arrangement.spacedBy(16.dp),
-                    modifier = Modifier.fillMaxWidth()
-                ) {
-                    MediaInfoVerticalColumn(
-                        column = pair[0],
-                        modifier = Modifier.weight(1f)
-                    )
-                    if (pair.size > 1) {
-                        MediaInfoVerticalColumn(
-                            column = pair[1],
-                            modifier = Modifier.weight(1f)
+            Row(
+                horizontalArrangement = Arrangement.spacedBy(gapDp),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(IntrinsicSize.Max)
+            ) {
+                columns.forEachIndexed { idx, col ->
+                    EmbyFrostedGlassCard(
+                        focusableCard = true,
+                        focusRequester = if (idx == 0 && autoFocusFirstCard) firstCardFocus else null,
+                        onFocused = onCardFocused,
+                        modifier = Modifier
+                            .width(widthsDp[idx].dp)
+                            .fillMaxHeight()
+                    ) {
+                        MediaInfoCardBody(column = col)
+                    }
+                }
+            }
+        } else {
+            val rows = remember(columns) { columns.chunked(2) }
+            Column(
+                verticalArrangement = Arrangement.spacedBy(12.dp),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                rows.forEachIndexed { rowIdx, pair ->
+                    val widthsDp = remember(pair, availableWidthDp) {
+                        MediaInfoCardWidthAllocator.allocateRowWidthsDp(
+                            columns = pair,
+                            availableWidthDp = availableWidthDp,
+                            gapDp = MediaInfoCardWidthAllocator.CARD_GAP_DP
                         )
-                    } else {
-                        Spacer(Modifier.weight(1f))
+                    }
+                    Row(
+                        horizontalArrangement = Arrangement.spacedBy(gapDp),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(IntrinsicSize.Max)
+                    ) {
+                        pair.forEachIndexed { colIdx, col ->
+                            EmbyFrostedGlassCard(
+                                focusableCard = true,
+                                focusRequester = if (rowIdx == 0 && colIdx == 0 && autoFocusFirstCard) firstCardFocus else null,
+                                onFocused = onCardFocused,
+                                modifier = Modifier
+                                    .width(widthsDp[colIdx].dp)
+                                    .fillMaxHeight()
+                            ) {
+                                MediaInfoCardBody(column = col)
+                            }
+                        }
                     }
                 }
             }
@@ -2270,19 +2336,19 @@ private fun MediaInfoColumnsGrid(columns: List<MediaInfoColumn>) {
 }
 
 @Composable
-private fun MediaInfoVerticalColumn(
+private fun MediaInfoCardBody(
     column: MediaInfoColumn,
     modifier: Modifier = Modifier
 ) {
     Column(
         verticalArrangement = Arrangement.spacedBy(9.dp),
-        modifier = modifier
+        modifier = modifier.fillMaxWidth()
     ) {
         Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
             Text(
                 text = column.title,
-                color = Color.White.copy(alpha = 0.72f),
-                fontSize = 12.sp,
+                color = Color.White.copy(alpha = 0.78f),
+                fontSize = 12.5.sp,
                 lineHeight = 16.sp,
                 fontWeight = FontWeight.SemiBold,
                 letterSpacing = 0.3.sp,
@@ -2320,20 +2386,20 @@ private fun MediaInfoVerticalColumn(
     }
 }
 
-/** Emby 合并「媒体信息」面板：多版本切换 chips + 四列竖排（来源信息 / 视频流 / 音频流 / 字幕流）。 */
+/** Emby「媒体信息」区：顶部标题 + 多版本切换 chips，下方每类一张独立毛玻璃卡片横向并排。 */
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun DetailEmbyMediaInfoPanel(
     display: EmbyDetailDisplayModel,
     columns: List<MediaInfoColumn>,
     onSelectVersion: (Int) -> Unit,
-    onFocused: () -> Unit
+    onFocused: () -> Unit,
+    autoFocusFirstCard: Boolean = false
 ) {
     val hasVersions = display.versions.size > 1
-    EmbyFrostedGlassCard(
-        modifier = Modifier.fillMaxWidth(),
-        focusableCard = !hasVersions,
-        onFocused = onFocused
+    Column(
+        verticalArrangement = Arrangement.spacedBy(10.dp),
+        modifier = Modifier.fillMaxWidth()
     ) {
         Row(
             verticalAlignment = Alignment.CenterVertically,
@@ -2407,8 +2473,11 @@ private fun DetailEmbyMediaInfoPanel(
         }
 
         if (columns.isNotEmpty()) {
-            Spacer(Modifier.height(6.dp))
-            MediaInfoColumnsGrid(columns = columns)
+            MediaInfoIndependentCardsRow(
+                columns = columns,
+                onCardFocused = onFocused,
+                autoFocusFirstCard = autoFocusFirstCard
+            )
         }
     }
 }

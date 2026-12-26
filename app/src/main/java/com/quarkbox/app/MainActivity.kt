@@ -214,6 +214,8 @@ class MainActivity : ComponentActivity() {
                 "v76_player_osd_scrubber" -> com.quarkbox.app.ui.screens.V76PlayerOsdShowcase(withEmbyChapters = false)
                 "v76_player_osd_chapters" -> com.quarkbox.app.ui.screens.V76PlayerOsdShowcase(withEmbyChapters = true)
                 "v76_home_bright_poster" -> com.quarkbox.app.ui.screens.V76HomeBrightPosterShowcase()
+                "v76_media_info_emby_4cards" -> com.quarkbox.app.ui.screens.V76MediaInfoCardsShowcase(isEmby = true)
+                "v76_media_info_local_single" -> com.quarkbox.app.ui.screens.V76MediaInfoCardsShowcase(isEmby = false)
                 "v75_login_dialog" -> com.quarkbox.app.ui.screens.V75LoginDialogShowcase()
                 "v75_source_menu_short" -> com.quarkbox.app.ui.screens.V75SourceMenuShowcase(longNames = false)
                 "v75_source_menu_long" -> com.quarkbox.app.ui.screens.V75SourceMenuShowcase(longNames = true)

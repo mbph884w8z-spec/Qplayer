@@ -6,6 +6,8 @@ import com.quarkbox.app.data.EmbyEpisodeDto
 import com.quarkbox.app.data.EmbyParser
 import com.quarkbox.app.data.EmbyUrlHelper
 import com.quarkbox.app.data.MediaFile
+import com.quarkbox.app.data.MediaInfoCardWidthAllocator
+import com.quarkbox.app.data.MediaInfoColumn
 import com.quarkbox.app.data.MediaInfoColumnBuilder
 import com.quarkbox.app.data.MediaInfoColumnKind
 import com.quarkbox.app.data.MediaItem
@@ -479,5 +481,62 @@ class EmbyDetailInfoTest {
         )
         val sparseCols = MediaInfoColumnBuilder.fromLocalItem(sparseLocal)
         assertEquals(listOf(MediaInfoColumnKind.SOURCE), sparseCols.map { it.kind })
+    }
+
+    @Test
+    fun mediaInfoCardWidthAllocator_singleCardFitsContentWithoutStretchingFullWidth() {
+        val singleSource = listOf(
+            MediaInfoColumn(
+                kind = MediaInfoColumnKind.SOURCE,
+                title = "来源信息",
+                fields = listOf(
+                    "文件名" to "clip.mp4",
+                    "容器" to "MP4",
+                    "大小" to "1.2 GB",
+                    "来源目录" to "夸克影视 / 纪录片"
+                )
+            )
+        )
+        val widths = MediaInfoCardWidthAllocator.allocateRowWidthsDp(
+            columns = singleSource,
+            availableWidthDp = 880f
+        )
+        assertEquals(1, widths.size)
+        assertTrue("Single card should stay >= 200dp", widths[0] >= 200f)
+        assertTrue("Single card must NOT stretch across full 880dp row", widths[0] <= 880f * 0.46f + 0.5f)
+    }
+
+    @Test
+    fun mediaInfoCardWidthAllocator_fourCardsProportionalAndNeverOverflowRow() {
+        val cols = listOf(
+            MediaInfoColumn(
+                kind = MediaInfoColumnKind.SOURCE,
+                title = "来源信息",
+                fields = listOf("容器" to "MKV", "大小" to "58.4 GB", "播放方式" to "直连 / 转码")
+            ),
+            MediaInfoColumn(
+                kind = MediaInfoColumnKind.VIDEO,
+                title = "视频流",
+                fields = listOf("编码" to "HEVC", "分辨率" to "3840×2160")
+            ),
+            MediaInfoColumn(
+                kind = MediaInfoColumnKind.AUDIO,
+                title = "音频流（3）",
+                fields = listOf("音轨 1" to "English · Dolby TrueHD Atmos · 7.1 · 48 kHz · 默认")
+            ),
+            MediaInfoColumn(
+                kind = MediaInfoColumnKind.SUBTITLE,
+                title = "字幕流（4）",
+                fields = listOf("字幕 1" to "简体中文 · ASS · 内封 · 默认")
+            )
+        )
+        val available = 880f
+        val gap = MediaInfoCardWidthAllocator.CARD_GAP_DP
+        val widths = MediaInfoCardWidthAllocator.allocateRowWidthsDp(cols, available, gap)
+        assertEquals(4, widths.size)
+        val total = widths.sum() + gap * 3
+        assertTrue("4 cards + gaps ($total) must fit within available ($available)", total <= available + 0.5f)
+        // Audio card has much longer lines than Video card -> Audio must receive wider allocation than Video
+        assertTrue("Longer audio card (${widths[2]}) should be wider than compact video card (${widths[1]})", widths[2] > widths[1])
     }
 }

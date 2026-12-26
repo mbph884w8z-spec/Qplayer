@@ -989,3 +989,98 @@ fun V76HomeBrightPosterShowcase() {
         }
     }
 }
+
+/**
+ * 仅 BuildConfig.DEBUG 使用的 v76 补充媒体信息独立卡片验收页：
+ * - isEmby = true：Emby 四张独立毛玻璃卡（来源/视频/音频/字幕）横向并排、按内容分配宽度、等高顶对齐、焦点触发背景模糊；
+ * - isEmby = false：自建片库仅「来源信息」一类数据，单张独立毛玻璃卡按内容自适应宽度、绝不拉满整行。
+ */
+@Composable
+fun V76MediaInfoCardsShowcase(isEmby: Boolean) {
+    val context = LocalContext.current
+    val app = QuarkBoxApp.instance
+    val backdropPath = remember(context) { ensureColorfulBackdropPng(context) }
+    val sampleCast = remember { buildSampleCast() }
+    val sampleItem = remember(isEmby, backdropPath) {
+        if (isEmby) {
+            MediaItem(
+                id = "v76_mi_emby",
+                key = "v76_mi_emby",
+                title = "沙丘2 · 霓虹星海",
+                kind = "movie",
+                category = "movie",
+                year = 2024,
+                provider = "emby:showcase-1",
+                defaultFid = "emby-mi-fid-1",
+                files = listOf(
+                    MediaFile(
+                        fid = "emby-mi-fid-1",
+                        name = "Dune.Part.Two.2024.2160p.UHD.BluRay.DV.HEVC.TrueHD.7.1.mkv",
+                        ext = "mkv",
+                        size = 58_420_000_000L,
+                        quality = MediaQuality(resolution = "4K", source = "BluRay", hdr = true, codec = "HEVC", label = "4K 杜比视界"),
+                        provider = "emby:showcase-1"
+                    )
+                ),
+                meta = MediaMeta(
+                    rating = 8.6,
+                    intro = "Emby 详情页独立四卡验收：来源信息 / 视频流 / 音频流 / 字幕流各占独立毛玻璃卡片。",
+                    genres = listOf("科幻", "冒险"),
+                    durations = listOf("166 分钟"),
+                    backdropLocal = backdropPath
+                ),
+                embyDetail = buildSampleEmbyDetail()
+            )
+        } else {
+            // 自建库仅含来源信息（无视频编码/分辨率字段、无外挂字幕），验证单张卡片按内容自适应且不拉满整行
+            MediaItem(
+                id = "v76_mi_local_single",
+                key = "v76_mi_local_single",
+                title = "极地纪录片 · 自建单卡",
+                kind = "movie",
+                category = "movie",
+                year = 2025,
+                provider = "quark",
+                sourceRootName = "夸克影视 / 纪录片",
+                defaultFid = "local-single-fid",
+                files = listOf(
+                    MediaFile(
+                        fid = "local-single-fid",
+                        name = "Arctic_Journey_2025_Master.mkv",
+                        ext = "mkv",
+                        size = 14_280_000_000L,
+                        quality = MediaQuality(),
+                        provider = "quark"
+                    )
+                ),
+                subtitles = emptyList(),
+                meta = MediaMeta(
+                    rating = 8.9,
+                    intro = "自建片库仅来源信息单卡验收：单张毛玻璃卡片按内容自适应宽度，不拉满整行。",
+                    genres = listOf("纪录片"),
+                    durations = listOf("92 分钟"),
+                    backdropLocal = backdropPath
+                )
+            )
+        }
+    }
+
+    QuarkBoxTheme {
+        BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
+            val adaptive = computeAdaptiveLayout(maxWidth, maxHeight)
+            MediaDetailScreen(
+                item = sampleItem,
+                progress = null,
+                store = app.store,
+                metadataService = app.metadataService,
+                adaptive = adaptive,
+                onBack = {},
+                onPlay = { _, _ -> },
+                onItemUpdated = {},
+                onOpenItem = {},
+                preloadedCast = sampleCast,
+                initialScrollToMediaInfo = true
+            )
+        }
+    }
+}

@@ -833,3 +833,80 @@ object MediaInfoColumnBuilder {
         }
     }
 }
+
+/**
+ * 纯 Kotlin 媒体信息独立毛玻璃卡片宽度分配器（便于 JVM 单元测试）：
+ * - 单张卡片：仅按内容所需自然宽度排布（受单卡最小/最大宽度约束），绝不拉满整行；
+ * - 多张卡片：按每张卡片实际文本视觉长度计算自然宽度；
+ *   - 若总宽度（含间距）不超过可用行宽，则每张保持各自自然宽度（不强行拉宽）；
+ *   - 若总宽度超出可用行宽，则按自然宽度比例分配剩余空间，同时保底单卡最小可读宽，长值自动换行不截断。
+ */
+object MediaInfoCardWidthAllocator {
+    const val CARD_GAP_DP: Float = 14f
+    const val MIN_CARD_DP: Float = 132f
+    const val MIN_SINGLE_CARD_DP: Float = 200f
+    const val MAX_SINGLE_CARD_FRACTION: Float = 0.46f
+    const val MAX_MULTI_CARD_PREFERRED_DP: Float = 340f
+    private const val HORIZONTAL_PADDING_DP: Float = 36f
+    private const val CHAR_UNIT_DP: Float = 7.4f
+
+    /** 计算字符串在 12.5sp 下的视觉宽度单位（CJK/全角字符按 1.75 计，ASCII 按 1.0 计）。 */
+    internal fun visualCharUnits(text: String): Float {
+        var units = 0f
+        for (ch in text) {
+            units += when {
+                ch.code >= 0x2E80 -> 1.75f
+                ch.isUpperCase() -> 1.12f
+                ch == ' ' || ch == '.' || ch == '·' || ch == ':' || ch == '|' -> 0.55f
+                else -> 0.95f
+            }
+        }
+        return units
+    }
+
+    /** 估算单张卡片的自然内容宽度（dp）。 */
+    fun estimatePreferredWidthDp(column: MediaInfoColumn, isSingle: Boolean, availableWidthDp: Float): Float {
+        val titleUnits = visualCharUnits(column.title) * 1.05f
+        val maxFieldUnits = column.fields.maxOfOrNull { (label, value) ->
+            maxOf(visualCharUnits(label) * 0.90f, visualCharUnits(value))
+        } ?: 0f
+        val rawDp = maxOf(titleUnits, maxFieldUnits) * CHAR_UNIT_DP + HORIZONTAL_PADDING_DP
+        return if (isSingle) {
+            val singleCap = minOf(availableWidthDp, maxOf(MIN_SINGLE_CARD_DP, availableWidthDp * MAX_SINGLE_CARD_FRACTION))
+            rawDp.coerceIn(minOf(MIN_SINGLE_CARD_DP, availableWidthDp), singleCap)
+        } else {
+            rawDp.coerceIn(MIN_CARD_DP, MAX_MULTI_CARD_PREFERRED_DP)
+        }
+    }
+
+    /**
+     * 为同一行中的若干卡片计算实际分配宽度（dp 列表，顺序与 [columns] 一一对应）。
+     */
+    fun allocateRowWidthsDp(
+        columns: List<MediaInfoColumn>,
+        availableWidthDp: Float,
+        gapDp: Float = CARD_GAP_DP
+    ): List<Float> {
+        if (columns.isEmpty() || availableWidthDp <= 0f) return emptyList()
+        if (columns.size == 1) {
+            return listOf(estimatePreferredWidthDp(columns[0], isSingle = true, availableWidthDp = availableWidthDp))
+        }
+        val totalGap = gapDp * (columns.size - 1)
+        val usable = (availableWidthDp - totalGap).coerceAtLeast(columns.size * 80f)
+        val preferred = columns.map { estimatePreferredWidthDp(it, isSingle = false, availableWidthDp = usable) }
+        val preferredSum = preferred.sum()
+        if (preferredSum <= usable) {
+            return preferred
+        }
+
+        val floorPerCard = minOf(MIN_CARD_DP, usable / columns.size)
+        val remaining = (usable - floorPerCard * columns.size).coerceAtLeast(0f)
+        val extras = preferred.map { (it - floorPerCard).coerceAtLeast(0f) }
+        val extrasSum = extras.sum()
+        return if (extrasSum <= 0.001f) {
+            List(columns.size) { usable / columns.size }
+        } else {
+            extras.map { ex -> floorPerCard + remaining * (ex / extrasSum) }
+        }
+    }
+}
