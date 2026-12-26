@@ -224,6 +224,89 @@ private val LocalDetailOverlay = staticCompositionLocalOf<DetailOverlayHost?> { 
 /** 菜单浮层与屏幕边缘的最小间距（DP） */
 private const val MENU_SCREEN_MARGIN_DP = 24
 
+/**
+ * v76 补充：详情页主播放键两态配色规范（纯白严格只留给当前焦点，全屏唯一）。
+ * - 聚焦：纯白底 #FFFFFF + 浅冷灰进度段 #C9CED8 + 黑字黑图标 #12151C + 1.04x 放大 + 纯白描边
+ * - 未聚焦（含菜单展开压制态）：浅灰底 #DBDBDB + 降一档中冷灰进度段 #AEB4BC + 黑字黑图标 #12151C，零纯白像素
+ */
+internal object DetailPlayButtonStyle {
+    val FOCUSED_BG = Color.White
+    val FOCUSED_PROGRESS = Color(0xFFC9CED8)
+    val FOCUSED_CONTENT = Color(0xFF12151C)
+    val FOCUSED_BORDER = Color.White
+    const val FOCUSED_SCALE = 1.04f
+
+    val UNFOCUSED_BG = Color(0xFFDBDBDB)
+    val UNFOCUSED_PROGRESS = Color(0xFFAEB4BC)
+    val UNFOCUSED_CONTENT = Color(0xFF12151C)
+    val UNFOCUSED_BORDER = Color.Transparent
+    const val UNFOCUSED_SCALE = 1f
+}
+
+/** 详情页次级行右槽类型：多季电视剧选季 / 自建库电影多资源选源 / 不显示。 */
+internal enum class DetailRightSlotKind {
+    NONE,
+    SEASON,
+    VERSION
+}
+
+/** 详情页次级行双半宽（halfWidth + 8dp 间距）槽位决策结果。 */
+internal data class DetailSecondaryRowLayout(
+    val showLeftEdit: Boolean,
+    val rightSlot: DetailRightSlotKind
+) {
+    val showRow: Boolean get() = showLeftEdit || rightSlot != DetailRightSlotKind.NONE
+}
+
+/**
+ * 详情页次级行规则（双半宽 halfWidth + 8dp 间距，与播放键左右边对齐）：
+ * - 左槽：编辑 / 识别（仅自建库；Emby 不显示左槽）
+ * - 右槽：多季电视剧显示选季；自建库电影多资源显示选源（版本切换）；电影单资源右槽不显示
+ * - Emby 多季：左槽空占位、右槽选季半宽右对齐
+ * - Emby 电影：次级行整行不显示
+ */
+internal object DetailSecondaryRowPolicy {
+    fun resolve(
+        isEmbySource: Boolean,
+        isTv: Boolean,
+        seasonCount: Int,
+        fileCount: Int
+    ): DetailSecondaryRowLayout {
+        val showLeftEdit = !isEmbySource
+        val rightSlot = when {
+            isTv && seasonCount > 1 -> DetailRightSlotKind.SEASON
+            !isTv && !isEmbySource && fileCount > 1 -> DetailRightSlotKind.VERSION
+            else -> DetailRightSlotKind.NONE
+        }
+        return DetailSecondaryRowLayout(
+            showLeftEdit = showLeftEdit,
+            rightSlot = rightSlot
+        )
+    }
+}
+
+/** 自建库电影多资源右槽触发器文案：优先显示清晰度/规格标签，回退「版本 N」。 */
+internal fun formatMovieSourceTriggerLabel(file: MediaFile?, index: Int): String {
+    if (file == null) return "选源"
+    val label = file.quality.label.trim()
+    if (label.isNotBlank()) return label
+    val res = file.quality.resolution.trim()
+    if (res.isNotBlank()) return res
+    return "版本 ${index + 1}"
+}
+
+/** 自建库电影多资源菜单项文案：规格 + 编码 + 体积，无规格时回退文件名。 */
+internal fun formatMovieSourceMenuLabel(file: MediaFile, index: Int): String {
+    val parts = listOfNotNull(
+        file.quality.label.trim().takeIf { it.isNotBlank() }
+            ?: file.quality.resolution.trim().takeIf { it.isNotBlank() },
+        file.quality.codec.trim().takeIf { it.isNotBlank() },
+        formatFileSize(file.size).takeIf { it.isNotBlank() }
+    )
+    if (parts.isNotEmpty()) return parts.joinToString(" · ")
+    return file.name.trim().ifBlank { "版本 ${index + 1}" }
+}
+
 @Composable
 fun MediaDetailScreen(
     item: MediaItem,
@@ -238,11 +321,13 @@ fun MediaDetailScreen(
     preloadedCast: List<MetadataService.CastMember>? = null,
     preloadedEpisodes: List<MetadataService.EpisodeInfo>? = null,
     initialSeasonMenuOpen: Boolean = false,
-    initialScrollToMediaInfo: Boolean = false
+    initialScrollToMediaInfo: Boolean = false,
+    initialHeroFocusTarget: String = "play"
 ) {
     val isEmbySource = parseEmbyRecordId(item.provider) != null
     var showRematchDialog by remember { mutableStateOf(false) }
     val editTriggerFocus = remember { FocusRequester() }
+    val rightSlotFocus = remember { FocusRequester() }
     var restoreEditFocusTick by remember { mutableIntStateOf(0) }
     LaunchedEffect(restoreEditFocusTick) {
         if (restoreEditFocusTick <= 0) return@LaunchedEffect
@@ -354,7 +439,8 @@ fun MediaDetailScreen(
         val resumeInSeason = progress?.fid
             ?.takeIf { it.isNotBlank() }
             ?.let { fid -> navFiles.firstOrNull { it.fid == fid } }
-        selectedFid = resumeInSeason?.fid ?: navFiles.firstOrNull()?.fid
+        val defaultMovie = if (!item.isTv) navFiles.firstOrNull { it.fid == item.defaultFid } else null
+        selectedFid = resumeInSeason?.fid ?: defaultMovie?.fid ?: navFiles.firstOrNull()?.fid
     }
 
     // 初始焦点交给播放按钮（详情页主操作，3.3 规格默认焦点）。
@@ -363,7 +449,7 @@ fun MediaDetailScreen(
     // 因此先 scrollToItem(0) 归零，再请求播放按钮焦点（播放按钮在首屏内，不会再触发滚动）。
     val playFocus = remember { FocusRequester() }
     val listState = rememberLazyListState()
-    LaunchedEffect(item.id, initialSeasonMenuOpen, initialScrollToMediaInfo, cast) {
+    LaunchedEffect(item.id, initialSeasonMenuOpen, initialScrollToMediaInfo, initialHeroFocusTarget, cast) {
         if (initialSeasonMenuOpen) return@LaunchedEffect
         if (initialScrollToMediaInfo) {
             kotlinx.coroutines.delay(180L)
@@ -376,8 +462,13 @@ fun MediaDetailScreen(
         kotlinx.coroutines.delay(100L)
         runCatching {
             // 请求焦点后，焦点系统会触发一次 bringIntoView 动画把列表滚 ~200-250px；
-            // 等动画结束后把列表拉回顶部，确保标题区完整可见且播放键保持焦点。
-            playFocus.requestFocus()
+            // 等动画结束后把列表拉回顶部，确保标题区完整可见且焦点保持在首屏指定按钮。
+            val targetRequester = when (initialHeroFocusTarget) {
+                "edit" -> editTriggerFocus
+                "right" -> rightSlotFocus
+                else -> playFocus
+            }
+            targetRequester.requestFocus()
             kotlinx.coroutines.delay(180L)
             listState.scrollToItem(0)
         }
@@ -556,10 +647,12 @@ fun MediaDetailScreen(
                         seasons = seasons,
                         selectedSeason = selectedSeason,
                         onSeasonSelected = { selectedSeason = it },
+                        onSelectMovieFile = { selectedFid = it },
                         onEdit = { if (!isEmbySource) showRematchDialog = true },
-                        allowEdit = !isEmbySource,
+                        isEmbySource = isEmbySource,
                         playFocus = playFocus,
                         editFocus = editTriggerFocus,
+                        rightSlotFocus = rightSlotFocus,
                         onPlay = { primaryFile?.let { onPlay(item, it) } },
                         initialSeasonMenuOpen = initialSeasonMenuOpen,
                         // 回归保障：从剧集区向上回到首屏控件（播放/编辑/季选择）时，
@@ -721,11 +814,11 @@ private fun PlayPrimaryButton(
     val interaction = remember { MutableInteractionSource() }
     val focused by interaction.collectIsFocusedAsState()
     val effectiveFocused = focused && !suppressFocusHighlight
-    // v76 审计 #2 单焦点规范（整屏同一时刻仅唯一纯白实底）：
-    // - 聚焦：纯白实底 + 浅灰满高进度填充 + 黑色图标与文字
-    // - 失焦 / 选季菜单展开：退为 18% 白透底 + 24% 柔白续播进度填充 + 28% 白细描边 + 白色文字
+    // v76 补充播放键两态配色（纯白只留给当前焦点，全屏唯一）：
+    // - 聚焦：纯白底 #FFFFFF + 浅冷灰进度段 #C9CED8 + 黑字黑图标 #12151C + 1.04x 放大 + 描边投影
+    // - 未聚焦 / 次级菜单展开：浅灰底 #DBDBDB + 降一档中冷灰进度段 #AEB4BC + 黑字黑图标 #12151C，零纯白像素
     val scaleAnim by animateFloatAsState(
-        targetValue = if (effectiveFocused) 1.04f else 1f,
+        targetValue = if (effectiveFocused) DetailPlayButtonStyle.FOCUSED_SCALE else DetailPlayButtonStyle.UNFOCUSED_SCALE,
         animationSpec = tween(durationMillis = 150),
         label = "playBtnScale"
     )
@@ -735,34 +828,25 @@ private fun PlayPrimaryButton(
         label = "playBtnShadow"
     )
     val bgColor by animateColorAsState(
-        targetValue = if (effectiveFocused) Color.White else Color.White.copy(alpha = 0.18f),
+        targetValue = if (effectiveFocused) DetailPlayButtonStyle.FOCUSED_BG else DetailPlayButtonStyle.UNFOCUSED_BG,
         animationSpec = tween(durationMillis = 150),
         label = "playBtnBg"
     )
     val contentColor by animateColorAsState(
-        targetValue = if (effectiveFocused) Color(0xFF12151C) else Color.White,
+        targetValue = if (effectiveFocused) DetailPlayButtonStyle.FOCUSED_CONTENT else DetailPlayButtonStyle.UNFOCUSED_CONTENT,
         animationSpec = tween(durationMillis = 150),
         label = "playBtnContent"
     )
     val progressFillColor by animateColorAsState(
-        targetValue = if (effectiveFocused) Color(0xFFC9CED8) else Color.White.copy(alpha = 0.24f),
+        targetValue = if (effectiveFocused) DetailPlayButtonStyle.FOCUSED_PROGRESS else DetailPlayButtonStyle.UNFOCUSED_PROGRESS,
         animationSpec = tween(durationMillis = 150),
         label = "playBtnProgress"
     )
     val borderColor by animateColorAsState(
-        targetValue = if (effectiveFocused) Color.White else Color.White.copy(alpha = 0.28f),
+        targetValue = if (effectiveFocused) DetailPlayButtonStyle.FOCUSED_BORDER else DetailPlayButtonStyle.UNFOCUSED_BORDER,
         animationSpec = tween(durationMillis = 150),
         label = "playBtnBorder"
     )
-    val unfocusedTextShadow = if (!effectiveFocused && resume != null && progressFraction > 0f) {
-        androidx.compose.ui.graphics.Shadow(
-            color = Color.Black.copy(alpha = 0.50f),
-            offset = Offset(0f, 1f),
-            blurRadius = 4f
-        )
-    } else {
-        null
-    }
 
     val shape = RoundedCornerShape(50)
     val focusMod = if (focusRequester != null) Modifier.focusRequester(focusRequester) else Modifier
@@ -794,7 +878,7 @@ private fun PlayPrimaryButton(
             }
             .clickable(interactionSource = interaction, indication = null, onClick = onClick)
     ) {
-        // 看过一部分：键内整块进度填充从左向右按真实已播比例铺满（聚焦态浅灰、未聚焦态半透明白 45% 同形整块填充）
+        // 看过一部分：键内整块进度填充从左向右按真实已播比例铺满（聚焦 #C9CED8，未聚焦 #AEB4BC，永不碰纯白）
         if (resume != null && progressFraction > 0f) {
             Box(
                 modifier = Modifier
@@ -839,8 +923,7 @@ private fun PlayPrimaryButton(
                     style = TextStyle(
                         color = contentColor,
                         fontWeight = FontWeight.Bold,
-                        fontSize = 14.sp,
-                        shadow = unfocusedTextShadow
+                        fontSize = 14.sp
                     ),
                     maxLines = 1,
                     softWrap = false
@@ -1042,10 +1125,12 @@ private fun DetailHero(
     seasons: List<Int>,
     selectedSeason: Int,
     onSeasonSelected: (Int) -> Unit,
+    onSelectMovieFile: (String) -> Unit,
     onEdit: () -> Unit,
-    allowEdit: Boolean = true,
+    isEmbySource: Boolean = false,
     playFocus: FocusRequester,
     editFocus: FocusRequester? = null,
+    rightSlotFocus: FocusRequester? = null,
     onPlay: () -> Unit,
     initialSeasonMenuOpen: Boolean = false,
     onHeroControlFocused: () -> Unit = {}
@@ -1063,10 +1148,20 @@ private fun DetailHero(
     // LazyColumn 上下各有 6dp contentPadding：首屏高度 = 屏高 - 12dp，让首屏正好是一整屏海报
     val heroHeight = (cfg.screenHeightDp - 12).dp
 
-    // H8 小尾巴修正：播放按钮「下键」确定性落到季选择器——默认几何搜索在
-    // 播放按钮下方有季选择器和剧集卡两个候选，实测会随机落进剧集行直接触发播放。
-    val seasonTriggerFocus = remember { FocusRequester() }
-    var seasonMenuOpen by remember(item.id, initialSeasonMenuOpen) { mutableStateOf(initialSeasonMenuOpen) }
+    // 次级行双半宽槽位布局：左槽编辑/识别（仅自建库），右槽选季/选源（Emby 电影整行隐藏）
+    val secondaryLayout = remember(isEmbySource, item.isTv, seasons.size, item.files.size) {
+        DetailSecondaryRowPolicy.resolve(
+            isEmbySource = isEmbySource,
+            isTv = item.isTv,
+            seasonCount = seasons.size,
+            fileCount = item.files.size
+        )
+    }
+    val fallbackEditFocus = remember { FocusRequester() }
+    val fallbackRightFocus = remember { FocusRequester() }
+    val effectiveEditFocus = editFocus ?: fallbackEditFocus
+    val effectiveRightFocus = rightSlotFocus ?: fallbackRightFocus
+    var secondaryMenuOpen by remember(item.id, initialSeasonMenuOpen) { mutableStateOf(initialSeasonMenuOpen) }
 
     Box(
         modifier = Modifier
@@ -1079,7 +1174,7 @@ private fun DetailHero(
                 .fillMaxWidth()
                 .padding(bottom = 26.dp)
         ) {
-            // ===== 左列：艺术标题 → 播放键 → 次级键一行（选季 + 编辑/识别），整列与播放键同宽 =====
+            // ===== 左列：艺术标题 → 播放键 → 次级行（左槽编辑/识别 + 右槽选季/选源），整列与播放键同宽 =====
             Column(modifier = Modifier.width(playWidth).align(Alignment.BottomStart)) {
                 DetailArtTitle(item, playWidth)
 
@@ -1092,21 +1187,25 @@ private fun DetailHero(
                         onClick = onPlay,
                         width = playWidth,
                         focusRequester = playFocus,
-                        suppressFocusHighlight = seasonMenuOpen,
+                        suppressFocusHighlight = secondaryMenuOpen,
                         onFocused = onHeroControlFocused,
-                        // 多季内容时：下键显式交给季选择器（返回 false 则回退默认几何搜索）
-                        onDown = if (seasons.size > 1) {
-                            { runCatching { seasonTriggerFocus.requestFocus() }.isSuccess }
+                        // 次级行存在时，按「下键」确定性落到次级行（有左槽落左槽编辑，否则落右槽选季），不穿透剧集行
+                        onDown = if (secondaryLayout.showRow) {
+                            {
+                                val target = if (secondaryLayout.showLeftEdit) effectiveEditFocus else effectiveRightFocus
+                                runCatching { target.requestFocus() }.isSuccess
+                            }
                         } else {
                             { false }
                         }
                     )
                 }
 
-                // 次级键一行：深色半透明胶囊，与播放键同宽；
-                // Emby 来源仅隐藏「编辑 / 识别」按钮，其余版式保持完全一致
-                val showSeason = seasons.size > 1
-                if (showSeason || allowEdit) {
+                // 次级行最终规则：双半宽 halfWidth + 8dp 间距，与播放键左右边对齐
+                // - 左槽：编辑 / 识别（仅自建库；Emby 不显示左槽，多季时占位让右槽选季右对齐）
+                // - 右槽：多季电视剧显示选季；自建库电影多资源显示选源；电影单资源右槽不显示
+                // - Emby 电影：次级行整行不显示
+                if (secondaryLayout.showRow) {
                     Spacer(Modifier.height(8.dp))
                     val btnGap = 8.dp
                     val halfWidth = (playWidth - btnGap) / 2
@@ -1115,29 +1214,47 @@ private fun DetailHero(
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(btnGap)
                     ) {
-                        if (showSeason) {
-                            SeasonSelector(
-                                seasons = seasons,
-                                selected = selectedSeason,
-                                onSelected = onSeasonSelected,
-                                modifier = Modifier.width(if (allowEdit) halfWidth else playWidth),
-                                onFocused = onHeroControlFocused,
-                                externalFocusRequester = seasonTriggerFocus,
-                                initialOpen = initialSeasonMenuOpen,
-                                onOpenChanged = { seasonMenuOpen = it }
-                            )
-                        }
-                        if (allowEdit) {
+                        if (secondaryLayout.showLeftEdit) {
                             GlassPillButton(
                                 icon = Icons.Rounded.AutoAwesome,
                                 label = "编辑 / 识别",
                                 onClick = onEdit,
                                 modifier = Modifier
-                                    .width(if (showSeason) halfWidth else playWidth)
-                                    .then(if (editFocus != null) Modifier.focusRequester(editFocus) else Modifier),
-                                suppressFocusHighlight = seasonMenuOpen,
+                                    .width(halfWidth)
+                                    .focusRequester(effectiveEditFocus),
+                                suppressFocusHighlight = secondaryMenuOpen,
                                 onFocused = onHeroControlFocused
                             )
+                        } else if (secondaryLayout.rightSlot != DetailRightSlotKind.NONE) {
+                            // Emby 多季：左槽空占位，右槽选季半宽严格右对齐
+                            Spacer(Modifier.width(halfWidth))
+                        }
+
+                        when (secondaryLayout.rightSlot) {
+                            DetailRightSlotKind.SEASON -> {
+                                SeasonSelector(
+                                    seasons = seasons,
+                                    selected = selectedSeason,
+                                    onSelected = onSeasonSelected,
+                                    modifier = Modifier.width(halfWidth),
+                                    onFocused = onHeroControlFocused,
+                                    externalFocusRequester = effectiveRightFocus,
+                                    initialOpen = initialSeasonMenuOpen,
+                                    onOpenChanged = { secondaryMenuOpen = it }
+                                )
+                            }
+                            DetailRightSlotKind.VERSION -> {
+                                MovieSourceSelector(
+                                    files = item.files,
+                                    selectedFid = primaryFile?.fid,
+                                    onSelected = onSelectMovieFile,
+                                    modifier = Modifier.width(halfWidth),
+                                    onFocused = onHeroControlFocused,
+                                    externalFocusRequester = effectiveRightFocus,
+                                    onOpenChanged = { secondaryMenuOpen = it }
+                                )
+                            }
+                            DetailRightSlotKind.NONE -> Unit
                         }
                     }
                 }
@@ -1715,6 +1832,293 @@ private fun androidx.compose.foundation.layout.BoxScope.SeasonMenuOverlay(
                         autoFocus = idx == selectedIdx,
                         onFocused = { onItemFocused(idx) },
                         onClick = { onPick(s) }
+                    )
+                }
+            }
+        }
+    }
+}
+
+/**
+ * 电影多资源选源（版本切换）选择器：与 SeasonSelector 保持同一套半透明灰底白字 / 聚焦纯白黑字胶囊语言，
+ * 展开锚定于触发器正上方的深色实心版本菜单；打开时压制上层焦点高亮，保证全屏唯一纯白焦点。
+ */
+@Composable
+private fun MovieSourceSelector(
+    files: List<MediaFile>,
+    selectedFid: String?,
+    onSelected: (String) -> Unit,
+    modifier: Modifier = Modifier,
+    onFocused: () -> Unit = {},
+    externalFocusRequester: FocusRequester? = null,
+    onOpenChanged: (Boolean) -> Unit = {}
+) {
+    var open by remember { mutableStateOf(false) }
+    var menuWasOpen by remember { mutableStateOf(false) }
+    var triggerRect by remember { mutableStateOf(IntRect.Zero) }
+    val interaction = remember { MutableInteractionSource() }
+    val focused by interaction.collectIsFocusedAsState()
+    var triggerFocused by remember { mutableStateOf(false) }
+    val triggerFocus = remember { FocusRequester() }
+    val scope = rememberCoroutineScope()
+    val selectedIdx = remember(files, selectedFid) {
+        files.indexOfFirst { it.fid == selectedFid }.coerceAtLeast(0)
+    }
+    val selectedFile = files.getOrNull(selectedIdx)
+    val listState = rememberLazyListState()
+    val itemFocusRequesters = remember(files) { List(files.size) { FocusRequester() } }
+    val overlayHost = LocalDetailOverlay.current
+    val overlayOwner = remember { Any() }
+    val latestOnSelected by rememberUpdatedState(onSelected)
+    val latestOnOpenChanged by rememberUpdatedState(onOpenChanged)
+
+    LaunchedEffect(open) {
+        latestOnOpenChanged(open)
+        if (!open && menuWasOpen) {
+            repeat(12) {
+                kotlinx.coroutines.delay(70L)
+                if (triggerFocused) return@LaunchedEffect
+                runCatching { triggerFocus.requestFocus() }
+            }
+        }
+        menuWasOpen = open
+    }
+
+    LaunchedEffect(open) {
+        if (open && files.size > 6) {
+            listState.scrollToItem((selectedIdx - 2).coerceAtLeast(0))
+        }
+    }
+
+    val overlayContent: (@Composable androidx.compose.foundation.layout.BoxScope.() -> Unit)? =
+        remember(open, files, selectedIdx, triggerRect) {
+            if (open) {
+                {
+                    MovieSourceMenuOverlay(
+                        files = files,
+                        selectedIdx = selectedIdx,
+                        triggerRect = triggerRect,
+                        listState = listState,
+                        itemFocusRequesters = itemFocusRequesters,
+                        onDismiss = { open = false },
+                        onPick = {
+                            latestOnSelected(it.fid)
+                            open = false
+                        },
+                        onItemFocused = { idx ->
+                            scope.launch {
+                                val info = listState.layoutInfo.visibleItemsInfo
+                                val firstIdx = info.firstOrNull()?.index ?: 0
+                                val lastIdx = info.lastOrNull()?.index ?: 0
+                                when {
+                                    idx <= firstIdx && idx > 0 ->
+                                        listState.animateScrollToItem((idx - 1).coerceAtLeast(0))
+                                    idx >= lastIdx && idx < files.lastIndex ->
+                                        listState.animateScrollToItem((idx - 4).coerceAtLeast(0))
+                                }
+                            }
+                        }
+                    )
+                }
+            } else {
+                null
+            }
+        }
+    if (overlayContent != null) {
+        SideEffect { overlayHost?.show(overlayOwner, overlayContent) }
+    } else {
+        SideEffect { overlayHost?.hide(overlayOwner) }
+    }
+    DisposableEffect(Unit) { onDispose { overlayHost?.hide(overlayOwner) } }
+
+    Box(modifier = modifier.onGloballyPositioned {
+        val pos = it.positionInWindow()
+        val sz = it.size
+        triggerRect = IntRect(pos.x.toInt(), pos.y.toInt(), pos.x.toInt() + sz.width, pos.y.toInt() + sz.height)
+    }) {
+        val triggerActive = focused && !open
+        val triggerScale by animateFloatAsState(
+            targetValue = if (triggerActive) 1.04f else 1f,
+            animationSpec = tween(durationMillis = 150),
+            label = "movieSrcTriggerScale"
+        )
+        val triggerShadow by animateDpAsState(
+            targetValue = if (triggerActive) 10.dp else 0.dp,
+            animationSpec = tween(durationMillis = 150),
+            label = "movieSrcTriggerShadow"
+        )
+        val triggerBg by animateColorAsState(
+            targetValue = if (triggerActive) Color.White else Color.White.copy(alpha = 0.16f),
+            animationSpec = tween(durationMillis = 150),
+            label = "movieSrcTriggerBg"
+        )
+        val triggerBorder by animateColorAsState(
+            targetValue = when {
+                triggerActive -> Color.White
+                open -> Color.White.copy(alpha = 0.30f)
+                else -> Color.White.copy(alpha = 0.18f)
+            },
+            animationSpec = tween(durationMillis = 150),
+            label = "movieSrcTriggerBorder"
+        )
+        val contentColor by animateColorAsState(
+            targetValue = if (triggerActive) Color(0xFF12151C) else Color.White,
+            animationSpec = tween(durationMillis = 150),
+            label = "movieSrcTriggerFg"
+        )
+        val shape = RoundedCornerShape(50)
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.Center,
+            modifier = Modifier
+                .fillMaxWidth()
+                .graphicsLayer {
+                    scaleX = triggerScale
+                    scaleY = triggerScale
+                    this.shape = shape
+                    clip = false
+                    shadowElevation = triggerShadow.toPx()
+                }
+                .background(triggerBg, shape)
+                .border(1.dp, triggerBorder, shape)
+                .focusRequester(triggerFocus)
+                .then(
+                    if (externalFocusRequester != null) Modifier.focusRequester(externalFocusRequester)
+                    else Modifier
+                )
+                .onFocusChanged {
+                    triggerFocused = it.isFocused
+                    if (it.isFocused) onFocused()
+                }
+                .clickable(interactionSource = interaction, indication = null, onClick = { open = true })
+                .height(36.dp)
+                .padding(horizontal = 8.dp)
+        ) {
+            Text(
+                formatMovieSourceTriggerLabel(selectedFile, selectedIdx),
+                color = contentColor,
+                fontWeight = FontWeight.SemiBold,
+                fontSize = 13.sp,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f, fill = false)
+            )
+            Spacer(Modifier.width(4.dp))
+            Icon(
+                Icons.Rounded.ExpandMore,
+                contentDescription = null,
+                tint = contentColor,
+                modifier = Modifier.size(16.dp)
+            )
+        }
+    }
+}
+
+/** 自建库电影多资源版本切换浮层，样式与选季菜单一致。 */
+@Composable
+private fun androidx.compose.foundation.layout.BoxScope.MovieSourceMenuOverlay(
+    files: List<MediaFile>,
+    selectedIdx: Int,
+    triggerRect: IntRect,
+    listState: LazyListState,
+    itemFocusRequesters: List<FocusRequester>,
+    onDismiss: () -> Unit,
+    onPick: (MediaFile) -> Unit,
+    onItemFocused: (Int) -> Unit
+) {
+    BackHandler(onBack = onDismiss)
+    val density = LocalDensity.current
+    val gapPx = with(density) { 8.dp.roundToPx() }
+    val marginPx = with(density) { MENU_SCREEN_MARGIN_DP.dp.roundToPx() }
+    val visibleMaxDp = 254.dp
+    val menuWidthDp = 256.dp
+    val itemHeightDp = 38.dp
+    val itemGapDp = 2.dp
+    val panelPadDp = 8.dp
+    val panelShape = RoundedCornerShape(18.dp)
+    var hostWindowPos by remember { mutableStateOf(Offset.Zero) }
+    var hostSize by remember { mutableStateOf(IntSize.Zero) }
+    var menuSize by remember { mutableStateOf(IntSize.Zero) }
+    val menuWidthPx = with(density) { menuWidthDp.roundToPx() }
+    val relLeft = triggerRect.left - hostWindowPos.x.toInt()
+    val relTop = triggerRect.top - hostWindowPos.y.toInt()
+    val availableAboveDp = if (relTop > gapPx + 40) {
+        with(density) { (relTop - gapPx - 12.dp.roundToPx()).coerceAtLeast(120).toDp() }
+    } else visibleMaxDp
+    val menuMaxHeightDp = minOf(visibleMaxDp, availableAboveDp)
+    val estimatedHeightPx = with(density) {
+        minOf(
+            itemHeightDp * files.size + itemGapDp * (files.size - 1).coerceAtLeast(0) + panelPadDp * 2,
+            menuMaxHeightDp
+        ).roundToPx()
+    }
+    val menuHeightPx = if (menuSize.height > 0) menuSize.height else estimatedHeightPx
+    val screenW = if (hostSize.width > 0) hostSize.width else 1920
+    val maxX = (screenW - menuWidthPx - marginPx).coerceAtLeast(marginPx)
+    val x = relLeft.coerceIn(marginPx, maxX)
+    val y = (relTop - menuHeightPx - gapPx).coerceAtLeast(marginPx)
+
+    val measured = menuSize.height > 0
+    val panelAlpha by animateFloatAsState(
+        targetValue = if (measured) 1f else 0f,
+        animationSpec = tween(durationMillis = 150),
+        label = "movieSrcMenuAlpha"
+    )
+    val panelScale by animateFloatAsState(
+        targetValue = if (measured) 1f else 0.94f,
+        animationSpec = tween(durationMillis = 160),
+        label = "movieSrcMenuScale"
+    )
+
+    Box(
+        modifier = Modifier
+            .fillMaxSize()
+            .onGloballyPositioned {
+                hostWindowPos = it.positionInWindow()
+                hostSize = it.size
+            }
+    ) {
+        Box(
+            modifier = Modifier
+                .matchParentSize()
+                .background(Color.Black.copy(alpha = 0.32f * panelAlpha))
+                .pointerInput(Unit) { detectTapGestures(onTap = { onDismiss() }) }
+        )
+        Box(
+            modifier = Modifier
+                .offset { IntOffset(x, y) }
+                .onSizeChanged { menuSize = it }
+                .width(menuWidthDp)
+                .heightIn(max = menuMaxHeightDp)
+                .graphicsLayer {
+                    shadowElevation = 22.dp.toPx()
+                    shape = panelShape
+                    clip = false
+                    alpha = panelAlpha
+                    scaleX = panelScale
+                    scaleY = panelScale
+                    transformOrigin = TransformOrigin(0f, 1f)
+                }
+                .clip(panelShape)
+                .background(Color(0xFF0B0D12))
+                .border(1.dp, Color.White.copy(alpha = 0.10f), panelShape)
+                .focusGroup()
+        ) {
+            LazyColumn(
+                state = listState,
+                contentPadding = PaddingValues(horizontal = 6.dp, vertical = panelPadDp),
+                verticalArrangement = Arrangement.spacedBy(itemGapDp),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                items(files.size, key = { files[it].fid.ifBlank { "file_$it" } }) { idx ->
+                    val f = files[idx]
+                    SeasonMenuItem(
+                        label = formatMovieSourceMenuLabel(f, idx),
+                        highlight = idx == selectedIdx,
+                        focusRequester = itemFocusRequesters[idx],
+                        autoFocus = idx == selectedIdx,
+                        onFocused = { onItemFocused(idx) },
+                        onClick = { onPick(f) }
                     )
                 }
             }

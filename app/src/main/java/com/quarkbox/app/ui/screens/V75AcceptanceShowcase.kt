@@ -1084,3 +1084,161 @@ fun V76MediaInfoCardsShowcase(isEmby: Boolean) {
         }
     }
 }
+
+/**
+ * 仅 BuildConfig.DEBUG 使用的 v76 播放键配色 + 次级行双槽验收页：
+ * - mode = "local_tv_dual"   : 自建多季双键（左槽编辑聚焦纯白 + 右槽选季半透明灰 + 上方播放未聚焦 #DBDBDB/#AEB4BC）
+ * - mode = "local_movie_edit": 自建电影单资源（仅左槽编辑聚焦纯白 + 右槽空 + 上方播放未聚焦 #DBDBDB/#AEB4BC）
+ * - mode = "emby_tv_season"  : Emby 多季（左槽空 + 右槽选季半宽右对齐聚焦纯白 + 上方播放未聚焦 #DBDBDB/#AEB4BC）
+ * - mode = "play_focused"    : 播放聚焦带进度（播放纯白 #FFFFFF + #C9CED8 进度段 + 1.04x 放大，次级键半透明灰）
+ */
+@Composable
+fun V76PlayButtonAndSecondaryRowShowcase(mode: String) {
+    val context = LocalContext.current
+    val app = QuarkBoxApp.instance
+    val backdropPath = remember(context) { ensureColorfulBackdropPng(context) }
+    val sampleCast = remember { buildSampleCast() }
+
+    val (sampleItem, sampleProgress, focusTarget) = remember(mode, backdropPath) {
+        when (mode) {
+            "local_movie_edit" -> {
+                val item = MediaItem(
+                    id = "v76_local_movie_edit",
+                    key = "v76_local_movie_edit",
+                    title = "沙丘2 · 自建单资源",
+                    kind = "movie",
+                    category = "movie",
+                    year = 2024,
+                    provider = "quark",
+                    sourceRootName = "夸克影视 / 4K 原盘",
+                    defaultFid = "movie-fid-1",
+                    files = listOf(
+                        MediaFile(
+                            fid = "movie-fid-1",
+                            name = "Dune.Part.Two.2024.2160p.UHD.BluRay.DV.HEVC.mkv",
+                            ext = "mkv",
+                            size = 58_420_000_000L,
+                            quality = MediaQuality(resolution = "4K", source = "BluRay", hdr = true, codec = "HEVC", label = "4K 杜比视界"),
+                            provider = "quark"
+                        )
+                    ),
+                    meta = MediaMeta(
+                        rating = 8.6,
+                        intro = "自建电影单资源验收：次级行仅左槽半宽「编辑 / 识别」（纯白聚焦），右槽不显示；上方播放键未聚焦浅灰底 #DBDBDB + 进度段 #AEB4BC。",
+                        genres = listOf("科幻", "冒险", "动作"),
+                        durations = listOf("166 分钟"),
+                        imdbRating = "8.5",
+                        rottenTomatoes = "92%",
+                        metacritic = "79",
+                        backdropLocal = backdropPath
+                    )
+                )
+                val progress = WatchProgress(
+                    itemId = item.id,
+                    fid = "movie-fid-1",
+                    positionMs = 3_960_000L,
+                    durationMs = 9_960_000L
+                )
+                Triple(item, progress, "edit")
+            }
+
+            "emby_tv_season" -> {
+                val item = MediaItem(
+                    id = "v76_emby_tv_season",
+                    key = "v76_emby_tv_season",
+                    title = "风骚律师 · Emby 多季",
+                    kind = "tv",
+                    category = "tv",
+                    year = 2015,
+                    provider = "emby:showcase-1",
+                    defaultFid = "emby-s1e5",
+                    files = listOf(
+                        MediaFile(fid = "emby-s1e1", name = "Better.Call.Saul.S01E01.mkv", ext = "mkv", size = 4_800_000_000L, season = 1, episode = 1, quality = MediaQuality(resolution = "4K", hdr = true, codec = "HEVC", label = "4K HDR"), provider = "emby:showcase-1"),
+                        MediaFile(fid = "emby-s1e5", name = "Better.Call.Saul.S01E05.mkv", ext = "mkv", size = 4_920_000_000L, season = 1, episode = 5, quality = MediaQuality(resolution = "4K", hdr = true, codec = "HEVC", label = "4K HDR"), provider = "emby:showcase-1"),
+                        MediaFile(fid = "emby-s2e1", name = "Better.Call.Saul.S02E01.mkv", ext = "mkv", size = 5_100_000_000L, season = 2, episode = 1, quality = MediaQuality(resolution = "4K", hdr = true, codec = "HEVC", label = "4K HDR"), provider = "emby:showcase-1"),
+                        MediaFile(fid = "emby-s3e1", name = "Better.Call.Saul.S03E01.mkv", ext = "mkv", size = 5_200_000_000L, season = 3, episode = 1, quality = MediaQuality(resolution = "4K", hdr = true, codec = "HEVC", label = "4K HDR"), provider = "emby:showcase-1")
+                    ),
+                    meta = MediaMeta(
+                        rating = 9.4,
+                        intro = "Emby 多季电视剧验收：左槽空、右槽「第 1 季」半宽右对齐（纯白聚焦）；上方播放键未聚焦浅灰底 #DBDBDB + 进度段 #AEB4BC。",
+                        genres = listOf("剧情", "犯罪"),
+                        durations = listOf("48 分钟"),
+                        imdbRating = "9.0",
+                        rottenTomatoes = "98%",
+                        metacritic = "86",
+                        backdropLocal = backdropPath
+                    ),
+                    embyDetail = buildSampleEmbyDetail()
+                )
+                val progress = WatchProgress(
+                    itemId = item.id,
+                    fid = "emby-s1e5",
+                    episodeLabel = "S01E05",
+                    positionMs = 1_260_000L,
+                    durationMs = 2_880_000L
+                )
+                Triple(item, progress, "right")
+            }
+
+            else -> {
+                // "local_tv_dual" 与 "play_focused" 共用自建多季双键样本，分别聚焦编辑键与播放键
+                val focus = if (mode == "play_focused") "play" else "edit"
+                val item = MediaItem(
+                    id = "v76_local_tv_$mode",
+                    key = "v76_local_tv_$mode",
+                    title = "风骚律师",
+                    kind = "tv",
+                    category = "tv",
+                    year = 2015,
+                    provider = "quark",
+                    sourceRootName = "夸克影视 / 美剧",
+                    defaultFid = "s1e5",
+                    files = listOf(
+                        MediaFile(fid = "s1e1", name = "Better.Call.Saul.S01E01.2160p.mkv", ext = "mkv", size = 4_800_000_000L, season = 1, episode = 1, quality = MediaQuality(resolution = "4K", hdr = true, codec = "HEVC", label = "4K HDR")),
+                        MediaFile(fid = "s1e5", name = "Better.Call.Saul.S01E05.2160p.mkv", ext = "mkv", size = 4_920_000_000L, season = 1, episode = 5, quality = MediaQuality(resolution = "4K", hdr = true, codec = "HEVC", label = "4K HDR")),
+                        MediaFile(fid = "s2e1", name = "Better.Call.Saul.S02E01.2160p.mkv", ext = "mkv", size = 5_100_000_000L, season = 2, episode = 1, quality = MediaQuality(resolution = "4K", hdr = true, codec = "HEVC", label = "4K HDR")),
+                        MediaFile(fid = "s3e1", name = "Better.Call.Saul.S03E01.2160p.mkv", ext = "mkv", size = 5_200_000_000L, season = 3, episode = 1, quality = MediaQuality(resolution = "4K", hdr = true, codec = "HEVC", label = "4K HDR")),
+                        MediaFile(fid = "s4e1", name = "Better.Call.Saul.S04E01.2160p.mkv", ext = "mkv", size = 5_050_000_000L, season = 4, episode = 1, quality = MediaQuality(resolution = "4K", hdr = true, codec = "HEVC", label = "4K HDR"))
+                    ),
+                    meta = MediaMeta(
+                        rating = 9.4,
+                        intro = "讲述小律师吉米·麦吉尔如何在道德与生存的夹缝中一步步蜕变为索尔·古德曼的故事。",
+                        genres = listOf("剧情", "犯罪"),
+                        durations = listOf("48 分钟"),
+                        imdbRating = "9.0",
+                        rottenTomatoes = "98%",
+                        metacritic = "86",
+                        backdropLocal = backdropPath
+                    )
+                )
+                val progress = WatchProgress(
+                    itemId = item.id,
+                    fid = "s1e5",
+                    episodeLabel = "S01E05",
+                    positionMs = 1_260_000L,
+                    durationMs = 2_880_000L
+                )
+                Triple(item, progress, focus)
+            }
+        }
+    }
+
+    QuarkBoxTheme {
+        BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
+            val adaptive = computeAdaptiveLayout(maxWidth, maxHeight)
+            MediaDetailScreen(
+                item = sampleItem,
+                progress = sampleProgress,
+                store = app.store,
+                metadataService = app.metadataService,
+                adaptive = adaptive,
+                onBack = {},
+                onPlay = { _, _ -> },
+                onItemUpdated = {},
+                onOpenItem = {},
+                preloadedCast = sampleCast,
+                initialHeroFocusTarget = focusTarget
+            )
+        }
+    }
+}
