@@ -223,6 +223,9 @@ class MainActivity : ComponentActivity() {
                 "v75_login_dialog" -> com.quarkbox.app.ui.screens.V75LoginDialogShowcase()
                 "v75_source_menu_short" -> com.quarkbox.app.ui.screens.V75SourceMenuShowcase(longNames = false)
                 "v75_source_menu_long" -> com.quarkbox.app.ui.screens.V75SourceMenuShowcase(longNames = true)
+                "v77_media_info_default" -> com.quarkbox.app.player.V77PlayerEvidenceShowcase(mode = "media_info_default")
+                "v77_media_info_expanded" -> com.quarkbox.app.player.V77PlayerEvidenceShowcase(mode = "media_info_expanded")
+                "v77_fallback_toast" -> com.quarkbox.app.player.V77PlayerEvidenceShowcase(mode = "fallback_toast")
                 "v75_player_demo" -> {
                     val demoUrl = remember { intent?.getStringExtra("debug_video_url").orEmpty() }
                     LaunchedEffect(demoUrl) {

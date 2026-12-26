@@ -161,6 +161,16 @@ object PlaybackDiagnosticLog {
     fun parseVideoCodecWithProfile(codecs: String?, sampleMimeType: String? = null): String {
         val c = codecs?.trim()?.lowercase(Locale.US).orEmpty()
         if (c.isNotEmpty()) {
+            val dvProfile = DolbyVisionProfileDetector.detect(codecs, sampleMimeType)
+            if (dvProfile != DolbyVisionProfile.NONE) {
+                val profTag = when (dvProfile) {
+                    DolbyVisionProfile.PROFILE_8 -> " Profile 8"
+                    DolbyVisionProfile.PROFILE_7 -> " Profile 7"
+                    DolbyVisionProfile.PROFILE_5 -> " Profile 5"
+                    else -> ""
+                }
+                return "Dolby Vision$profTag ($codecs)"
+            }
             Regex("""avc1\.([0-9a-f]{2})([0-9a-f]{2})([0-9a-f]{2})""").find(c)?.let { m ->
                 val profile = when (m.groupValues[1].toInt(16)) {
                     66 -> "Baseline"; 77 -> "Main"; 88 -> "Extended"; 100 -> "High"
@@ -230,20 +240,22 @@ object PlaybackDiagnosticLog {
     }
 
     fun describeDecision(decision: ErrorDecision): String = when (decision) {
-        is ErrorDecision.FallbackToSoftwareDecoder ->
-            if (decision.failedDecoderName.isNotBlank()) "回退软解(排除 ${decision.failedDecoderName})"
-            else "回退软解"
+        is ErrorDecision.FallbackToHdr10BaseLayer ->
+            "第2级HDR10降级(${decision.profile.name})"
         is ErrorDecision.BufferAndWait ->
             if (decision.showStarvationHint) "BufferAndWait(供数提示)" else "BufferAndWait(静默缓冲)"
         is ErrorDecision.RetryOriginalDirect -> "RetryOriginalDirect(#${decision.attempt})"
-        is ErrorDecision.RefreshStreamListForFallback -> "RefreshStreamList"
-        is ErrorDecision.DegradeToTranscode -> "DegradeToTranscode"
+        is ErrorDecision.RefreshStreamListForFallback ->
+            if (decision.fromDecodeFailure) "RefreshStreamList(解码降级)" else "RefreshStreamList"
+        is ErrorDecision.DegradeToTranscode ->
+            if (decision.fromDecodeFailure) "第3级转码降级(解码)" else "DegradeToTranscode"
         is ErrorDecision.KeepOriginalAndBuffer -> "KeepOriginalAndBuffer(#${decision.attempt})"
         is ErrorDecision.RebuildProxyAndRetry -> "RebuildSessionRetry"
         is ErrorDecision.RetryDecodeInPlace -> "RetryDecodeInPlace(#${decision.attempt})"
         is ErrorDecision.RetryOtherInPlace -> "RetryOtherInPlace(#${decision.attempt})"
         is ErrorDecision.ShowLinkUnavailablePanel -> "ShowLinkUnavailablePanel"
-        is ErrorDecision.ShowDecodeFailurePanel -> "ShowDecodeFailurePanel"
+        is ErrorDecision.ShowDecodeFailurePanel ->
+            if (decision.stuckStage.isNotBlank()) "诊断面板(${decision.stuckStage})" else "ShowDecodeFailurePanel"
     }
 
     fun formatTimestamp(timestampMs: Long): String {

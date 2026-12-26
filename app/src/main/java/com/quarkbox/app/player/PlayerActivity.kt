@@ -611,10 +611,12 @@ private fun CinemaPlayerRoot(
     // BACK 先退回「更多」面板并把焦点还给「媒体信息 ›」入口行，再按 BACK 才关面板
     var mediaInfoOpen by remember { mutableStateOf(false) }
     var mediaInfoWasOpen by remember { mutableStateOf(false) }
+    var advancedInfoExpanded by remember { mutableStateOf(false) }
     val mediaInfoRowFocus = remember { FocusRequester() }
-    // 3.6 媒体信息面板滚动状态：面板内没有可聚焦子项，遥控器 UP/DOWN 在 handleTvKey 里接管滚动
+    val advancedInfoToggleFocus = remember { FocusRequester() }
+    // 3.6 媒体信息面板滚动状态：遥控器 UP/DOWN 在 handleTvKey 里接管滚动，避免焦点逃出「高级信息」开关
     val mediaInfoScrollState = rememberScrollState()
-    // 3.6 解码器名（AnalyticsListener onXxxDecoderInitialized 捕获；仅用于媒体信息展示）
+    // 3.6 解码器名（AnalyticsListener onXxxDecoderInitialized 捕获；仅用于媒体信息高级信息展示）
     var videoDecoderName by remember { mutableStateOf<String?>(null) }
     var audioDecoderName by remember { mutableStateOf<String?>(null) }
     // 第二轮动态指标：本集累计硬解丢帧数 + 1s 刷新 tick + 代理状态 + 非代理 HTTP 5s 滑动窗口计量器
@@ -623,16 +625,19 @@ private fun CinemaPlayerRoot(
     var usingProxyForActive by remember { mutableStateOf(false) }
     val activeProxyUrlRef = remember { AtomicReference<String?>(null) }
     val httpRateMeter = remember { RollingRateMeter(windowMs = RollingRateMeter.DEFAULT_WINDOW_MS) }
-    // v71 播放错误诊断留痕（主载体：媒体信息「诊断记录」分组；辅载体：filesDir 滚动日志）
+    // v71 播放错误诊断留痕（主载体：媒体信息「高级信息 → 诊断记录」；辅载体：filesDir 滚动日志）
     var sessionErrorRecords by remember { mutableStateOf<List<PlaybackErrorRecord>>(emptyList()) }
     var videoCodecErrorOccurred by remember { mutableStateOf(false) }
     var videoDecoderInitCount by remember { mutableIntStateOf(0) }
-    var softwareFallbackNote by remember { mutableStateOf<String?>(null) }
     var mediaInfoOpenedFromError by remember { mutableStateOf(false) }
-    // v72 超规格软解回退与同位置 BufferAndWait 上限计数
-    val excludedVideoDecodersRef = remember { AtomicReference<Set<String>>(emptySet()) }
-    val forceSoftwareOnlyVideoRef = remember { AtomicBoolean(false) }
-    var softwareFallbackAttempted by remember { mutableStateOf(false) }
+    // v77 四级播放降级阶梯状态（1. DV/原画硬解 → 2. HDR10 基础层 → 3. 转码流 → 4. 诊断面板）
+    val hdr10FallbackActiveRef = remember { AtomicBoolean(false) }
+    var fallbackStage by remember { mutableStateOf(PlaybackFallbackStage.DV_NATIVE) }
+    var activeDolbyVisionProfile by remember { mutableStateOf(DolbyVisionProfile.NONE) }
+    var lastFallbackToastStage by remember { mutableStateOf<PlaybackFallbackStage?>(null) }
+    var fallbackStatusNote by remember { mutableStateOf<String?>(null) }
+    var lastSourceVideoCodecs by remember { mutableStateOf<String?>(null) }
+    var lastSourceVideoMime by remember { mutableStateOf<String?>(null) }
     var consecutiveBufferWaitCount by remember { mutableIntStateOf(0) }
     var lastBufferWaitPosMs by remember { mutableLongStateOf(-1L) }
 
@@ -891,24 +896,37 @@ private fun CinemaPlayerRoot(
         return videoDecoderName.orEmpty()
     }
 
-    fun hasAlternativeSoftwareDecoder(mimeType: String?, failedDecoderName: String): Boolean {
-        val mime = mimeType?.takeIf { it.startsWith("video/", ignoreCase = true) } ?: return false
-        if (PlaybackDiagnosticLog.isSoftwareDecoderName(failedDecoderName)) return false
-        val nextExcluded = buildSet {
-            addAll(excludedVideoDecodersRef.get())
-            if (failedDecoderName.isNotBlank()) add(failedDecoderName)
+    /** 仅挑选真正可做解码兜底的转码流（优先 isTranscode=true，避免 Emby 误切到另一条同编码直链）。 */
+    fun pickDecodeTranscodeFallback(variants: List<VideoVariant>): VideoVariant? {
+        val untried = variants.filter { it.url !in triedFallbackUrls }
+        val explicitTranscodes = untried.filter { it.isTranscode }
+        if (explicitTranscodes.isNotEmpty()) {
+            return QuarkStreamSelector.pickTranscodeFallback(explicitTranscodes, store.prefs.preferredResolution)
         }
-        val all = runCatching {
-            MediaCodecSelector.DEFAULT.getDecoderInfos(mime, false, false)
-        }.getOrDefault(emptyList())
-        val candidates = PlaybackDiagnosticLog.filterVideoDecoders(
-            decoders = all,
-            nameOf = { it.name },
-            excludedNames = nextExcluded,
-            softwareOnly = failedDecoderName.isBlank()
-        )
-        return candidates.any { PlaybackDiagnosticLog.isSoftwareDecoderName(it.name) } ||
-            (failedDecoderName.isNotBlank() && candidates.isNotEmpty())
+        return if (isQuarkProvider) {
+            QuarkStreamSelector.pickTranscodeFallback(untried, store.prefs.preferredResolution)
+        } else {
+            null
+        }
+    }
+
+    /** 每个降级档位仅 toast 一次，不刷屏。 */
+    fun showFallbackToastOnce(stage: PlaybackFallbackStage, message: String) {
+        if (message.isBlank()) return
+        if (lastFallbackToastStage != stage) {
+            lastFallbackToastStage = stage
+            subStatusToast = message
+        }
+    }
+
+    fun resetFallbackLadderState() {
+        hdr10FallbackActiveRef.set(false)
+        fallbackStage = PlaybackFallbackStage.DV_NATIVE
+        activeDolbyVisionProfile = DolbyVisionProfile.NONE
+        lastFallbackToastStage = null
+        fallbackStatusNote = null
+        lastSourceVideoCodecs = null
+        lastSourceVideoMime = null
     }
 
     fun classifyPlaybackError(error: PlaybackException, formatSupport: FormatSupportKind): PlaybackErrorKind {
@@ -1055,27 +1073,10 @@ private fun CinemaPlayerRoot(
             .setUsage(C.USAGE_MEDIA)
             .setContentType(C.AUDIO_CONTENT_TYPE_MOVIE)
             .build()
-        val excludingCodecSelector = MediaCodecSelector { mimeType, requiresSecureDecoder, requiresTunnelingDecoder ->
-            val all = MediaCodecSelector.DEFAULT.getDecoderInfos(
-                mimeType,
-                requiresSecureDecoder,
-                requiresTunnelingDecoder
-            )
-            if (!mimeType.startsWith("video/", ignoreCase = true)) {
-                all
-            } else {
-                PlaybackDiagnosticLog.filterVideoDecoders(
-                    decoders = all,
-                    nameOf = { it.name },
-                    excludedNames = excludedVideoDecodersRef.get(),
-                    softwareOnly = forceSoftwareOnlyVideoRef.get()
-                ).toMutableList()
-            }
-        }
-        val renderersFactory = DefaultRenderersFactory(activity)
-            .setExtensionRendererMode(DefaultRenderersFactory.EXTENSION_RENDERER_MODE_ON)
-            .setEnableDecoderFallback(true)
-            .setMediaCodecSelector(excludingCodecSelector)
+        val renderersFactory = QplayerRenderersFactory(
+            context = activity,
+            hdr10FallbackActive = { hdr10FallbackActiveRef.get() }
+        )
         ExoPlayer.Builder(activity)
             .setRenderersFactory(renderersFactory)
             .setLoadControl(PlayerBufferConfig.buildLoadControl())
@@ -1155,8 +1156,23 @@ private fun CinemaPlayerRoot(
 
     DisposableEffect(exoPlayer) {
         onBindPlayer(exoPlayer) { persistProgressNow(isStop = true) }
-        // 3.6 媒体信息：捕获实际使用的音视频解码器名（硬解/软解判断依据）+ v71 软解回退留痕
+        // 3.6 媒体信息：捕获实际使用的音视频解码器名与原始视频格式（用于四级降级与高级信息展示）
         val analytics = object : AnalyticsListener {
+            override fun onVideoInputFormatChanged(
+                eventTime: AnalyticsListener.EventTime,
+                format: androidx.media3.common.Format,
+                decoderReuseEvaluation: androidx.media3.exoplayer.DecoderReuseEvaluation?
+            ) {
+                if (fallbackStage == PlaybackFallbackStage.DV_NATIVE) {
+                    val detected = DolbyVisionProfileDetector.detect(format.codecs, format.sampleMimeType)
+                    if (detected != DolbyVisionProfile.NONE) {
+                        activeDolbyVisionProfile = detected
+                    }
+                    if (!format.codecs.isNullOrBlank()) lastSourceVideoCodecs = format.codecs
+                    if (!format.sampleMimeType.isNullOrBlank()) lastSourceVideoMime = format.sampleMimeType
+                }
+            }
+
             override fun onVideoDecoderInitialized(
                 eventTime: AnalyticsListener.EventTime,
                 decoderName: String,
@@ -1164,34 +1180,7 @@ private fun CinemaPlayerRoot(
                 initializationDurationMs: Long
             ) {
                 videoDecoderName = decoderName
-                val priorCount = videoDecoderInitCount
-                videoDecoderInitCount = priorCount + 1
-                val mime = runCatching { exoPlayer.videoFormat?.sampleMimeType }.getOrNull()
-                val fallback = PlaybackDiagnosticLog.detectSoftwareFallback(
-                    decoderName = decoderName,
-                    sampleMimeType = mime,
-                    hadVideoCodecError = videoCodecErrorOccurred,
-                    priorDecoderCount = priorCount
-                )
-                if (fallback != null && softwareFallbackNote != fallback) {
-                    softwareFallbackNote = fallback
-                    recordDiagnosticEvent(
-                        PlaybackErrorRecord(
-                            timestampMs = System.currentTimeMillis(),
-                            sourceType = PlaybackDiagnosticLog.sourceTypeLabel(currentProvider, usingProxyForActive),
-                            usingProxy = usingProxyForActive,
-                            errorCode = 0,
-                            errorCodeName = "VIDEO_DECODER_FALLBACK",
-                            errorKind = "DECODE_FALLBACK",
-                            exceptionChain = fallback,
-                            decisionName = "已回退软解",
-                            retrySummary = currentRetrySummary(),
-                            bufferedAheadMs = (exoPlayer.bufferedPosition - exoPlayer.currentPosition).coerceAtLeast(0L),
-                            positionMs = exoPlayer.currentPosition.coerceAtLeast(0L),
-                            mediaName = currentFile?.name ?: displayTitle
-                        )
-                    )
-                }
+                videoDecoderInitCount += 1
             }
 
             override fun onVideoCodecError(
@@ -1208,7 +1197,7 @@ private fun CinemaPlayerRoot(
                         errorCodeName = "VIDEO_CODEC_ERROR",
                         errorKind = "DECODE",
                         exceptionChain = PlaybackDiagnosticLog.extractExceptionChain(videoCodecError),
-                        decisionName = "尝试解码器回退/恢复",
+                        decisionName = "解码异常事件",
                         retrySummary = currentRetrySummary(),
                         bufferedAheadMs = (exoPlayer.bufferedPosition - exoPlayer.currentPosition).coerceAtLeast(0L),
                         positionMs = exoPlayer.currentPosition.coerceAtLeast(0L),
@@ -1494,12 +1483,43 @@ private fun CinemaPlayerRoot(
                 )
                 val kind = classifyPlaybackError(error, formatSupport)
                 val failedFmt = exoErr?.rendererFormat ?: runCatching { exoPlayer.videoFormat }.getOrNull()
+                // Detect Dolby Vision profile from rendererFormat, live videoFormat, track table, or cached Level 1 source format.
+                val trackVideoFmts = runCatching {
+                    exoPlayer.currentTracks.groups
+                        .filter { it.type == C.TRACK_TYPE_VIDEO }
+                        .flatMap { g -> (0 until g.length).map { g.getTrackFormat(it) } }
+                }.getOrDefault(emptyList())
+                val detectedDvProfile = listOfNotNull(
+                    DolbyVisionProfileDetector.detect(failedFmt?.codecs, failedFmt?.sampleMimeType)
+                        .takeIf { it != DolbyVisionProfile.NONE },
+                    trackVideoFmts.firstNotNullOfOrNull { f ->
+                        DolbyVisionProfileDetector.detect(f.codecs, f.sampleMimeType)
+                            .takeIf { it != DolbyVisionProfile.NONE }
+                    },
+                    activeDolbyVisionProfile.takeIf { it != DolbyVisionProfile.NONE },
+                    DolbyVisionProfileDetector.detect(lastSourceVideoCodecs, lastSourceVideoMime)
+                        .takeIf { it != DolbyVisionProfile.NONE }
+                ).firstOrNull() ?: DolbyVisionProfile.NONE
+                if (detectedDvProfile != DolbyVisionProfile.NONE && activeDolbyVisionProfile == DolbyVisionProfile.NONE) {
+                    activeDolbyVisionProfile = detectedDvProfile
+                }
                 val formatSpec = failedFmt?.let {
-                    PlaybackDiagnosticLog.formatVideoSpec(it.codecs, it.sampleMimeType, it.width, it.height)
-                }.orEmpty()
+                    PlaybackDiagnosticLog.formatVideoSpec(
+                        it.codecs ?: lastSourceVideoCodecs,
+                        it.sampleMimeType ?: lastSourceVideoMime,
+                        it.width,
+                        it.height
+                    )
+                }.orEmpty().ifBlank {
+                    PlaybackDiagnosticLog.formatVideoSpec(lastSourceVideoCodecs, lastSourceVideoMime, 0, 0)
+                }
                 val failedDecoder = extractFailedDecoderName(error)
-                val canTrySw = !softwareFallbackAttempted &&
-                    hasAlternativeSoftwareDecoder(failedFmt?.sampleMimeType, failedDecoder)
+                val failedOnHevcForDv = fallbackStage == PlaybackFallbackStage.DV_NATIVE &&
+                    DolbyVisionProfileDetector.supportsHdr10BaseLayer(detectedDvProfile) &&
+                    (
+                        DolbyVisionProfileDetector.isHevcDecoderName(failedDecoder) ||
+                        (videoCodecErrorOccurred && !DolbyVisionProfileDetector.isDolbyVisionDecoderName(failedDecoder))
+                    )
 
                 // Track consecutive BufferAndWait count at the same playback position (<= 1s delta).
                 if (lastBufferWaitPosMs >= 0L && abs(resumeAt - lastBufferWaitPosMs) > 1_000L) {
@@ -1507,9 +1527,18 @@ private fun CinemaPlayerRoot(
                 }
 
                 val isQuarkOrig = isQuarkProvider && curr != null && QuarkStreamSelector.isOriginalVariant(curr)
-                val transcodeCandidates = streamInfo?.all.orEmpty()
+                val isDecodeOrFormatError = kind == PlaybackErrorKind.UNSUPPORTED_FORMAT ||
+                    kind == PlaybackErrorKind.DECODE ||
+                    kind == PlaybackErrorKind.CONTAINER_PARSE
+                val decodeTranscodeCandidate = pickDecodeTranscodeFallback(streamInfo?.all.orEmpty())
+                val networkTranscodeCandidate = streamInfo?.all.orEmpty()
                     .filter { it.url !in triedFallbackUrls }
                     .let { list -> QuarkStreamSelector.pickTranscodeFallback(list, store.prefs.preferredResolution) }
+                val effectiveTranscodeCandidate = if (isDecodeOrFormatError) {
+                    decodeTranscodeCandidate
+                } else {
+                    networkTranscodeCandidate
+                }
                 val aheadMs = (exoPlayer.bufferedPosition - exoPlayer.currentPosition).coerceAtLeast(0L)
                 val pullMeasurable = isMeasurableHttpPullSource()
                 val pullBps = if (pullMeasurable) {
@@ -1533,7 +1562,7 @@ private fun CinemaPlayerRoot(
                         originalDirectRetryCount = originalDirectRetryCount,
                         decodeRetryCount = decodeRetryCount,
                         containerRebuildRetried = containerRebuildRetried,
-                        hasTranscodeFallback = transcodeCandidates != null,
+                        hasTranscodeFallback = effectiveTranscodeCandidate != null,
                         streamListForceRefreshed = streamListForceRefreshedOnError || (!isQuarkProvider && !isEmby),
                         bufferedAheadMs = aheadMs,
                         pullBps = pullBps,
@@ -1547,10 +1576,11 @@ private fun CinemaPlayerRoot(
                         formatSupport = formatSupport,
                         allowStarvationBufferWait = allowStarvation,
                         consecutiveBufferWaitCount = consecutiveBufferWaitCount,
-                        canTrySoftwareFallback = canTrySw,
-                        softwareFallbackAttempted = softwareFallbackAttempted,
                         failedDecoderName = failedDecoder,
-                        formatSpecSummary = formatSpec
+                        formatSpecSummary = formatSpec,
+                        fallbackStage = fallbackStage,
+                        dolbyVisionProfile = detectedDvProfile,
+                        failedOnHevcFallbackForDv = failedOnHevcForDv
                     )
                 )
 
@@ -1626,21 +1656,25 @@ private fun CinemaPlayerRoot(
                 }
 
                 when (decision) {
-                    is ErrorDecision.FallbackToSoftwareDecoder -> {
+                    is ErrorDecision.FallbackToHdr10BaseLayer -> {
                         buffering = true
-                        softwareFallbackAttempted = true
-                        if (decision.failedDecoderName.isNotBlank()) {
-                            excludedVideoDecodersRef.set(excludedVideoDecodersRef.get() + decision.failedDecoderName)
-                        } else {
-                            forceSoftwareOnlyVideoRef.set(true)
-                        }
-                        subStatusToast = "设备硬解不支持此规格，正在切换软解…"
+                        hdr10FallbackActiveRef.set(true)
+                        fallbackStage = PlaybackFallbackStage.HDR10_BASE_LAYER
+                        decodeRetryCount = 0
+                        bufferWaitRetryAttempt = 0
+                        consecutiveBufferWaitCount = 0
+                        lastBufferWaitPosMs = -1L
+                        fallbackStatusNote = "第 2 级：HDR10 基础层（HEVC + RPU 过滤）"
+                        showFallbackToastOnce(
+                            PlaybackFallbackStage.HDR10_BASE_LAYER,
+                            "杜比视界不兼容，已降级 HDR10 播放"
+                        )
                         val gen = ++loadGeneration
                         scope.launch {
                             delay(decision.delayMs)
                             if (gen != loadGeneration || curr == null) return@launch
-                            // Stop & re-prepare so MediaCodecVideoRenderer releases the rejected HW codec
-                            // and re-queries excludingCodecSelector for a software decoder.
+                            // Stop & re-prepare so DolbyVisionFallbackVideoRenderer rewrites DV Profile 8/7
+                            // to plain HEVC and strips RPU NALs while preserving playback position.
                             exoPlayer.stop()
                             exoPlayer.prepare()
                             if (resumeAt > 1000L) exoPlayer.seekTo(resumeAt)
@@ -1737,14 +1771,37 @@ private fun CinemaPlayerRoot(
 
                     is ErrorDecision.DegradeToTranscode -> {
                         if (curr != null) triedFallbackUrls.add(curr.url)
-                        val fb = transcodeCandidates
+                        val fb = if (decision.fromDecodeFailure) {
+                            decodeTranscodeCandidate
+                        } else {
+                            networkTranscodeCandidate
+                        }
                         if (fb != null) {
-                            val toastMsg = if (isQuarkOrig) {
-                                "原画直链不可用，已降级为转码流（${fb.label}）"
+                            if (decision.fromDecodeFailure) {
+                                hdr10FallbackActiveRef.set(false)
+                                fallbackStage = PlaybackFallbackStage.TRANSCODE
+                                decodeRetryCount = 0
+                                bufferWaitRetryAttempt = 0
+                                consecutiveBufferWaitCount = 0
+                                lastBufferWaitPosMs = -1L
+                                fallbackStatusNote = "第 3 级：转码流（${fb.label}）"
+                                val baseMsg = decision.toastMessage.ifBlank { "硬件解码不兼容，已降级转码播放" }
+                                val toastMsg = "$baseMsg（${fb.label}）"
+                                val shouldToast = lastFallbackToastStage != PlaybackFallbackStage.TRANSCODE
+                                if (shouldToast) lastFallbackToastStage = PlaybackFallbackStage.TRANSCODE
+                                switchToVariantInPlace(
+                                    target = fb,
+                                    toast = if (shouldToast) toastMsg else "",
+                                    markDegraded = isQuarkOrig
+                                )
                             } else {
-                                "播放链接不可用，已切换备用流"
+                                val toastMsg = if (isQuarkOrig) {
+                                    "原画直链不可用，已降级为转码流（${fb.label}）"
+                                } else {
+                                    "播放链接不可用，已切换备用流"
+                                }
+                                switchToVariantInPlace(fb, toastMsg, markDegraded = isQuarkOrig)
                             }
-                            switchToVariantInPlace(fb, toastMsg, markDegraded = isQuarkOrig)
                         }
                     }
 
@@ -1758,6 +1815,41 @@ private fun CinemaPlayerRoot(
                                 fetchStreamForCurrent(store.prefs.preferredResolution, forceRefresh = true)
                             }.getOrNull()
                             if (gen != loadGeneration) return@launch
+                            if (decision.fromDecodeFailure) {
+                                if (fresh != null) streamInfo = fresh
+                                val fb = pickDecodeTranscodeFallback(fresh?.all ?: streamInfo?.all.orEmpty())
+                                if (fb != null && fb.url != curr?.url) {
+                                    if (curr != null) triedFallbackUrls.add(curr.url)
+                                    hdr10FallbackActiveRef.set(false)
+                                    fallbackStage = PlaybackFallbackStage.TRANSCODE
+                                    decodeRetryCount = 0
+                                    bufferWaitRetryAttempt = 0
+                                    consecutiveBufferWaitCount = 0
+                                    lastBufferWaitPosMs = -1L
+                                    fallbackStatusNote = "第 3 级：转码流（${fb.label}）"
+                                    val toastMsg = "硬件解码不兼容，已降级转码播放（${fb.label}）"
+                                    val shouldToast = lastFallbackToastStage != PlaybackFallbackStage.TRANSCODE
+                                    if (shouldToast) lastFallbackToastStage = PlaybackFallbackStage.TRANSCODE
+                                    switchToVariantInPlace(
+                                        target = fb,
+                                        toast = if (shouldToast) toastMsg else "",
+                                        markDegraded = isQuarkOrig
+                                    )
+                                } else {
+                                    // 解码降级刷新后仍无转码流：直接弹第 4 级诊断面板，不进入无限缓冲
+                                    closeOverlaysForError()
+                                    fallbackStage = PlaybackFallbackStage.DIAGNOSTIC_PANEL
+                                    val stageLabel = decision.stuckStageHint.ifBlank { "第 1 级（硬解失败）" }
+                                    val detail = formatSpec.ifBlank { reasonSummary }
+                                    panelTitle = "解码失败"
+                                    panelMessage = "卡在$stageLabel（$detail），无可用转码流"
+                                    panelPrimaryLabel = "重试原画"
+                                    panelShowTranscodeBtn = false
+                                    panelIsDecodeFailure = true
+                                    panelResumePosMs = resumeAt
+                                }
+                                return@launch
+                            }
                             if (fresh != null) {
                                 streamInfo = fresh
                                 val fb = if (isQuarkOrig) {
@@ -1839,6 +1931,7 @@ private fun CinemaPlayerRoot(
 
                     is ErrorDecision.ShowDecodeFailurePanel -> {
                         closeOverlaysForError()
+                        fallbackStage = PlaybackFallbackStage.DIAGNOSTIC_PANEL
                         panelTitle = decision.title
                         panelMessage = decision.message
                         panelPrimaryLabel = if (decision.allowSwitchTranscode) "重试" else "重试原画"
@@ -1854,21 +1947,18 @@ private fun CinemaPlayerRoot(
                                 }.getOrNull()
                                 if (gen != loadGeneration || panelTitle.isBlank()) return@launch
                                 if (fresh != null) streamInfo = fresh
-                                val fb = QuarkStreamSelector.pickTranscodeFallback(
-                                    variants = (fresh?.all ?: streamInfo?.all.orEmpty()),
-                                    preferredResolution = store.prefs.preferredResolution
-                                )
+                                val fb = pickDecodeTranscodeFallback(fresh?.all ?: streamInfo?.all.orEmpty())
                                 if (fb != null) {
                                     panelShowTranscodeBtn = true
                                     panelPrimaryLabel = "重试"
                                     if (!panelMessage.contains("切换转码")) {
-                                        panelMessage = "${panelMessage.trimEnd('。')}，可切换转码流播放"
+                                        panelMessage = "${panelMessage.trimEnd('。')}，可点击「切换转码播放」手动切换"
                                     }
                                 } else {
                                     panelShowTranscodeBtn = false
                                     panelPrimaryLabel = "重试原画"
-                                    if (!panelMessage.contains("设备硬解不支持此规格")) {
-                                        panelMessage = "解码失败，无可用转码流"
+                                    if (!panelMessage.contains("无可用转码流")) {
+                                        panelMessage = "${panelMessage.trimEnd('。')}，无可用转码流"
                                     }
                                 }
                             }
@@ -1977,11 +2067,9 @@ private fun CinemaPlayerRoot(
         sessionErrorRecords = emptyList()
         videoCodecErrorOccurred = false
         videoDecoderInitCount = 0
-        softwareFallbackNote = null
         mediaInfoOpenedFromError = false
-        excludedVideoDecodersRef.set(emptySet())
-        forceSoftwareOnlyVideoRef.set(false)
-        softwareFallbackAttempted = false
+        advancedInfoExpanded = false
+        resetFallbackLadderState()
         consecutiveBufferWaitCount = 0
         lastBufferWaitPosMs = -1L
         clearNonFatalPanel()
@@ -2271,8 +2359,8 @@ private fun CinemaPlayerRoot(
             return backKeyConsumed
         }
 
-        // 3.6 媒体信息面板：面板内无可聚焦子项，UP/DOWN 在这里接管为面板滚动，
-        // 否则字幕/文件/解码等下半部分分组在遥控器上完全够不到
+        // 3.6 媒体信息面板：焦点驻留在「高级信息」开关行（纯白唯一焦点）；
+        // UP/DOWN 接管为面板滚动，LEFT/RIGHT 消费掉避免焦点逃出侧栏，确认键放行给开关行切换展开/收起
         if (activeDrawer == DrawerType.MORE && mediaInfoOpen) {
             if (event.key == Key.DirectionUp || event.key == Key.DirectionDown) {
                 if (down) {
@@ -2284,6 +2372,10 @@ private fun CinemaPlayerRoot(
                 }
                 return true
             }
+            if (event.key == Key.DirectionLeft || event.key == Key.DirectionRight) {
+                return true
+            }
+            return false
         }
 
         if (activeDrawer != DrawerType.NONE) return false // 抽屉内交给控件
@@ -2386,6 +2478,8 @@ private fun CinemaPlayerRoot(
             delay(1_000L)
             if (!rootHasFocus && !isInPip) {
                 val restored = when {
+                    activeDrawer == DrawerType.MORE && mediaInfoOpen ->
+                        runCatching { advancedInfoToggleFocus.requestFocus() }.isSuccess
                     activeDrawer != DrawerType.NONE -> runCatching { drawerFirstFocus.requestFocus() }.isSuccess
                     controlsVisible -> runCatching { scrubberFocus.requestFocus() }.isSuccess
                     else -> false
@@ -2395,18 +2489,120 @@ private fun CinemaPlayerRoot(
         }
     }
 
-    /** 3.6 媒体信息三级面板：分组结构化数据。原则：数据必须真实，拿不到的字段宁可不显示；
-     *  源 API 码率不可信（出现过 1kbps 垃圾值）——优先用播放器实际解码信息，其次用 大小÷时长 估算并标「约」。 */
-    fun buildMediaInfoGroups(): List<MediaInfoGroup> {
+    /** 3.6 媒体信息三级面板：默认只显示用户看得懂的核心项，诊断字段统一收进「高级信息」。
+     *  原则：数据不变，只改展示分层；缺失字段隐藏不编造。 */
+    fun buildMediaInfoData(): PlayerMediaInfoData {
         val vf = runCatching { exoPlayer.videoFormat }.getOrNull()
         val file = currentFile
         val durMs = runCatching { exoPlayer.duration }.getOrNull()?.takeIf { it > 0L } ?: durationMs
         val audioFormats = embeddedAudioTracks.mapNotNull { opt ->
             runCatching { opt.group.getTrackFormat(opt.trackIndex) }.getOrNull()
         }
-        val groups = ArrayList<MediaInfoGroup>()
 
-        // —— 视频 ——
+        // —— 默认态（普通用户看得懂的 5 项，缺项隐藏）——
+        val basicRows = ArrayList<Pair<String, String>>()
+
+        // 1. 清晰度档位
+        run {
+            val resTier = vf?.let { f ->
+                val maxSide = maxOf(f.width, f.height)
+                when {
+                    maxSide >= 3800 || f.height >= 2000 -> "4K"
+                    maxSide >= 2500 || f.height >= 1400 -> "2K"
+                    maxSide >= 1900 || f.height >= 1000 -> "1080P"
+                    maxSide >= 1200 || f.height >= 700 -> "720P"
+                    f.width > 0 && f.height > 0 -> "${f.width}×${f.height}"
+                    else -> null
+                }
+            }
+            val variantLbl = activeVariant?.label?.trim()?.takeIf { it.isNotBlank() }
+            val qualityText = when {
+                variantLbl != null && resTier != null &&
+                    !variantLbl.contains(resTier, ignoreCase = true) -> "$variantLbl · $resTier"
+                variantLbl != null -> variantLbl
+                resTier != null -> resTier
+                else -> null
+            }
+            qualityText?.let { basicRows.add("清晰度" to it) }
+        }
+
+        // 2. 动态范围（DV / HDR10 / HLG / SDR）
+        run {
+            val dynamicRange = when {
+                fallbackStage == PlaybackFallbackStage.HDR10_BASE_LAYER -> "HDR10（已降级）"
+                else -> parseBasicDynamicRangeLabel(
+                    codecs = vf?.codecs ?: lastSourceVideoCodecs,
+                    sampleMimeType = vf?.sampleMimeType ?: lastSourceVideoMime,
+                    colorTransfer = vf?.colorInfo?.colorTransfer
+                )
+            }
+            dynamicRange?.let { basicRows.add("动态范围" to it) }
+        }
+
+        // 3. 音轨（当前生效音轨的 编码 + 声道）
+        run {
+            val activeAudioOpt = embeddedAudioTracks.firstOrNull { it.id == activeAudioId }
+                ?: embeddedAudioTracks.firstOrNull()
+            val activeAudioFmt = activeAudioOpt?.let { opt ->
+                runCatching { opt.group.getTrackFormat(opt.trackIndex) }.getOrNull()
+            }
+            activeAudioFmt?.let { af ->
+                val codec = af.codecs?.takeIf { it.isNotBlank() }?.let { parseAudioCodecLabel(it) }
+                    ?: AudioTrackLabelHelper.parseCodecLabel(af.codecs, af.sampleMimeType)
+                val ch = af.channelCount.takeIf { it > 0 }?.let { parseChannelLabel(it) }
+                val summary = listOfNotNull(codec, ch).joinToString(" · ")
+                if (summary.isNotBlank()) basicRows.add("音轨" to summary)
+            }
+        }
+
+        // 4. 字幕（当前字幕状态/语言）
+        run {
+            val subSummary = when {
+                activeSubId == "off" -> {
+                    if (embeddedSubTracks.isNotEmpty() || externalCues.isNotEmpty()) "已关闭" else null
+                }
+                activeSubId.startsWith("assrt:") -> "在线字幕 · 射手网"
+                activeSubId.startsWith("local:") || externalCues.isNotEmpty() -> "本地外挂字幕"
+                activeSubId.startsWith("emb_") -> {
+                    val opt = embeddedSubTracks.firstOrNull { it.id == activeSubId }
+                    val tf = opt?.let { runCatching { it.group.getTrackFormat(it.trackIndex) }.getOrNull() }
+                    val lang = tf?.let { subtitleLanguageLabel(it.language, it.label) }
+                    val fmt = tf?.let { parseSubtitleFormatLabel(it.sampleMimeType) }
+                    listOfNotNull(lang, fmt).joinToString(" · ")
+                        .ifBlank { opt?.label?.takeIf { it.isNotBlank() } }
+                }
+                embeddedSubTracks.isNotEmpty() -> "内封 ${embeddedSubTracks.size} 条"
+                else -> null
+            }
+            subSummary?.let { basicRows.add("字幕" to it) }
+        }
+
+        // 5. 当前码率（复用原有真实码率口径，无有效值隐藏）
+        val totalBps = if (file != null && file.size > 0L && durMs > 0L)
+            (file.size * 8L * 1000L / durMs) else 0L
+        val isTranscode = activeVariant?.isTranscode == true
+        val nominalBps: Long? = activeVariant?.bitrate?.takeIf { it >= 100_000L }
+            ?: vf?.bitrate?.toLong()?.takeIf { it >= 100_000L }
+        val effectiveBps: Long? = when {
+            !isTranscode && totalBps > 0L -> totalBps
+            nominalBps != null -> nominalBps
+            totalBps > 0L -> totalBps
+            else -> null
+        }
+        val bitrateSourceNote: String? = when {
+            !isTranscode && totalBps > 0L -> "原片平均 · 文件大小÷时长"
+            nominalBps != null -> if (isTranscode) "转码档位 · 轨道标称" else "轨道标称"
+            totalBps > 0L -> "原片平均 · 文件大小÷时长"
+            else -> null
+        }
+        effectiveBps?.let { bps ->
+            basicRows.add("当前码率" to RollingRateMeter.formatBpsAsMbps(bps))
+        }
+
+        // —— 高级信息（折叠收起：所有诊断、编码器、拉流、缓冲、错误码字段）——
+        val advancedGroups = ArrayList<MediaInfoGroup>()
+
+        // 视频技术详情
         vf?.let { f ->
             val rows = ArrayList<Pair<String, String>>()
             if (f.width > 0 && f.height > 0) rows.add("分辨率" to "${f.width}×${f.height}")
@@ -2417,33 +2613,20 @@ private fun CinemaPlayerRoot(
                 else "%.3f".format(it).trimEnd('0').trimEnd('.') + " fps"
                 rows.add("帧率" to txt)
             }
-            f.codecs?.takeIf { c -> c.isNotBlank() }?.let { c ->
-                parseVideoCodecLabel(c)?.let { rows.add("编码" to it) }
+            (f.codecs?.takeIf { it.isNotBlank() } ?: lastSourceVideoCodecs)?.let { c ->
+                parseVideoCodecLabel(c)?.let { rows.add("视频编码" to it) }
                 parseBitDepth(c)?.let { rows.add("色深" to it) }
             }
-            parseHdrLabel(f.codecs, f.colorInfo?.colorTransfer)?.let { rows.add("HDR" to it) }
+            parseHdrLabel(
+                codecs = if (fallbackStage == PlaybackFallbackStage.HDR10_BASE_LAYER) null else (f.codecs ?: lastSourceVideoCodecs),
+                colorTransfer = f.colorInfo?.colorTransfer
+            )?.let { rows.add("动态范围详情" to it) }
             f.colorInfo?.colorSpace?.let { cs -> parseColorSpace(cs)?.let { rows.add("色彩空间" to it) } }
-            // 视频码率：保留并明确为「平均码率」，与实时拉流速率同单位 Mbps 可直接对比
-            val totalBps = if (file != null && file.size > 0L && durMs > 0L)
-                (file.size * 8L * 1000L / durMs) else 0L
-            val isTranscode = activeVariant?.isTranscode == true
-            val nominalBps: Long? = activeVariant?.bitrate?.takeIf { it >= 100_000L }
-                ?: f.bitrate.toLong().takeIf { it >= 100_000L }
-            when {
-                !isTranscode && totalBps > 0L ->
-                    rows.add("平均码率" to "${RollingRateMeter.formatBpsAsMbps(totalBps)}\n原片平均 · 文件大小÷时长")
-                nominalBps != null ->
-                    rows.add(
-                        "平均码率" to "${RollingRateMeter.formatBpsAsMbps(nominalBps)}\n" +
-                            if (isTranscode) "转码档位 · 轨道标称" else "轨道标称"
-                    )
-                totalBps > 0L ->
-                    rows.add("平均码率" to "${RollingRateMeter.formatBpsAsMbps(totalBps)}\n原片平均 · 文件大小÷时长")
-            }
-            if (rows.isNotEmpty()) groups.add(MediaInfoGroup("视频", rows))
+            bitrateSourceNote?.let { rows.add("码率口径" to it) }
+            if (rows.isNotEmpty()) advancedGroups.add(MediaInfoGroup("视频详情", rows))
         }
 
-        // —— 实时状态（每秒刷新；仅可计量 HTTP 来源显示拉流速率，SMB/本地整行隐藏）——
+        // 实时状态（每秒刷新；仅可计量 HTTP 来源显示拉流速率，SMB/本地整行隐藏）
         run {
             val rows = ArrayList<Pair<String, String>>()
             currentPullSpeedMbpsOrNull()?.let { mbps ->
@@ -2452,10 +2635,19 @@ private fun CinemaPlayerRoot(
             val aheadMs = (exoPlayer.bufferedPosition - exoPlayer.currentPosition).coerceAtLeast(0L)
             rows.add("前方缓冲" to String.format(Locale.US, "%.1f s", aheadMs / 1000.0))
             rows.add("硬解丢帧（本次）" to "$droppedVideoFrames 帧")
-            groups.add(MediaInfoGroup("实时状态", rows))
+            advancedGroups.add(MediaInfoGroup("实时状态", rows))
         }
 
-        // —— 音频（有几条音轨列几条）——
+        // 解码与降级状态
+        run {
+            val rows = ArrayList<Pair<String, String>>()
+            videoDecoderName?.let { rows.add("视频解码器" to "${decodeKind(it)} · $it") }
+            audioDecoderName?.let { rows.add("音频解码器" to "${decodeKind(it)} · $it") }
+            fallbackStatusNote?.let { rows.add("降级档位" to it) }
+            if (rows.isNotEmpty()) advancedGroups.add(MediaInfoGroup("解码与降级", rows))
+        }
+
+        // 音轨明细（多音轨全部信息）
         if (audioFormats.isNotEmpty()) {
             val rows = audioFormats.mapIndexed { i, af ->
                 val bits = ArrayList<String>()
@@ -2467,10 +2659,10 @@ private fun CinemaPlayerRoot(
                 AudioTrackLabelHelper.parseLanguageLabel(af.language)?.let { bits.add(it) }
                 "音轨 ${i + 1}" to if (bits.isEmpty()) "未识别" else bits.joinToString(" · ")
             }
-            groups.add(MediaInfoGroup("音频", rows))
+            advancedGroups.add(MediaInfoGroup("音轨明细", rows))
         }
 
-        // —— 字幕（内封汇总：条数 + 语言 + 格式，不逐条堆 20 行）——
+        // 字幕明细
         run {
             val rows = ArrayList<Pair<String, String>>()
             if (embeddedSubTracks.isNotEmpty()) {
@@ -2491,10 +2683,10 @@ private fun CinemaPlayerRoot(
             }
             if (externalCues.isNotEmpty()) rows.add("外挂字幕" to "本地文件已加载")
             if (activeSubId.startsWith("assrt:")) rows.add("在线字幕" to "射手网 · 已启用")
-            if (rows.isNotEmpty()) groups.add(MediaInfoGroup("字幕", rows))
+            if (rows.isNotEmpty()) advancedGroups.add(MediaInfoGroup("字幕明细", rows))
         }
 
-        // —— 文件与播放源 ——
+        // 文件与播放源
         run {
             val rows = ArrayList<Pair<String, String>>()
             activeVariant?.let { v ->
@@ -2516,26 +2708,22 @@ private fun CinemaPlayerRoot(
                 if (f.size > 0L) rows.add("大小" to formatFileSize(f.size))
                 if (durMs > 0L) rows.add("时长" to formatDurationMs(durMs))
             }
-            if (rows.isNotEmpty()) groups.add(MediaInfoGroup("文件", rows))
+            if (rows.isNotEmpty()) advancedGroups.add(MediaInfoGroup("文件与源", rows))
         }
 
-        // —— 解码 ——
-        run {
-            val rows = ArrayList<Pair<String, String>>()
-            videoDecoderName?.let { rows.add("视频解码" to "${decodeKind(it)} · ${it}") }
-            audioDecoderName?.let { rows.add("音频解码" to "${decodeKind(it)} · ${it}") }
-            if (rows.isNotEmpty()) groups.add(MediaInfoGroup("解码", rows))
-        }
-
-        // —— 诊断记录（仅发生过错误或解码回退软解时显示；黑屏报错或错误面板下可随时打开查看）——
+        // 诊断记录（仅发生过错误或降级时显示；从错误面板进入时高级信息会自动展开）
         run {
             val diagRows = PlaybackDiagnosticLog.formatMediaInfoRows(
                 records = sessionErrorRecords,
-                softwareFallbackNote = softwareFallbackNote
+                softwareFallbackNote = fallbackStatusNote
             )
-            if (diagRows.isNotEmpty()) groups.add(MediaInfoGroup("诊断记录", diagRows))
+            if (diagRows.isNotEmpty()) advancedGroups.add(MediaInfoGroup("诊断记录", diagRows))
         }
-        return groups
+
+        return PlayerMediaInfoData(
+            basicRows = basicRows,
+            advancedGroups = advancedGroups
+        )
     }
 
     // 错误框首次出现时收起既有抽屉避免两层重叠；用户随后主动点「诊断信息」打开媒体信息面板时不再强关
@@ -2547,10 +2735,11 @@ private fun CinemaPlayerRoot(
     }
 
     // 3.6 三级菜单：从媒体信息面板退回「更多」面板时，焦点回到「媒体信息 ›」入口行；
-    // 若是从错误面板直接打开，退回时重新聚焦错误面板主按钮；
-    // 第二轮动态指标：仅在面板打开期间每 1 秒刷新一次，关闭即停定时器，不抢焦点。
+    // 若是从错误面板直接打开，默认自动展开「高级信息」，退回时重新聚焦错误面板主按钮；
+    // 打开面板时把唯一纯白焦点落到「高级信息」展开/收起按钮上，不丢焦点。
     LaunchedEffect(mediaInfoOpen) {
         if (mediaInfoWasOpen && !mediaInfoOpen) {
+            advancedInfoExpanded = false
             delay(120L)
             if (panelVisible) {
                 runCatching { panelPrimaryFocus.requestFocus() }
@@ -2560,11 +2749,23 @@ private fun CinemaPlayerRoot(
         }
         mediaInfoWasOpen = mediaInfoOpen
         if (mediaInfoOpen) {
+            advancedInfoExpanded = mediaInfoOpenedFromError
             mediaInfoScrollState.scrollTo(0)
+            delay(90L)
+            runCatching { advancedInfoToggleFocus.requestFocus() }
             while (true) {
                 delay(1000L)
                 mediaInfoTick++
             }
+        }
+    }
+
+    LaunchedEffect(advancedInfoExpanded) {
+        if (mediaInfoOpen) {
+            if (!advancedInfoExpanded) {
+                mediaInfoScrollState.animateScrollTo(0)
+            }
+            runCatching { advancedInfoToggleFocus.requestFocus() }
         }
     }
 
@@ -3049,9 +3250,10 @@ private fun CinemaPlayerRoot(
             bufferWaitRetryAttempt = 0
             consecutiveBufferWaitCount = 0
             lastBufferWaitPosMs = -1L
-            excludedVideoDecodersRef.set(emptySet())
-            forceSoftwareOnlyVideoRef.set(false)
-            softwareFallbackAttempted = false
+            resetFallbackLadderState()
+            if (targetVariant.isTranscode) {
+                fallbackStage = PlaybackFallbackStage.TRANSCODE
+            }
             containerRebuildRetried = false
             streamListForceRefreshedOnError = false
             clearNonFatalPanel()
@@ -3423,9 +3625,7 @@ private fun CinemaPlayerRoot(
                                 val resume = panelResumePosMs
                                 val curr = activeVariant
                                 clearNonFatalPanel()
-                                excludedVideoDecodersRef.set(emptySet())
-                                forceSoftwareOnlyVideoRef.set(false)
-                                softwareFallbackAttempted = false
+                                resetFallbackLadderState()
                                 consecutiveBufferWaitCount = 0
                                 lastBufferWaitPosMs = -1L
                                 decodeRetryCount = 0
@@ -3445,13 +3645,14 @@ private fun CinemaPlayerRoot(
                         )
                         if (panelShowTranscodeBtn) {
                             PlayerActionPill(
-                                label = "切换转码",
+                                label = "切换转码播放",
                                 emphasized = false,
                                 onClick = {
-                                    val fb = QuarkStreamSelector.pickTranscodeFallback(
-                                        variants = streamInfo?.all.orEmpty(),
-                                        preferredResolution = store.prefs.preferredResolution
-                                    )
+                                    val fb = pickDecodeTranscodeFallback(streamInfo?.all.orEmpty())
+                                        ?: QuarkStreamSelector.pickTranscodeFallback(
+                                            variants = streamInfo?.all.orEmpty(),
+                                            preferredResolution = store.prefs.preferredResolution
+                                        )
                                     clearNonFatalPanel()
                                     if (fb != null) {
                                         switchResolution(fb)
@@ -3618,40 +3819,21 @@ private fun CinemaPlayerRoot(
             }
         } else if (!isInPip && (resumeBannerText.isNotBlank() || subStatusToast.isNotBlank())) {
             val isResume = resumeBannerText.isNotBlank()
-            Box(
+            PlayerStatusToastPill(
+                text = if (isResume) resumeBannerText else subStatusToast,
+                actionLabel = if (isResume) "从头播放" else null,
+                onActionClick = if (isResume) {
+                    {
+                        exoPlayer.seekTo(0L)
+                        positionMs = 0L
+                        resumeBannerText = ""
+                    }
+                } else null,
                 modifier = Modifier
                     .align(Alignment.BottomStart)
                     .displayCutoutPadding()
                     .padding(start = 24.dp, bottom = if (controlsVisible) 98.dp else 28.dp)
-                    .clip(RoundedCornerShape(50))
-                    .background(Color(0xEB18181C))
-                    .border(1.dp, Color.White.copy(alpha = 0.14f), RoundedCornerShape(50))
-            ) {
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    modifier = Modifier.padding(horizontal = 16.dp, vertical = 9.dp)
-                ) {
-                    Text(
-                        text = if (isResume) resumeBannerText else subStatusToast,
-                        color = Color(0xFFF2F2F7),
-                        style = MaterialTheme.typography.labelLarge
-                    )
-                    if (isResume) {
-                        Spacer(Modifier.width(10.dp))
-                        Text(
-                            text = "从头播放",
-                            color = Color.White,
-                            fontWeight = FontWeight.Bold,
-                            style = MaterialTheme.typography.labelLarge,
-                            modifier = Modifier.clickable {
-                                exoPlayer.seekTo(0L)
-                                positionMs = 0L
-                                resumeBannerText = ""
-                            }
-                        )
-                    }
-                }
-            }
+            )
         }
 
         // 7. Auto Next-Episode Countdown Banner
@@ -4614,57 +4796,204 @@ private fun CinemaPlayerRoot(
             }
         }
 
-        // 3.6 三级菜单：媒体信息右侧全高侧栏（方案 B 统一材质，BACK 先退回「更多」）
+        // 3.6 三级菜单：媒体信息右侧全高侧栏（默认只展示 5 项易懂信息，诊断字段折叠收进「高级信息」）
         AnimatedVisibility(
             visible = !isInPip && activeDrawer == DrawerType.MORE && mediaInfoOpen,
             enter = fadeIn() + slideInHorizontally { it },
             exit = fadeOut() + slideOutHorizontally { it },
             modifier = Modifier.align(Alignment.CenterEnd)
         ) {
-            val infoGroups = remember(mediaInfoOpen, currentFid, mediaInfoTick, sessionErrorRecords, softwareFallbackNote) {
-                if (mediaInfoOpen) buildMediaInfoGroups() else emptyList()
+            val mediaInfoData = remember(
+                mediaInfoOpen,
+                currentFid,
+                mediaInfoTick,
+                sessionErrorRecords,
+                fallbackStatusNote,
+                fallbackStage,
+                activeSubId,
+                activeAudioId
+            ) {
+                if (mediaInfoOpen) buildMediaInfoData() else PlayerMediaInfoData(emptyList(), emptyList())
             }
             PlayerSideDrawer(
                 width = (config.screenWidthDp * 0.35f).dp
             ) {
-            Column(
-                modifier = Modifier
-                    .fillMaxSize()
-                    .padding(horizontal = 22.dp, vertical = 20.dp)
-                    .verticalScroll(mediaInfoScrollState)
-            ) {
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    modifier = Modifier.clickable {
+                PlayerMediaInfoDrawerContent(
+                    data = mediaInfoData,
+                    advancedExpanded = advancedInfoExpanded,
+                    onToggleAdvanced = { advancedInfoExpanded = !advancedInfoExpanded },
+                    backHint = if (mediaInfoOpenedFromError) "返回错误面板" else "返回上一级",
+                    onBackClick = {
                         mediaInfoOpen = false
                         if (mediaInfoOpenedFromError) {
                             mediaInfoOpenedFromError = false
                             activeDrawer = DrawerType.NONE
                         }
+                    },
+                    scrollState = mediaInfoScrollState,
+                    advancedToggleFocus = advancedInfoToggleFocus
+                )
+            }
+        }
+    }
+}
+
+@Composable
+internal fun PlayerStatusToastPill(
+    text: String,
+    actionLabel: String? = null,
+    onActionClick: (() -> Unit)? = null,
+    modifier: Modifier = Modifier
+) {
+    Box(
+        modifier = modifier
+            .clip(RoundedCornerShape(50))
+            .background(Color(0xEB18181C))
+            .border(1.dp, Color.White.copy(alpha = 0.14f), RoundedCornerShape(50))
+    ) {
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            modifier = Modifier.padding(horizontal = 16.dp, vertical = 9.dp)
+        ) {
+            Text(
+                text = text,
+                color = Color(0xFFF2F2F7),
+                style = MaterialTheme.typography.labelLarge
+            )
+            if (!actionLabel.isNullOrBlank() && onActionClick != null) {
+                Spacer(Modifier.width(10.dp))
+                Text(
+                    text = actionLabel,
+                    color = Color.White,
+                    fontWeight = FontWeight.Bold,
+                    style = MaterialTheme.typography.labelLarge,
+                    modifier = Modifier.clickable(onClick = onActionClick)
+                )
+            }
+        }
+    }
+}
+
+@Composable
+internal fun PlayerMediaInfoDrawerContent(
+    data: PlayerMediaInfoData,
+    advancedExpanded: Boolean,
+    onToggleAdvanced: () -> Unit,
+    backHint: String,
+    onBackClick: () -> Unit,
+    scrollState: androidx.compose.foundation.ScrollState,
+    advancedToggleFocus: FocusRequester
+) {
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .padding(horizontal = 22.dp, vertical = 20.dp)
+            .verticalScroll(scrollState)
+    ) {
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            modifier = Modifier.clickable(onClick = onBackClick)
+        ) {
+            Text(
+                "‹ 媒体信息",
+                color = Color(0xFFF2F2F7),
+                fontWeight = FontWeight.Bold,
+                fontSize = 18.sp,
+                modifier = Modifier.weight(1f)
+            )
+            Text(
+                backHint,
+                color = Color.White.copy(alpha = 0.50f),
+                fontSize = 11.sp
+            )
+        }
+        Spacer(Modifier.height(14.dp))
+        if (data.basicRows.isEmpty() && data.advancedGroups.isEmpty()) {
+            Text(
+                "暂无媒体信息",
+                color = Color.White.copy(alpha = 0.55f),
+                fontSize = 12.sp
+            )
+        }
+        data.basicRows.forEach { (label, value) ->
+            Row(
+                verticalAlignment = Alignment.Top,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(vertical = 6.dp)
+            ) {
+                Text(
+                    label,
+                    color = Color.White.copy(alpha = 0.62f),
+                    fontSize = 13.sp,
+                    maxLines = 1,
+                    modifier = Modifier.width(88.dp)
+                )
+                Text(
+                    value,
+                    color = Color(0xFFF2F2F7),
+                    fontSize = 13.sp,
+                    fontWeight = FontWeight.Medium,
+                    textAlign = TextAlign.End,
+                    modifier = Modifier.weight(1f)
+                )
+            }
+        }
+
+        if (data.advancedGroups.isNotEmpty()) {
+            Spacer(Modifier.height(16.dp))
+            val toggleInteraction = remember { MutableInteractionSource() }
+            val toggleFocused by toggleInteraction.collectIsFocusedAsState()
+            val toggleShape = RoundedCornerShape(12.dp)
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(toggleShape)
+                    .background(
+                        if (toggleFocused) Color.White else Color.White.copy(alpha = 0.08f)
+                    )
+                    .border(
+                        width = if (toggleFocused) 1.5.dp else 1.dp,
+                        color = if (toggleFocused) Color.White else Color.White.copy(alpha = 0.14f),
+                        shape = toggleShape
+                    )
+                    .focusRequester(advancedToggleFocus)
+                    .focusable(interactionSource = toggleInteraction)
+                    .onPreviewKeyEvent { ev ->
+                        if (ev.key == Key.DirectionCenter || ev.key == Key.Enter || ev.key == Key.NumPadEnter) {
+                            if (ev.type == KeyEventType.KeyDown) {
+                                onToggleAdvanced()
+                            }
+                            true
+                        } else {
+                            false
+                        }
                     }
-                ) {
-                    Text(
-                        "‹ 媒体信息",
-                        color = Color(0xFFF2F2F7),
-                        fontWeight = FontWeight.Bold,
-                        fontSize = 18.sp,
-                        modifier = Modifier.weight(1f)
+                    .clickable(
+                        interactionSource = toggleInteraction,
+                        indication = null,
+                        onClick = onToggleAdvanced
                     )
-                    Text(
-                        if (mediaInfoOpenedFromError) "返回错误面板" else "返回上一级",
-                        color = Color.White.copy(alpha = 0.50f),
-                        fontSize = 11.sp
-                    )
-                }
-                Spacer(Modifier.height(10.dp))
-                if (infoGroups.isEmpty()) {
-                    Text(
-                        "暂无媒体信息",
-                        color = Color.White.copy(alpha = 0.55f),
-                        fontSize = 12.sp
-                    )
-                }
-                infoGroups.forEach { group ->
+                    .padding(horizontal = 14.dp, vertical = 10.dp)
+            ) {
+                Text(
+                    "高级信息",
+                    color = if (toggleFocused) Color(0xFF12151C) else Color(0xFFF2F2F7),
+                    fontSize = 13.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    modifier = Modifier.weight(1f)
+                )
+                Text(
+                    if (advancedExpanded) "收起 ▴" else "展开 ▾",
+                    color = if (toggleFocused) Color(0xFF12151C).copy(alpha = 0.78f) else Color.White.copy(alpha = 0.65f),
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.Medium
+                )
+            }
+
+            if (advancedExpanded) {
+                data.advancedGroups.forEach { group ->
                     Text(
                         group.title,
                         color = Color(0xFF8E8E93),
@@ -4698,6 +5027,140 @@ private fun CinemaPlayerRoot(
                         }
                     }
                 }
+            }
+        }
+    }
+}
+
+@Composable
+internal fun V77PlayerEvidenceShowcase(mode: String) {
+    val config = LocalConfiguration.current
+    val scope = rememberCoroutineScope()
+    val scrollState = rememberScrollState()
+    val toggleFocus = remember { FocusRequester() }
+    var advancedExpanded by remember(mode) { mutableStateOf(mode == "media_info_expanded") }
+
+    val sampleData = remember {
+        PlayerMediaInfoData(
+            basicRows = listOf(
+                "清晰度" to "4K 原画",
+                "动态范围" to "HDR10（已降级）",
+                "音轨" to "DD+ (E-AC-3) · 5.1",
+                "字幕" to "简体中文 · ASS",
+                "当前码率" to "26.4 Mbps"
+            ),
+            advancedGroups = listOf(
+                MediaInfoGroup(
+                    "视频详情",
+                    listOf(
+                        "分辨率" to "3840×2160",
+                        "帧率" to "23.976 fps",
+                        "视频编码" to "Dolby Vision Profile 8 (hev1.08.06)",
+                        "色深" to "10-bit",
+                        "色彩空间" to "BT.2020"
+                    )
+                ),
+                MediaInfoGroup(
+                    "实时状态",
+                    listOf(
+                        "拉流速率（近 5 秒）" to "48.2 Mbps",
+                        "前方缓冲" to "14.2 s",
+                        "硬解丢帧（本次）" to "0 帧"
+                    )
+                ),
+                MediaInfoGroup(
+                    "解码与降级",
+                    listOf(
+                        "视频解码器" to "硬解 · c2.amlogic.hevc.decoder",
+                        "音频解码器" to "软解 · ffmpeg",
+                        "降级档位" to "第 2 级：HDR10 基础层（HEVC + RPU 过滤）"
+                    )
+                ),
+                MediaInfoGroup(
+                    "诊断记录",
+                    listOf(
+                        "来源类型" to "夸克（代理）",
+                        "最新错误码" to "ERROR_CODE_DECODING_FORMAT_EXCEEDS_CAPABILITIES (4004)",
+                        "错误分类" to "UNSUPPORTED_FORMAT/NO_EXCEEDS_CAPABILITIES · 第2级HDR10降级(PROFILE_8)"
+                    )
+                )
+            )
+        )
+    }
+
+    LaunchedEffect(mode) {
+        if (mode != "fallback_toast") {
+            delay(120L)
+            runCatching { toggleFocus.requestFocus() }
+        }
+    }
+    LaunchedEffect(advancedExpanded) {
+        if (mode != "fallback_toast") {
+            if (!advancedExpanded) scrollState.animateScrollTo(0)
+            runCatching { toggleFocus.requestFocus() }
+        }
+    }
+
+    Box(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(
+                Brush.linearGradient(
+                    colors = listOf(Color(0xFF0A1424), Color(0xFF152538), Color(0xFF0B1018))
+                )
+            )
+            .onPreviewKeyEvent { ev ->
+                if (mode != "fallback_toast" && ev.type == KeyEventType.KeyDown &&
+                    (ev.key == Key.DirectionUp || ev.key == Key.DirectionDown)
+                ) {
+                    val delta = if (ev.key == Key.DirectionDown) 140 else -140
+                    val target = (scrollState.value + delta).coerceIn(0, scrollState.maxValue)
+                    scope.launch { scrollState.animateScrollTo(target) }
+                    true
+                } else {
+                    false
+                }
+            }
+    ) {
+        // Simulated cinema frame ambient glow + title watermark
+        Column(
+            modifier = Modifier
+                .align(Alignment.TopStart)
+                .padding(32.dp)
+        ) {
+            Text(
+                text = "峡湾",
+                color = Color.White.copy(alpha = 0.88f),
+                fontSize = 20.sp,
+                fontWeight = FontWeight.SemiBold
+            )
+            Spacer(Modifier.height(4.dp))
+            Text(
+                text = "4K · HDR10 基础层播放中",
+                color = Color.White.copy(alpha = 0.55f),
+                fontSize = 12.sp
+            )
+        }
+
+        if (mode == "fallback_toast") {
+            PlayerStatusToastPill(
+                text = "杜比视界不兼容，已降级 HDR10 播放",
+                modifier = Modifier
+                    .align(Alignment.BottomStart)
+                    .padding(start = 28.dp, bottom = 36.dp)
+            )
+        } else {
+            Box(modifier = Modifier.align(Alignment.CenterEnd)) {
+                PlayerSideDrawer(width = (config.screenWidthDp * 0.35f).dp) {
+                    PlayerMediaInfoDrawerContent(
+                        data = sampleData,
+                        advancedExpanded = advancedExpanded,
+                        onToggleAdvanced = { advancedExpanded = !advancedExpanded },
+                        backHint = "返回上一级",
+                        onBackClick = {},
+                        scrollState = scrollState,
+                        advancedToggleFocus = toggleFocus
+                    )
                 }
             }
         }
@@ -5604,7 +6067,13 @@ private fun pickBestSubtitleForFile(subs: List<SubtitleTrack>, file: MediaFile?)
 // ==================== 3.6 媒体信息解析辅助（真实数据优先，拿不到不显示） ====================
 
 /** 媒体信息分组：组名 + 标签-值行 */
-private data class MediaInfoGroup(val title: String, val rows: List<Pair<String, String>>)
+internal data class MediaInfoGroup(val title: String, val rows: List<Pair<String, String>>)
+
+/** 播放页媒体信息分层数据：默认核心行 + 折叠高级分组 */
+internal data class PlayerMediaInfoData(
+    val basicRows: List<Pair<String, String>>,
+    val advancedGroups: List<MediaInfoGroup>
+)
 
 /** avc1.PPCC LL → "H.264 High@L4.0"；hvc1/hev1（含 .90 约束后缀）→ "H.265 Main10@L4.0"；av01 → "AV1 Main@L4.0" */
 private fun parseVideoCodecLabel(codecs: String?): String? =
@@ -5626,9 +6095,26 @@ private fun parseBitDepth(codecs: String?): String? {
 /** HDR 类型：只依据真实元数据判定，并标注依据——
  *  杜比视界 = 编码串带 dvh/dvhe/dva1；HDR10 = 传递函数 PQ(ST2084)；HLG = ARIB STD-B67。
  *  传递函数拿不到就返回 null（不显示），绝不按 BT.2020 色域反推 HDR10。 */
+private fun parseBasicDynamicRangeLabel(
+    codecs: String?,
+    sampleMimeType: String?,
+    colorTransfer: Int?
+): String? {
+    if (DolbyVisionProfileDetector.detect(codecs, sampleMimeType) != DolbyVisionProfile.NONE) {
+        return "杜比视界"
+    }
+    return when (colorTransfer) {
+        C.COLOR_TRANSFER_ST2084 -> "HDR10"
+        C.COLOR_TRANSFER_HLG -> "HLG"
+        C.COLOR_TRANSFER_SDR -> "SDR"
+        else -> null
+    }
+}
+
 private fun parseHdrLabel(codecs: String?, colorTransfer: Int?): String? {
-    val c = codecs?.lowercase().orEmpty()
-    if (c.contains("dvh") || c.contains("dvhe") || c.contains("dva1")) return "杜比视界（元数据）"
+    if (DolbyVisionProfileDetector.detect(codecs, null) != DolbyVisionProfile.NONE) {
+        return "杜比视界（元数据）"
+    }
     return when (colorTransfer) {
         C.COLOR_TRANSFER_ST2084 -> "HDR10（PQ）"
         C.COLOR_TRANSFER_HLG -> "HLG（ARIB-B67）"

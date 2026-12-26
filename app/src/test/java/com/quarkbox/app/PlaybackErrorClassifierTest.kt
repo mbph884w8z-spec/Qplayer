@@ -1,11 +1,13 @@
 package com.quarkbox.app
 
 import com.quarkbox.app.data.QuarkOriginalMode
+import com.quarkbox.app.player.DolbyVisionProfile
 import com.quarkbox.app.player.ErrorDecision
 import com.quarkbox.app.player.ErrorDecisionInput
 import com.quarkbox.app.player.FormatSupportKind
 import com.quarkbox.app.player.PlaybackErrorClassifier
 import com.quarkbox.app.player.PlaybackErrorKind
+import com.quarkbox.app.player.PlaybackFallbackStage
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -200,7 +202,7 @@ class PlaybackErrorClassifierTest {
     }
 
     @Test
-    fun decodeError_retriesInPlaceWith1sAnd2sBackoff_thenShowsNonFatalPanelOn3rd() {
+    fun decodeError_retriesInPlaceWith1sAnd2sBackoff_thenStepsToTranscodeOrPanelOn3rd() {
         val r1 = PlaybackErrorClassifier.decide(
             baseInput(PlaybackErrorKind.DECODE).copy(decodeRetryCount = 0)
         )
@@ -211,13 +213,27 @@ class PlaybackErrorClassifierTest {
         )
         assertEquals(ErrorDecision.RetryDecodeInPlace(attempt = 2, delayMs = 2_000L), r2)
 
+        // 3rd failure with transcode available (PREFER mode) -> Level 3 transcode fallback
         val r3 = PlaybackErrorClassifier.decide(
-            baseInput(PlaybackErrorKind.DECODE).copy(decodeRetryCount = 2)
+            baseInput(PlaybackErrorKind.DECODE).copy(decodeRetryCount = 2, hasTranscodeFallback = true)
         )
-        assertTrue(r3 is ErrorDecision.ShowDecodeFailurePanel)
-        val panel = r3 as ErrorDecision.ShowDecodeFailurePanel
+        assertTrue(r3 is ErrorDecision.DegradeToTranscode)
+        assertTrue((r3 as ErrorDecision.DegradeToTranscode).fromDecodeFailure)
+
+        // 3rd failure with no transcode -> Level 4 diagnostic panel
+        val r3NoTranscode = PlaybackErrorClassifier.decide(
+            baseInput(PlaybackErrorKind.DECODE).copy(
+                decodeRetryCount = 2,
+                hasTranscodeFallback = false,
+                streamListForceRefreshed = true
+            )
+        )
+        assertTrue(r3NoTranscode is ErrorDecision.ShowDecodeFailurePanel)
+        val panel = r3NoTranscode as ErrorDecision.ShowDecodeFailurePanel
         assertEquals("解码失败", panel.title)
-        assertTrue(panel.allowSwitchTranscode)
+        assertTrue(panel.message.contains("卡在第 1 级"))
+        assertTrue(panel.message.contains("无可用转码流"))
+        assertFalse(panel.allowSwitchTranscode)
     }
 
     @Test
@@ -232,17 +248,23 @@ class PlaybackErrorClassifierTest {
         assertTrue(r is ErrorDecision.ShowDecodeFailurePanel)
         val panel = r as ErrorDecision.ShowDecodeFailurePanel
         assertEquals("解码失败", panel.title)
-        assertTrue(panel.message.contains("解码失败，无可用转码流"))
+        assertTrue(panel.message.contains("无可用转码流"))
         assertFalse(panel.allowSwitchTranscode)
     }
 
     @Test
-    fun unsupportedFormat_skipsThreeRetriesAndOpensDecodePanelImmediately() {
+    fun unsupportedFormat_noTranscode_skipsThreeRetriesAndOpensDecodePanelImmediately() {
         val r = PlaybackErrorClassifier.decide(
-            baseInput(PlaybackErrorKind.UNSUPPORTED_FORMAT).copy(decodeRetryCount = 0)
+            baseInput(PlaybackErrorKind.UNSUPPORTED_FORMAT).copy(
+                decodeRetryCount = 0,
+                hasTranscodeFallback = false,
+                streamListForceRefreshed = true
+            )
         )
         assertTrue(r is ErrorDecision.ShowDecodeFailurePanel)
-        assertEquals("解码失败", (r as ErrorDecision.ShowDecodeFailurePanel).title)
+        val panel = r as ErrorDecision.ShowDecodeFailurePanel
+        assertEquals("解码失败", panel.title)
+        assertTrue(panel.message.contains("卡在第 1 级"))
     }
 
     @Test
@@ -273,7 +295,7 @@ class PlaybackErrorClassifierTest {
                 streamListForceRefreshed = false
             )
         )
-        assertEquals(ErrorDecision.RefreshStreamListForFallback, refreshFirst)
+        assertEquals(ErrorDecision.RefreshStreamListForFallback(fromDecodeFailure = false), refreshFirst)
 
         val keep1 = PlaybackErrorClassifier.decide(
             baseInput(PlaybackErrorKind.NETWORK_LINK).copy(
@@ -383,36 +405,9 @@ class PlaybackErrorClassifierTest {
         assertFalse(PlaybackErrorClassifier.isStarvationEligible(4001, FormatSupportKind.SUPPORTED, 4003))
         assertFalse(PlaybackErrorClassifier.isStarvationEligible(4005, FormatSupportKind.NO_UNSUPPORTED_TYPE, 4003))
 
-        // Real-device 《八恶人》 repro: HEVC Main10 exceeds HW capabilities, SMB unmeasurable, buffer=0.
-        // Step 1: When SW decoder is available and not yet tried -> FallbackToSoftwareDecoder (never BufferAndWait).
-        val firstHit = PlaybackErrorClassifier.decide(
-            baseInput(PlaybackErrorKind.DECODE).copy(
-                isQuarkOriginal = false,
-                usingProxy = false,
-                hasTranscodeFallback = false,
-                streamListForceRefreshed = true,
-                bufferedAheadMs = 0L,
-                pullBps = 0L,
-                mediaBps = 6_400_000L,
-                pullRateMeasurable = false,
-                formatSupport = FormatSupportKind.NO_EXCEEDS_CAPABILITIES,
-                allowStarvationBufferWait = false,
-                canTrySoftwareFallback = true,
-                softwareFallbackAttempted = false,
-                failedDecoderName = "OMX.qcom.video.decoder.hevc",
-                formatSpecSummary = "H.265 Main10@L4.0 · 1920×700"
-            )
-        )
-        assertEquals(
-            ErrorDecision.FallbackToSoftwareDecoder(
-                failedDecoderName = "OMX.qcom.video.decoder.hevc",
-                delayMs = 300L
-            ),
-            firstHit
-        )
-
-        // Step 2: After SW fallback also fails (or when no SW decoder exists) -> ShowDecodeFailurePanel.
-        val afterSwFail = PlaybackErrorClassifier.decide(
+        // Real-device non-DV HEVC Main10 exceeds HW capabilities, SMB (no transcode), buffer=0:
+        // Video software fallback is removed -> directly opens Level 4 diagnostic panel (never BufferAndWait).
+        val nonDvSmb = PlaybackErrorClassifier.decide(
             baseInput(PlaybackErrorKind.UNSUPPORTED_FORMAT).copy(
                 isQuarkOriginal = false,
                 usingProxy = false,
@@ -424,18 +419,17 @@ class PlaybackErrorClassifierTest {
                 pullRateMeasurable = false,
                 formatSupport = FormatSupportKind.NO_EXCEEDS_CAPABILITIES,
                 allowStarvationBufferWait = false,
-                canTrySoftwareFallback = false,
-                softwareFallbackAttempted = true,
+                failedDecoderName = "OMX.qcom.video.decoder.hevc",
                 formatSpecSummary = "H.265 Main10@L4.0 · 1920×700"
             )
         )
-        assertTrue(afterSwFail is ErrorDecision.ShowDecodeFailurePanel)
-        val panel = afterSwFail as ErrorDecision.ShowDecodeFailurePanel
+        assertTrue(nonDvSmb is ErrorDecision.ShowDecodeFailurePanel)
+        val panel = nonDvSmb as ErrorDecision.ShowDecodeFailurePanel
         assertEquals("解码失败", panel.title)
-        assertTrue(panel.message.contains("设备硬解不支持此规格"))
+        assertTrue(panel.message.contains("卡在第 1 级"))
         assertTrue(panel.message.contains("H.265 Main10@L4.0 · 1920×700"))
 
-        // NO_UNSUPPORTED_TYPE / NO_UNSUPPORTED_DRM / DECODER_INIT_FAILED with buffer=0 must never BufferAndWait.
+        // NO_UNSUPPORTED_TYPE / NO_UNSUPPORTED_DRM with buffer=0 must never BufferAndWait.
         for (support in listOf(FormatSupportKind.NO_UNSUPPORTED_TYPE, FormatSupportKind.NO_UNSUPPORTED_DRM)) {
             val res = PlaybackErrorClassifier.decide(
                 baseInput(PlaybackErrorKind.DECODE).copy(
@@ -444,7 +438,6 @@ class PlaybackErrorClassifierTest {
                     pullRateMeasurable = false,
                     formatSupport = support,
                     allowStarvationBufferWait = false,
-                    canTrySoftwareFallback = false,
                     hasTranscodeFallback = false,
                     streamListForceRefreshed = true
                 )
@@ -452,6 +445,188 @@ class PlaybackErrorClassifierTest {
             assertFalse("Must never BufferAndWait for $support", res is ErrorDecision.BufferAndWait)
             assertTrue(res is ErrorDecision.ShowDecodeFailurePanel)
         }
+    }
+
+    @Test
+    fun ladder_dvProfile8_failsAtLevel1_stepsToHdr10NeverSkipsToTranscode() {
+        // Real-device 《峡湾》 repro 1: hev1.08.06 NO_EXCEEDS_CAPABILITIES even when transcode exists
+        val step1 = PlaybackErrorClassifier.decide(
+            baseInput(PlaybackErrorKind.UNSUPPORTED_FORMAT).copy(
+                hasTranscodeFallback = true,
+                formatSupport = FormatSupportKind.NO_EXCEEDS_CAPABILITIES,
+                allowStarvationBufferWait = false,
+                fallbackStage = PlaybackFallbackStage.DV_NATIVE,
+                dolbyVisionProfile = DolbyVisionProfile.PROFILE_8,
+                formatSpecSummary = "Dolby Vision Profile 8 (hev1.08.06) · 3840×2160"
+            )
+        )
+        assertEquals(ErrorDecision.FallbackToHdr10BaseLayer(DolbyVisionProfile.PROFILE_8), step1)
+
+        // Real-device 《峡湾》 repro 2: Media3 silently fell back to HEVC decoder without RPU filter -> Error 0x800
+        val step1Hevc800 = PlaybackErrorClassifier.decide(
+            baseInput(PlaybackErrorKind.DECODE).copy(
+                hasTranscodeFallback = true,
+                bufferedAheadMs = 0L,
+                pullRateMeasurable = false,
+                formatSupport = FormatSupportKind.SUPPORTED,
+                allowStarvationBufferWait = true,
+                fallbackStage = PlaybackFallbackStage.DV_NATIVE,
+                dolbyVisionProfile = DolbyVisionProfile.PROFILE_8,
+                failedOnHevcFallbackForDv = true,
+                failedDecoderName = "c2.amlogic.hevc.decoder",
+                reasonDetail = "ERROR_CODE_DECODING_FAILED · CodecException"
+            )
+        )
+        assertEquals(ErrorDecision.FallbackToHdr10BaseLayer(DolbyVisionProfile.PROFILE_8), step1Hevc800)
+
+        // Level 2 HDR10 still fails with transcode available -> Level 3 Transcode
+        val step2ToTranscode = PlaybackErrorClassifier.decide(
+            baseInput(PlaybackErrorKind.UNSUPPORTED_FORMAT).copy(
+                hasTranscodeFallback = true,
+                fallbackStage = PlaybackFallbackStage.HDR10_BASE_LAYER,
+                dolbyVisionProfile = DolbyVisionProfile.PROFILE_8,
+                formatSpecSummary = "H.265 · 3840×2160"
+            )
+        )
+        assertTrue(step2ToTranscode is ErrorDecision.DegradeToTranscode)
+        val degrade = step2ToTranscode as ErrorDecision.DegradeToTranscode
+        assertTrue(degrade.fromDecodeFailure)
+        assertTrue(degrade.toastMessage.contains("HDR10"))
+    }
+
+    @Test
+    fun ladder_dvProfile5_skipsHdr10AndGoesDirectToTranscodeOrPanel() {
+        // Profile 5 has NO HDR10 base layer -> skip Level 2, go directly to Level 3 Transcode
+        val p5ToTranscode = PlaybackErrorClassifier.decide(
+            baseInput(PlaybackErrorKind.UNSUPPORTED_FORMAT).copy(
+                hasTranscodeFallback = true,
+                fallbackStage = PlaybackFallbackStage.DV_NATIVE,
+                dolbyVisionProfile = DolbyVisionProfile.PROFILE_5,
+                formatSpecSummary = "Dolby Vision Profile 5 (dvhe.05.06) · 3840×2160"
+            )
+        )
+        assertTrue(p5ToTranscode is ErrorDecision.DegradeToTranscode)
+        val degrade = p5ToTranscode as ErrorDecision.DegradeToTranscode
+        assertTrue(degrade.fromDecodeFailure)
+        assertTrue(degrade.toastMessage.contains("Profile 5"))
+
+        // Profile 5 with no transcode -> Level 4 diagnostic panel explaining stuck at Level 1
+        val p5NoTranscode = PlaybackErrorClassifier.decide(
+            baseInput(PlaybackErrorKind.UNSUPPORTED_FORMAT).copy(
+                isQuarkOriginal = false,
+                hasTranscodeFallback = false,
+                streamListForceRefreshed = true,
+                fallbackStage = PlaybackFallbackStage.DV_NATIVE,
+                dolbyVisionProfile = DolbyVisionProfile.PROFILE_5,
+                formatSpecSummary = "Dolby Vision Profile 5 (dvhe.05.06) · 3840×2160"
+            )
+        )
+        assertTrue(p5NoTranscode is ErrorDecision.ShowDecodeFailurePanel)
+        val panel = p5NoTranscode as ErrorDecision.ShowDecodeFailurePanel
+        assertEquals("解码失败", panel.title)
+        assertTrue(panel.message.contains("卡在第 1 级"))
+        assertTrue(panel.message.contains("Profile 5"))
+        assertTrue(panel.message.contains("无可用转码流"))
+        assertFalse(panel.allowSwitchTranscode)
+    }
+
+    @Test
+    fun ladder_noTranscodeAndLevel3Failure_showDiagnosticPanelWithStuckStage() {
+        // Level 2 HDR10 fails with no transcode -> Level 4 panel stating Level 2
+        val l2NoTranscode = PlaybackErrorClassifier.decide(
+            baseInput(PlaybackErrorKind.UNSUPPORTED_FORMAT).copy(
+                isQuarkOriginal = false,
+                hasTranscodeFallback = false,
+                streamListForceRefreshed = true,
+                fallbackStage = PlaybackFallbackStage.HDR10_BASE_LAYER,
+                dolbyVisionProfile = DolbyVisionProfile.PROFILE_8
+            )
+        )
+        assertTrue(l2NoTranscode is ErrorDecision.ShowDecodeFailurePanel)
+        val p2 = l2NoTranscode as ErrorDecision.ShowDecodeFailurePanel
+        assertTrue(p2.message.contains("卡在第 2 级"))
+        assertTrue(p2.message.contains("无可用转码流"))
+        assertFalse(p2.allowSwitchTranscode)
+
+        // Level 3 Transcode decode fails -> Level 4 panel stating Level 3
+        val l3Fail = PlaybackErrorClassifier.decide(
+            baseInput(PlaybackErrorKind.UNSUPPORTED_FORMAT).copy(
+                isQuarkOriginal = false,
+                hasTranscodeFallback = false,
+                streamListForceRefreshed = true,
+                fallbackStage = PlaybackFallbackStage.TRANSCODE,
+                dolbyVisionProfile = DolbyVisionProfile.PROFILE_8
+            )
+        )
+        assertTrue(l3Fail is ErrorDecision.ShowDecodeFailurePanel)
+        val p3 = l3Fail as ErrorDecision.ShowDecodeFailurePanel
+        assertTrue(p3.message.contains("卡在第 3 级"))
+        assertFalse(p3.allowSwitchTranscode)
+    }
+
+    @Test
+    fun ladder_quarkOnlyMode_neverAutoTranscodes_offersManualTranscodeButtonOnPanel() {
+        // P8 Level 2 fails in Quark ONLY mode -> opens Level 4 panel with manual transcode switch
+        val onlyPanel = PlaybackErrorClassifier.decide(
+            baseInput(PlaybackErrorKind.UNSUPPORTED_FORMAT).copy(
+                isQuarkOriginal = true,
+                quarkOriginalMode = QuarkOriginalMode.ONLY,
+                hasTranscodeFallback = true,
+                fallbackStage = PlaybackFallbackStage.HDR10_BASE_LAYER,
+                dolbyVisionProfile = DolbyVisionProfile.PROFILE_8
+            )
+        )
+        assertTrue(onlyPanel is ErrorDecision.ShowDecodeFailurePanel)
+        val panel = onlyPanel as ErrorDecision.ShowDecodeFailurePanel
+        assertEquals("解码失败", panel.title)
+        assertTrue(panel.message.contains("仅原画直连"))
+        assertTrue(panel.message.contains("卡在第 2 级"))
+        assertTrue(panel.allowSwitchTranscode)
+
+        // P5 Level 1 fails in Quark ONLY mode -> also respects ONLY, never auto-downgrades
+        val onlyP5 = PlaybackErrorClassifier.decide(
+            baseInput(PlaybackErrorKind.UNSUPPORTED_FORMAT).copy(
+                isQuarkOriginal = true,
+                quarkOriginalMode = QuarkOriginalMode.ONLY,
+                hasTranscodeFallback = true,
+                fallbackStage = PlaybackFallbackStage.DV_NATIVE,
+                dolbyVisionProfile = DolbyVisionProfile.PROFILE_5
+            )
+        )
+        assertTrue(onlyP5 is ErrorDecision.ShowDecodeFailurePanel)
+        assertTrue((onlyP5 as ErrorDecision.ShowDecodeFailurePanel).allowSwitchTranscode)
+    }
+
+    @Test
+    fun ladder_normalWorkingDv_transientStarvationOrNetwork_doesNotMisDowngrade() {
+        // Working DV stream hits buffer starvation -> stays Level 1 BufferAndWait (never HDR10 / Transcode)
+        val dvStarved = PlaybackErrorClassifier.decide(
+            baseInput(PlaybackErrorKind.DECODE).copy(
+                bufferedAheadMs = 100L,
+                pullBps = 2_000_000L,
+                mediaBps = 25_000_000L,
+                pullRateMeasurable = true,
+                formatSupport = FormatSupportKind.SUPPORTED,
+                allowStarvationBufferWait = true,
+                fallbackStage = PlaybackFallbackStage.DV_NATIVE,
+                dolbyVisionProfile = DolbyVisionProfile.PROFILE_8,
+                failedOnHevcFallbackForDv = false
+            )
+        )
+        assertEquals(
+            ErrorDecision.BufferAndWait(refreshAuthFirst = false, delayMs = 1_500L, showStarvationHint = true),
+            dvStarved
+        )
+
+        // Working DV stream hits transient network error -> existing original direct retry unchanged
+        val dvNet = PlaybackErrorClassifier.decide(
+            baseInput(PlaybackErrorKind.NETWORK_LINK).copy(
+                originalDirectRetryCount = 0,
+                fallbackStage = PlaybackFallbackStage.DV_NATIVE,
+                dolbyVisionProfile = DolbyVisionProfile.PROFILE_8
+            )
+        )
+        assertTrue(dvNet is ErrorDecision.RetryOriginalDirect)
     }
 
     @Test

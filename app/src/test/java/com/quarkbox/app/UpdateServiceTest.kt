@@ -52,58 +52,86 @@ class UpdateServiceTest {
     }
 
     @Test
-    fun parseReleaseTag_validAndInvalidFormats() {
-        val standard = UpdateService.parseReleaseTag("v1.0.0-74")
-        assertNotNull(standard)
-        assertEquals("1.0.0", standard?.versionName)
-        assertEquals(74, standard?.versionCode)
-        assertEquals("v1.0.0-74", standard?.normalizedTag)
+    fun parseReleaseTag_supportsSemverAndLegacySuffixAndRejectsInvalid() {
+        val semver = UpdateService.parseReleaseTag("v1.0.3")
+        assertNotNull(semver)
+        assertEquals("1.0.3", semver?.versionName)
+        assertNull(semver?.versionCode)
+        assertEquals("v1.0.3", semver?.normalizedTag)
 
-        val upperV = UpdateService.parseReleaseTag("  V1.1.1-100  ")
-        assertNotNull(upperV)
-        assertEquals("1.1.1", upperV?.versionName)
-        assertEquals(100, upperV?.versionCode)
-        assertEquals("v1.1.1-100", upperV?.normalizedTag)
+        val upperSemver = UpdateService.parseReleaseTag("  V2.1.0  ")
+        assertNotNull(upperSemver)
+        assertEquals("2.1.0", upperSemver?.versionName)
+        assertNull(upperSemver?.versionCode)
+        assertEquals("v2.1.0", upperSemver?.normalizedTag)
 
-        val noPrefix = UpdateService.parseReleaseTag("1.0.0-75")
-        assertNotNull(noPrefix)
-        assertEquals("1.0.0", noPrefix?.versionName)
-        assertEquals(75, noPrefix?.versionCode)
-        assertEquals("v1.0.0-75", noPrefix?.normalizedTag)
+        val bareSemver = UpdateService.parseReleaseTag("1.2.3")
+        assertNotNull(bareSemver)
+        assertEquals("1.2.3", bareSemver?.versionName)
+        assertEquals("v1.2.3", bareSemver?.normalizedTag)
+
+        // Legacy v<versionName>-<versionCode> compatibility
+        val legacy = UpdateService.parseReleaseTag("v1.0.2-76")
+        assertNotNull(legacy)
+        assertEquals("1.0.2", legacy?.versionName)
+        assertEquals(76, legacy?.versionCode)
+        assertEquals("v1.0.2", legacy?.normalizedTag)
+
+        val legacyUpper = UpdateService.parseReleaseTag("  V1.1.1-100  ")
+        assertNotNull(legacyUpper)
+        assertEquals("1.1.1", legacyUpper?.versionName)
+        assertEquals(100, legacyUpper?.versionCode)
+        assertEquals("v1.1.1", legacyUpper?.normalizedTag)
+
+        // Format tag omits -versionCode suffix
+        assertEquals("v1.0.3", UpdateService.formatVersionTag("1.0.3", 77))
+        assertEquals("v1.0.3", UpdateService.formatVersionTag("v1.0.3-77", 77))
 
         // Invalid tags
         assertNull(UpdateService.parseReleaseTag(""))
-        assertNull(UpdateService.parseReleaseTag("v1.0.0"))
         assertNull(UpdateService.parseReleaseTag("v1.0.0-abc"))
         assertNull(UpdateService.parseReleaseTag("v1.0.0-0"))
         assertNull(UpdateService.parseReleaseTag("v1.0.0--5"))
         assertNull(UpdateService.parseReleaseTag("release-74"))
         assertNull(UpdateService.parseReleaseTag("v3-74"))
+        assertNull(UpdateService.parseReleaseTag("v3"))
     }
 
     @Test
-    fun checkForUpdate_newerVersionCode_returnsUpdateAvailableWithBestApk() = runBlocking {
+    fun compareSemanticVersion_comparesNumericallyAndHandlesLegacySuffix() {
+        assertTrue(UpdateService.compareSemanticVersion("1.0.3", "1.0.2") > 0)
+        assertTrue(UpdateService.compareSemanticVersion("1.0.10", "1.0.2") > 0)
+        assertTrue(UpdateService.compareSemanticVersion("1.1.0", "1.0.9") > 0)
+        assertTrue(UpdateService.compareSemanticVersion("2.0.0", "1.9.9") > 0)
+        assertEquals(0, UpdateService.compareSemanticVersion("1.0.3", "v1.0.3"))
+        assertEquals(0, UpdateService.compareSemanticVersion("1.0.2", "v1.0.2-76"))
+        assertEquals(0, UpdateService.compareSemanticVersion("1.0", "1.0.0"))
+        assertTrue(UpdateService.compareSemanticVersion("1.0.2", "1.0.3") < 0)
+    }
+
+    @Test
+    fun checkForUpdate_newerVersionName_returnsUpdateAvailableWithBestApk() = runBlocking {
         val releaseJson = """
             {
-              "tag_name": "v1.0.1-75",
-              "name": "Qplayer v1.0.1-75",
-              "body": "- 新增自动检查更新\n- 优化播放稳定性",
-              "html_url": "https://github.com/mbph884w8z-spec/Qplayer/releases/tag/v1.0.1-75",
+              "tag_name": "v1.0.3",
+              "name": "Qplayer v1.0.3",
+              "body": "- 新增播放降级阶梯\n- 简化播放页媒体信息",
+              "html_url": "https://github.com/mbph884w8z-spec/Qplayer/releases/tag/v1.0.3",
               "assets": [
                 {
                   "name": "SHA256SUMS.txt",
                   "size": 128,
-                  "browser_download_url": "https://github.com/mbph884w8z-spec/Qplayer/releases/download/v1.0.1-75/SHA256SUMS.txt"
+                  "browser_download_url": "https://github.com/mbph884w8z-spec/Qplayer/releases/download/v1.0.3/SHA256SUMS.txt"
                 },
                 {
-                  "name": "Qplayer-v1.0.1-75-unsigned.apk",
+                  "name": "Qplayer-v1.0.3-unsigned.apk",
                   "size": 25000000,
-                  "browser_download_url": "https://github.com/mbph884w8z-spec/Qplayer/releases/download/v1.0.1-75/Qplayer-v1.0.1-75-unsigned.apk"
+                  "browser_download_url": "https://github.com/mbph884w8z-spec/Qplayer/releases/download/v1.0.3/Qplayer-v1.0.3-unsigned.apk"
                 },
                 {
-                  "name": "Qplayer-v1.0.1-75-release.apk",
+                  "name": "Qplayer-v1.0.3.apk",
                   "size": 26123456,
-                  "browser_download_url": "https://github.com/mbph884w8z-spec/Qplayer/releases/download/v1.0.1-75/Qplayer-v1.0.1-75-release.apk"
+                  "browser_download_url": "https://github.com/mbph884w8z-spec/Qplayer/releases/download/v1.0.3/Qplayer-v1.0.3.apk"
                 }
               ]
             }
@@ -111,8 +139,8 @@ class UpdateServiceTest {
 
         val client = mockHttpClient { 200 to releaseJson }
         val result = UpdateService.checkForUpdate(
-            currentVersionName = "1.0.0",
-            currentVersionCode = 74,
+            currentVersionName = "1.0.2",
+            currentVersionCode = 76,
             apiUrl = "https://mock.github.local/repos/mbph884w8z-spec/Qplayer/releases/latest",
             client = client
         )
@@ -120,63 +148,83 @@ class UpdateServiceTest {
         assertTrue(result is UpdateCheckResult.UpdateAvailable)
         val info = (result as UpdateCheckResult.UpdateAvailable).info
         assertTrue(info.hasUpdate)
-        assertEquals("v1.0.0-74", info.currentDisplayVersion)
-        assertEquals("v1.0.1-75", info.latestDisplayVersion)
-        assertEquals(75, info.latestVersionCode)
-        assertEquals("Qplayer-v1.0.1-75-release.apk", info.assetName)
+        assertEquals("v1.0.2", info.currentDisplayVersion)
+        assertEquals("v1.0.3", info.latestDisplayVersion)
+        assertEquals("v1.0.3", info.tagName)
+        assertEquals("Qplayer-v1.0.3.apk", info.assetName)
         assertEquals(26123456L, info.assetSize)
-        assertTrue(info.releaseNotes.contains("新增自动检查更新"))
+        assertTrue(info.releaseNotes.contains("播放降级阶梯"))
     }
 
     @Test
-    fun checkForUpdate_comparesVersionCodeNumerically() = runBlocking {
-        // 100 > 99 numerically (even though "100" < "99" lexicographically)
+    fun checkForUpdate_comparesSemanticVersionAndHandlesLegacyTags() = runBlocking {
+        // 1.0.10 > 1.0.2 numerically (even though "1.0.10" < "1.0.2" lexicographically)
         val clientNewer = mockHttpClient {
             200 to """
                 {
-                  "tag_name": "v1.0.0-100",
+                  "tag_name": "v1.0.10",
                   "assets": [
                     {
-                      "name": "Qplayer-v1.0.0-100.apk",
+                      "name": "Qplayer-v1.0.10.apk",
                       "size": 1024,
-                      "browser_download_url": "https://github.com/mbph884w8z-spec/Qplayer/releases/download/v1.0.0-100/Qplayer-v1.0.0-100.apk"
+                      "browser_download_url": "https://github.com/mbph884w8z-spec/Qplayer/releases/download/v1.0.10/Qplayer-v1.0.10.apk"
                     }
                   ]
                 }
             """.trimIndent()
         }
         val resNewer = UpdateService.checkForUpdate(
-            currentVersionName = "1.0.0",
-            currentVersionCode = 99,
+            currentVersionName = "1.0.2",
+            currentVersionCode = 76,
             apiUrl = "https://mock.github.local/releases/latest",
             client = clientNewer
         )
         assertTrue(resNewer is UpdateCheckResult.UpdateAvailable)
 
-        // Same versionCode -> UpToDate
+        // Legacy tag v1.0.2-76 is newer than 1.0.1 -> UpdateAvailable
+        val clientLegacyNewer = mockHttpClient {
+            200 to """
+                {
+                  "tag_name": "v1.0.2-76",
+                  "assets": [
+                    {
+                      "name": "Qplayer-v1.0.2-76.apk",
+                      "size": 1024,
+                      "browser_download_url": "https://github.com/mbph884w8z-spec/Qplayer/releases/download/v1.0.2-76/Qplayer-v1.0.2-76.apk"
+                    }
+                  ]
+                }
+            """.trimIndent()
+        }
+        val resLegacyNewer = UpdateService.checkForUpdate(
+            currentVersionName = "1.0.1",
+            currentVersionCode = 75,
+            apiUrl = "https://mock.github.local/releases/latest",
+            client = clientLegacyNewer
+        )
+        assertTrue(resLegacyNewer is UpdateCheckResult.UpdateAvailable)
+
+        // Same versionName (including legacy tag) -> UpToDate
         val clientSame = mockHttpClient {
-            200 to """{"tag_name": "v1.0.0-74", "assets": []}"""
+            200 to """{"tag_name": "v1.0.2-76", "assets": []}"""
         }
         val resSame = UpdateService.checkForUpdate(
-            currentVersionName = "1.0.0",
-            currentVersionCode = 74,
+            currentVersionName = "1.0.2",
+            currentVersionCode = 76,
             apiUrl = "https://mock.github.local/releases/latest",
             client = clientSame
         )
         assertTrue(resSame is UpdateCheckResult.UpToDate)
-        assertTrue((resSame as UpdateCheckResult.UpToDate).message.contains("v1.0.0-74"))
+        assertTrue((resSame as UpdateCheckResult.UpToDate).message.contains("v1.0.2"))
 
-        // Lower versionCode even with higher versionName -> UpToDate (strictly versionCode numeric)
-        val clientLowerCode = mockHttpClient {
-            200 to """{"tag_name": "v4.0.0-73", "assets": []}"""
-        }
-        val resLower = UpdateService.checkForUpdate(
-            currentVersionName = "1.0.0",
-            currentVersionCode = 74,
+        // Older release v1.0.2-76 compared against 1.0.3 -> UpToDate
+        val resOlder = UpdateService.checkForUpdate(
+            currentVersionName = "1.0.3",
+            currentVersionCode = 77,
             apiUrl = "https://mock.github.local/releases/latest",
-            client = clientLowerCode
+            client = clientSame
         )
-        assertTrue(resLower is UpdateCheckResult.UpToDate)
+        assertTrue(resOlder is UpdateCheckResult.UpToDate)
     }
 
     @Test
@@ -227,7 +275,7 @@ class UpdateServiceTest {
 
         assertTrue(result is UpdateCheckResult.NoApkAsset)
         val noApk = result as UpdateCheckResult.NoApkAsset
-        assertEquals("v1.1.0-75", noApk.info.latestDisplayVersion)
+        assertEquals("v1.1.0", noApk.info.latestDisplayVersion)
         assertTrue(noApk.message.contains("APK"))
     }
 

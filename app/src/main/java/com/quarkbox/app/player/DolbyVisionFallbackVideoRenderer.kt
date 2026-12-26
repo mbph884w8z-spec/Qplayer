@@ -1,0 +1,181 @@
+package com.quarkbox.app.player
+
+import android.content.Context
+import android.os.Handler
+import androidx.annotation.OptIn
+import androidx.media3.common.Format
+import androidx.media3.common.MimeTypes
+import androidx.media3.common.util.UnstableApi
+import androidx.media3.decoder.DecoderInputBuffer
+import androidx.media3.exoplayer.DecoderReuseEvaluation
+import androidx.media3.exoplayer.DefaultRenderersFactory
+import androidx.media3.exoplayer.FormatHolder
+import androidx.media3.exoplayer.Renderer
+import androidx.media3.exoplayer.mediacodec.MediaCodecInfo
+import androidx.media3.exoplayer.mediacodec.MediaCodecSelector
+import androidx.media3.exoplayer.video.MediaCodecVideoRenderer
+import androidx.media3.exoplayer.video.VideoRendererEventListener
+
+/**
+ * Custom [MediaCodecVideoRenderer] supporting Level 2 (HDR10 base-layer) fallback for
+ * Dolby Vision Profile 8 / Profile 7 streams.
+ *
+ * - Level 1 (`hdr10FallbackActive() == false`): 100% pass-through; normal DV hardware decoding
+ *   is never altered or downgraded.
+ * - Level 2 (`hdr10FallbackActive() == true`): rewrites DV Profile 8/7 format metadata to plain
+ *   `video/hevc` (clearing the DV codec profile tag so hardware HEVC decoders accept it while
+ *   preserving HDR10 ColorInfo) and strips HEVC NAL type 62 (RPU, plus type 63 EL for Profile 7)
+ *   in-place right before [MediaCodecAdapter.queueInputBuffer].
+ */
+@OptIn(UnstableApi::class)
+internal class DolbyVisionFallbackVideoRenderer(
+    context: Context,
+    mediaCodecSelector: MediaCodecSelector,
+    allowedJoiningTimeMs: Long,
+    enableDecoderFallback: Boolean,
+    eventHandler: Handler?,
+    eventListener: VideoRendererEventListener?,
+    maxDroppedFramesToNotify: Int,
+    private val hdr10FallbackActive: () -> Boolean,
+    private val onHdr10RewriteApplied: ((DolbyVisionProfile) -> Unit)? = null
+) : MediaCodecVideoRenderer(
+    context,
+    mediaCodecSelector,
+    allowedJoiningTimeMs,
+    enableDecoderFallback,
+    eventHandler,
+    eventListener,
+    maxDroppedFramesToNotify
+) {
+    private var activeStrippedProfile: DolbyVisionProfile = DolbyVisionProfile.NONE
+    private var rpuScratch: ByteArray? = null
+
+    private fun rewriteFormatIfNeeded(format: Format): Pair<Format, DolbyVisionProfile> {
+        if (!hdr10FallbackActive()) return format to DolbyVisionProfile.NONE
+        val profile = DolbyVisionProfileDetector.detect(format.codecs, format.sampleMimeType)
+        if (!DolbyVisionProfileDetector.supportsHdr10BaseLayer(profile)) {
+            return format to DolbyVisionProfile.NONE
+        }
+        val stripEl = profile == DolbyVisionProfile.PROFILE_7
+        val cleanedInitData = if (format.initializationData.isNotEmpty()) {
+            format.initializationData.map { chunk ->
+                HevcRpuFilter.stripRpuNals(chunk, stripEnhancementLayer = stripEl)
+            }
+        } else {
+            format.initializationData
+        }
+        val rewritten = format.buildUpon()
+            .setSampleMimeType(MimeTypes.VIDEO_H265)
+            .setCodecs(DolbyVisionProfileDetector.stripDolbyVisionCodecTag(format.codecs, format.sampleMimeType))
+            .setInitializationData(cleanedInitData)
+            .build()
+        return rewritten to profile
+    }
+
+    override fun supportsFormat(mediaCodecSelector: MediaCodecSelector, format: Format): Int {
+        val (effective, _) = rewriteFormatIfNeeded(format)
+        return super.supportsFormat(mediaCodecSelector, effective)
+    }
+
+    override fun getDecoderInfos(
+        mediaCodecSelector: MediaCodecSelector,
+        decoderInputFormat: Format,
+        requiresSecureDecoder: Boolean
+    ): List<MediaCodecInfo> {
+        val (effective, _) = rewriteFormatIfNeeded(decoderInputFormat)
+        return super.getDecoderInfos(mediaCodecSelector, effective, requiresSecureDecoder)
+    }
+
+    override fun onInputFormatChanged(formatHolder: FormatHolder): DecoderReuseEvaluation? {
+        val fmt = formatHolder.format
+        if (fmt != null) {
+            val (effective, profile) = rewriteFormatIfNeeded(fmt)
+            activeStrippedProfile = profile
+            if (profile != DolbyVisionProfile.NONE) {
+                formatHolder.format = effective
+                onHdr10RewriteApplied?.invoke(profile)
+            }
+        } else {
+            activeStrippedProfile = DolbyVisionProfile.NONE
+        }
+        return super.onInputFormatChanged(formatHolder)
+    }
+
+    override fun onQueueInputBuffer(buffer: DecoderInputBuffer) {
+        val profile = activeStrippedProfile
+        if (hdr10FallbackActive() &&
+            profile != DolbyVisionProfile.NONE &&
+            !buffer.isEncrypted &&
+            !buffer.isEndOfStream
+        ) {
+            val data = buffer.data
+            if (data != null && data.remaining() >= 4) {
+                val needed = data.remaining()
+                var scratch = rpuScratch
+                if (scratch == null || scratch.size < needed) {
+                    scratch = ByteArray(needed.coerceAtLeast(65_536))
+                    rpuScratch = scratch
+                }
+                HevcRpuFilter.stripRpuNalsInPlace(
+                    buffer = data,
+                    stripEnhancementLayer = profile == DolbyVisionProfile.PROFILE_7,
+                    scratch = scratch
+                )
+            }
+        }
+        super.onQueueInputBuffer(buffer)
+    }
+
+    override fun onDisabled() {
+        activeStrippedProfile = DolbyVisionProfile.NONE
+        super.onDisabled()
+    }
+
+    override fun onReset() {
+        activeStrippedProfile = DolbyVisionProfile.NONE
+        rpuScratch = null
+        super.onReset()
+    }
+}
+
+/**
+ * RenderersFactory unifying the 4-level video fallback ladder while preserving FFmpeg
+ * software audio decoding (`EXTENSION_RENDERER_MODE_ON` via `media3-ffmpeg-decoder`).
+ */
+@OptIn(UnstableApi::class)
+internal class QplayerRenderersFactory(
+    context: Context,
+    private val hdr10FallbackActive: () -> Boolean,
+    private val onHdr10RewriteApplied: ((DolbyVisionProfile) -> Unit)? = null
+) : DefaultRenderersFactory(context) {
+
+    init {
+        setExtensionRendererMode(EXTENSION_RENDERER_MODE_ON)
+        setEnableDecoderFallback(true)
+    }
+
+    override fun buildVideoRenderers(
+        context: Context,
+        extensionRendererMode: Int,
+        mediaCodecSelector: MediaCodecSelector,
+        enableDecoderFallback: Boolean,
+        eventHandler: Handler,
+        eventListener: VideoRendererEventListener,
+        allowedVideoJoiningTimeMs: Long,
+        out: ArrayList<Renderer>
+    ) {
+        out.add(
+            DolbyVisionFallbackVideoRenderer(
+                context = context,
+                mediaCodecSelector = mediaCodecSelector,
+                allowedJoiningTimeMs = allowedVideoJoiningTimeMs,
+                enableDecoderFallback = enableDecoderFallback,
+                eventHandler = eventHandler,
+                eventListener = eventListener,
+                maxDroppedFramesToNotify = MAX_DROPPED_VIDEO_FRAME_COUNT_TO_NOTIFY,
+                hdr10FallbackActive = hdr10FallbackActive,
+                onHdr10RewriteApplied = onHdr10RewriteApplied
+            )
+        )
+    }
+}

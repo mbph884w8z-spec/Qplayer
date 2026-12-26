@@ -26,7 +26,7 @@ import kotlin.coroutines.coroutineContext
 
 data class ParsedReleaseTag(
     val versionName: String,
-    val versionCode: Int,
+    val versionCode: Int? = null,
     val normalizedTag: String
 )
 
@@ -101,7 +101,7 @@ object UpdateService {
     private const val MIRROR_CONNECT_TIMEOUT_MS = 10_000
     private const val MIRROR_READ_TIMEOUT_MS = 20_000
 
-    private val TAG_REGEX = Regex("""^[vV]?(\d+(?:\.\d+)+)-(\d+)$""")
+    private val TAG_REGEX = Regex("""^[vV]?(\d+(?:\.\d+)+)(?:-(\d+))?$""")
     private val HEX64_REGEX = Regex("""\b([0-9a-fA-F]{64})\b""")
     private val LABELED_SHA256_REGEX = Regex(
         """(?i)(?:apk\s*)?sha-?256(?:\s*\([^)]*\))?\s*[*_`]*\s*[:：=]?\s*[*_`]*\s*([0-9a-f]{64})\b"""
@@ -125,28 +125,60 @@ object UpdateService {
 
     fun formatVersionTag(
         versionName: String = BuildConfig.VERSION_NAME,
-        versionCode: Int = BuildConfig.VERSION_CODE
+        @Suppress("UNUSED_PARAMETER") versionCode: Int = BuildConfig.VERSION_CODE
     ): String {
-        val cleanName = versionName.trim().trimStart('v', 'V')
-        return "v$cleanName-$versionCode"
+        val cleanName = versionName.trim().trimStart('v', 'V').substringBefore('-')
+        return "v$cleanName"
     }
 
     /**
-     * 解析 GitHub Release tag：格式必须为 `v<versionName>-<versionCode>`（例如 `v1.0.0-74`）。
-     * versionCode 必须为正整数，否则返回 null。
+     * 解析 GitHub Release tag：
+     * - 标准语义版本：`v<major>.<minor>.<patch>`（例如 `v1.0.3`、`V1.1.0`、`1.0.3`）
+     * - 兼容旧版后缀格式：`v<versionName>-<versionCode>`（例如 `v1.0.2-76`），若带后缀则 versionCode 须为正整数。
+     * 返回的 [ParsedReleaseTag.normalizedTag] 统一为不带 `-<versionCode>` 的 `v<versionName>` 形式。
      */
     fun parseReleaseTag(tag: String): ParsedReleaseTag? {
         val trimmed = tag.trim()
         if (trimmed.isEmpty()) return null
         val match = TAG_REGEX.matchEntire(trimmed) ?: return null
         val verName = match.groupValues[1]
-        val verCode = match.groupValues[2].toIntOrNull() ?: return null
-        if (verCode <= 0) return null
+        val rawCode = match.groupValues[2]
+        val verCode: Int? = if (rawCode.isEmpty()) {
+            null
+        } else {
+            val parsedCode = rawCode.toIntOrNull() ?: return null
+            if (parsedCode <= 0) return null
+            parsedCode
+        }
         return ParsedReleaseTag(
             versionName = verName,
             versionCode = verCode,
-            normalizedTag = "v$verName-$verCode"
+            normalizedTag = "v$verName"
         )
+    }
+
+    /**
+     * 按语义版本（点分整数段）比较两个 versionName：
+     * - 自动忽略前导 `v`/`V` 与旧版 `-<versionCode>` 后缀
+     * - 逐段按数值比较（如 `1.0.10` > `1.0.2`，`1.0` == `1.0.0`）
+     * 返回 >0 表示 [a] 新于 [b]，0 表示相等，<0 表示 [a] 旧于 [b]。
+     */
+    fun compareSemanticVersion(a: String, b: String): Int {
+        val partsA = parseSemverSegments(a)
+        val partsB = parseSemverSegments(b)
+        val maxLen = maxOf(partsA.size, partsB.size)
+        for (i in 0 until maxLen) {
+            val va = partsA.getOrElse(i) { 0 }
+            val vb = partsB.getOrElse(i) { 0 }
+            if (va != vb) return va.compareTo(vb)
+        }
+        return 0
+    }
+
+    private fun parseSemverSegments(version: String): List<Int> {
+        val cleaned = version.trim().trimStart('v', 'V').substringBefore('-')
+        if (cleaned.isEmpty()) return emptyList()
+        return cleaned.split('.').map { seg -> seg.trim().toIntOrNull() ?: 0 }
     }
 
     /**
@@ -217,7 +249,7 @@ object UpdateService {
         val parsed = parseReleaseTag(rawTag)
             ?: return UpdateCheckResult.NoRelease("当前仓库尚未发布可识别的版本")
 
-        if (parsed.versionCode <= currentVersionCode) {
+        if (compareSemanticVersion(parsed.versionName, currentVersionName) <= 0) {
             return UpdateCheckResult.UpToDate(
                 currentVersionName = currentVersionName,
                 currentVersionCode = currentVersionCode,
@@ -238,7 +270,7 @@ object UpdateService {
             currentVersion = currentVersionName,
             currentVersionCode = currentVersionCode,
             latestVersion = parsed.versionName,
-            latestVersionCode = parsed.versionCode,
+            latestVersionCode = parsed.versionCode ?: 0,
             tagName = parsed.normalizedTag,
             releaseName = releaseName,
             releaseNotes = releaseNotes,
