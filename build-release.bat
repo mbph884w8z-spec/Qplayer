@@ -28,13 +28,13 @@ if errorlevel 1 (
 
 if not exist "..\release" mkdir "..\release"
 if exist "app\build\outputs\apk\release\app-release.apk" (
-    copy /y "app\build\outputs\apk\release\app-release.apk" "..\release\Qplayer-v1.0.3.apk" >nul
+    copy /y "app\build\outputs\apk\release\app-release.apk" "..\release\Qplayer-v1.0.4.apk" >nul
     echo.
-    echo Built signed APK: ..\release\Qplayer-v1.0.3.apk
+    echo Built signed APK: ..\release\Qplayer-v1.0.4.apk
 ) else if exist "app\build\outputs\apk\release\app-release-unsigned.apk" (
-    copy /y "app\build\outputs\apk\release\app-release-unsigned.apk" "..\release\Qplayer-v1.0.3-unsigned.apk" >nul
+    copy /y "app\build\outputs\apk\release\app-release-unsigned.apk" "..\release\Qplayer-v1.0.4-unsigned.apk" >nul
     echo.
-    echo Built unsigned APK: ..\release\Qplayer-v1.0.3-unsigned.apk
+    echo Built unsigned APK: ..\release\Qplayer-v1.0.4-unsigned.apk
     echo Tip: Copy keystore.properties.example to keystore.properties to produce a signed release APK.
 )
 endlocal

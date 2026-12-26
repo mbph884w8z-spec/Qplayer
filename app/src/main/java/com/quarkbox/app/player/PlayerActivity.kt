@@ -459,6 +459,64 @@ class PlayerActivity : ComponentActivity() {
 }
 
 @OptIn(UnstableApi::class)
+private fun createCinemaExoPlayer(
+    activity: PlayerActivity,
+    smb: com.quarkbox.app.data.SmbClient,
+    activeCallFactory: AtomicReference<okhttp3.Call.Factory>,
+    httpRateMeter: RollingRateMeter,
+    fallbackState: PlaybackFallbackState
+): ExoPlayer {
+    val mediaTransferListener = object : TransferListener {
+        override fun onTransferInitializing(source: DataSource, dataSpec: DataSpec, isNetwork: Boolean) {}
+        override fun onTransferStart(source: DataSource, dataSpec: DataSpec, isNetwork: Boolean) {}
+        override fun onTransferEnd(source: DataSource, dataSpec: DataSpec, isNetwork: Boolean) {}
+        override fun onBytesTransferred(
+            source: DataSource,
+            dataSpec: DataSpec,
+            isNetwork: Boolean,
+            bytesTransferred: Int
+        ) {
+            if (!isNetwork || bytesTransferred <= 0) return
+            val uriStr = dataSpec.uri.toString()
+            // 跳过本地回环代理 URL，避免与代理计量器重复统计
+            if (LocalStreamProxy.isProxyUrl(uriStr)) return
+            // 仅统计视频/媒体流请求，排除字幕等非媒体资源
+            val lowerPath = dataSpec.uri.path?.lowercase().orEmpty()
+            if (lowerPath.endsWith(".srt") || lowerPath.endsWith(".ass") ||
+                lowerPath.endsWith(".ssa") || lowerPath.endsWith(".vtt") ||
+                lowerPath.endsWith(".sub") || lowerPath.endsWith(".sup")
+            ) return
+            httpRateMeter.record(bytesTransferred.toLong())
+        }
+    }
+    val httpDataSourceFactory = OkHttpDataSource.Factory(
+        okhttp3.Call.Factory { req -> activeCallFactory.get().newCall(req) }
+    ).setTransferListener(mediaTransferListener)
+    val smbDataSourceFactory = DataSource.Factory { SmbDataSource(smb) }
+    val dataSourceFactory = RoutingDataSourceFactory(httpDataSourceFactory, smbDataSourceFactory)
+    val audioAttrs = AudioAttributes.Builder()
+        .setUsage(C.USAGE_MEDIA)
+        .setContentType(C.AUDIO_CONTENT_TYPE_MOVIE)
+        .build()
+    val renderersFactory = QplayerRenderersFactory(
+        context = activity,
+        hdr10FallbackActive = { fallbackState.hdr10FallbackActiveRef.get() }
+    )
+    return ExoPlayer.Builder(activity)
+        .setRenderersFactory(renderersFactory)
+        .setLoadControl(PlayerBufferConfig.buildLoadControl())
+        .setMediaSourceFactory(DefaultMediaSourceFactory(dataSourceFactory))
+        .setAudioAttributes(audioAttrs, true)
+        .setHandleAudioBecomingNoisy(true)
+        .build().apply {
+            trackSelectionParameters = trackSelectionParameters.buildUpon()
+                .setPreferredTextLanguages("zh", "chi", "zho", "zh-CN", "zh-Hans", "zh-Hant", "cmn", "en")
+                .setSelectUndeterminedTextLanguage(true)
+                .build()
+        }
+}
+
+@OptIn(UnstableApi::class)
 @Composable
 private fun CinemaPlayerRoot(
     activity: PlayerActivity,
@@ -627,19 +685,9 @@ private fun CinemaPlayerRoot(
     val httpRateMeter = remember { RollingRateMeter(windowMs = RollingRateMeter.DEFAULT_WINDOW_MS) }
     // v71 播放错误诊断留痕（主载体：媒体信息「高级信息 → 诊断记录」；辅载体：filesDir 滚动日志）
     var sessionErrorRecords by remember { mutableStateOf<List<PlaybackErrorRecord>>(emptyList()) }
-    var videoCodecErrorOccurred by remember { mutableStateOf(false) }
-    var videoDecoderInitCount by remember { mutableIntStateOf(0) }
     var mediaInfoOpenedFromError by remember { mutableStateOf(false) }
-    // v77 四级播放降级阶梯状态（1. DV/原画硬解 → 2. HDR10 基础层 → 3. 转码流 → 4. 诊断面板）
-    val hdr10FallbackActiveRef = remember { AtomicBoolean(false) }
-    var fallbackStage by remember { mutableStateOf(PlaybackFallbackStage.DV_NATIVE) }
-    var activeDolbyVisionProfile by remember { mutableStateOf(DolbyVisionProfile.NONE) }
-    var lastFallbackToastStage by remember { mutableStateOf<PlaybackFallbackStage?>(null) }
-    var fallbackStatusNote by remember { mutableStateOf<String?>(null) }
-    var lastSourceVideoCodecs by remember { mutableStateOf<String?>(null) }
-    var lastSourceVideoMime by remember { mutableStateOf<String?>(null) }
-    var consecutiveBufferWaitCount by remember { mutableIntStateOf(0) }
-    var lastBufferWaitPosMs by remember { mutableLongStateOf(-1L) }
+    // v77/v78 四级播放降级阶梯与解码诊断状态（收拢进独立状态对象，避免 CinemaPlayerRoot 寄存器压力触发 R8 VerifyError）
+    val fallbackState = remember { PlaybackFallbackState() }
 
     // Resume prompt & Next episode countdown
     var resumeBannerText by remember { mutableStateOf("") }
@@ -913,20 +961,14 @@ private fun CinemaPlayerRoot(
     /** 每个降级档位仅 toast 一次，不刷屏。 */
     fun showFallbackToastOnce(stage: PlaybackFallbackStage, message: String) {
         if (message.isBlank()) return
-        if (lastFallbackToastStage != stage) {
-            lastFallbackToastStage = stage
+        if (fallbackState.lastFallbackToastStage != stage) {
+            fallbackState.lastFallbackToastStage = stage
             subStatusToast = message
         }
     }
 
     fun resetFallbackLadderState() {
-        hdr10FallbackActiveRef.set(false)
-        fallbackStage = PlaybackFallbackStage.DV_NATIVE
-        activeDolbyVisionProfile = DolbyVisionProfile.NONE
-        lastFallbackToastStage = null
-        fallbackStatusNote = null
-        lastSourceVideoCodecs = null
-        lastSourceVideoMime = null
+        fallbackState.resetLadder()
     }
 
     fun classifyPlaybackError(error: PlaybackException, formatSupport: FormatSupportKind): PlaybackErrorKind {
@@ -1041,54 +1083,13 @@ private fun CinemaPlayerRoot(
 
     // Build ExoPlayer with routing DataSource (SMB via SmbDataSource + HTTP via dynamic OkHttpDataSource)
     val exoPlayer = remember {
-        val mediaTransferListener = object : TransferListener {
-            override fun onTransferInitializing(source: DataSource, dataSpec: DataSpec, isNetwork: Boolean) {}
-            override fun onTransferStart(source: DataSource, dataSpec: DataSpec, isNetwork: Boolean) {}
-            override fun onTransferEnd(source: DataSource, dataSpec: DataSpec, isNetwork: Boolean) {}
-            override fun onBytesTransferred(
-                source: DataSource,
-                dataSpec: DataSpec,
-                isNetwork: Boolean,
-                bytesTransferred: Int
-            ) {
-                if (!isNetwork || bytesTransferred <= 0) return
-                val uriStr = dataSpec.uri.toString()
-                // 跳过本地回环代理 URL，避免与代理计量器重复统计
-                if (LocalStreamProxy.isProxyUrl(uriStr)) return
-                // 仅统计视频/媒体流请求，排除字幕等非媒体资源
-                val lowerPath = dataSpec.uri.path?.lowercase().orEmpty()
-                if (lowerPath.endsWith(".srt") || lowerPath.endsWith(".ass") ||
-                    lowerPath.endsWith(".ssa") || lowerPath.endsWith(".vtt") ||
-                    lowerPath.endsWith(".sub") || lowerPath.endsWith(".sup")
-                ) return
-                httpRateMeter.record(bytesTransferred.toLong())
-            }
-        }
-        val httpDataSourceFactory = OkHttpDataSource.Factory(
-            okhttp3.Call.Factory { req -> activeCallFactory.get().newCall(req) }
-        ).setTransferListener(mediaTransferListener)
-        val smbDataSourceFactory = DataSource.Factory { SmbDataSource(smb) }
-        val dataSourceFactory = RoutingDataSourceFactory(httpDataSourceFactory, smbDataSourceFactory)
-        val audioAttrs = AudioAttributes.Builder()
-            .setUsage(C.USAGE_MEDIA)
-            .setContentType(C.AUDIO_CONTENT_TYPE_MOVIE)
-            .build()
-        val renderersFactory = QplayerRenderersFactory(
-            context = activity,
-            hdr10FallbackActive = { hdr10FallbackActiveRef.get() }
+        createCinemaExoPlayer(
+            activity = activity,
+            smb = smb,
+            activeCallFactory = activeCallFactory,
+            httpRateMeter = httpRateMeter,
+            fallbackState = fallbackState
         )
-        ExoPlayer.Builder(activity)
-            .setRenderersFactory(renderersFactory)
-            .setLoadControl(PlayerBufferConfig.buildLoadControl())
-            .setMediaSourceFactory(DefaultMediaSourceFactory(dataSourceFactory))
-            .setAudioAttributes(audioAttrs, true)
-            .setHandleAudioBecomingNoisy(true)
-            .build().apply {
-                trackSelectionParameters = trackSelectionParameters.buildUpon()
-                    .setPreferredTextLanguages("zh", "chi", "zho", "zh-CN", "zh-Hans", "zh-Hant", "cmn", "en")
-                    .setSelectUndeterminedTextLanguage(true)
-                    .build()
-            }
     }
 
     fun reportEmbyProgressNow(posMs: Long, isPaused: Boolean) {
@@ -1163,13 +1164,13 @@ private fun CinemaPlayerRoot(
                 format: androidx.media3.common.Format,
                 decoderReuseEvaluation: androidx.media3.exoplayer.DecoderReuseEvaluation?
             ) {
-                if (fallbackStage == PlaybackFallbackStage.DV_NATIVE) {
+                if (fallbackState.fallbackStage == PlaybackFallbackStage.DV_NATIVE) {
                     val detected = DolbyVisionProfileDetector.detect(format.codecs, format.sampleMimeType)
                     if (detected != DolbyVisionProfile.NONE) {
-                        activeDolbyVisionProfile = detected
+                        fallbackState.activeDolbyVisionProfile = detected
                     }
-                    if (!format.codecs.isNullOrBlank()) lastSourceVideoCodecs = format.codecs
-                    if (!format.sampleMimeType.isNullOrBlank()) lastSourceVideoMime = format.sampleMimeType
+                    if (!format.codecs.isNullOrBlank()) fallbackState.lastSourceVideoCodecs = format.codecs
+                    if (!format.sampleMimeType.isNullOrBlank()) fallbackState.lastSourceVideoMime = format.sampleMimeType
                 }
             }
 
@@ -1180,14 +1181,14 @@ private fun CinemaPlayerRoot(
                 initializationDurationMs: Long
             ) {
                 videoDecoderName = decoderName
-                videoDecoderInitCount += 1
+                fallbackState.videoDecoderInitCount += 1
             }
 
             override fun onVideoCodecError(
                 eventTime: AnalyticsListener.EventTime,
                 videoCodecError: Exception
             ) {
-                videoCodecErrorOccurred = true
+                fallbackState.videoCodecErrorOccurred = true
                 recordDiagnosticEvent(
                     PlaybackErrorRecord(
                         timestampMs = System.currentTimeMillis(),
@@ -1235,8 +1236,7 @@ private fun CinemaPlayerRoot(
                             keepOriginalRetryAttempt = 0
                             keepOriginalToastShown = false
                             bufferWaitRetryAttempt = 0
-                            consecutiveBufferWaitCount = 0
-                            lastBufferWaitPosMs = -1L
+                            fallbackState.resetBufferWait()
                             containerRebuildRetried = false
                             streamListForceRefreshedOnError = false
                         }
@@ -1496,34 +1496,34 @@ private fun CinemaPlayerRoot(
                         DolbyVisionProfileDetector.detect(f.codecs, f.sampleMimeType)
                             .takeIf { it != DolbyVisionProfile.NONE }
                     },
-                    activeDolbyVisionProfile.takeIf { it != DolbyVisionProfile.NONE },
-                    DolbyVisionProfileDetector.detect(lastSourceVideoCodecs, lastSourceVideoMime)
+                    fallbackState.activeDolbyVisionProfile.takeIf { it != DolbyVisionProfile.NONE },
+                    DolbyVisionProfileDetector.detect(fallbackState.lastSourceVideoCodecs, fallbackState.lastSourceVideoMime)
                         .takeIf { it != DolbyVisionProfile.NONE }
                 ).firstOrNull() ?: DolbyVisionProfile.NONE
-                if (detectedDvProfile != DolbyVisionProfile.NONE && activeDolbyVisionProfile == DolbyVisionProfile.NONE) {
-                    activeDolbyVisionProfile = detectedDvProfile
+                if (detectedDvProfile != DolbyVisionProfile.NONE && fallbackState.activeDolbyVisionProfile == DolbyVisionProfile.NONE) {
+                    fallbackState.activeDolbyVisionProfile = detectedDvProfile
                 }
                 val formatSpec = failedFmt?.let {
                     PlaybackDiagnosticLog.formatVideoSpec(
-                        it.codecs ?: lastSourceVideoCodecs,
-                        it.sampleMimeType ?: lastSourceVideoMime,
+                        it.codecs ?: fallbackState.lastSourceVideoCodecs,
+                        it.sampleMimeType ?: fallbackState.lastSourceVideoMime,
                         it.width,
                         it.height
                     )
                 }.orEmpty().ifBlank {
-                    PlaybackDiagnosticLog.formatVideoSpec(lastSourceVideoCodecs, lastSourceVideoMime, 0, 0)
+                    PlaybackDiagnosticLog.formatVideoSpec(fallbackState.lastSourceVideoCodecs, fallbackState.lastSourceVideoMime, 0, 0)
                 }
                 val failedDecoder = extractFailedDecoderName(error)
-                val failedOnHevcForDv = fallbackStage == PlaybackFallbackStage.DV_NATIVE &&
+                val failedOnHevcForDv = fallbackState.fallbackStage == PlaybackFallbackStage.DV_NATIVE &&
                     DolbyVisionProfileDetector.supportsHdr10BaseLayer(detectedDvProfile) &&
                     (
                         DolbyVisionProfileDetector.isHevcDecoderName(failedDecoder) ||
-                        (videoCodecErrorOccurred && !DolbyVisionProfileDetector.isDolbyVisionDecoderName(failedDecoder))
+                        (fallbackState.videoCodecErrorOccurred && !DolbyVisionProfileDetector.isDolbyVisionDecoderName(failedDecoder))
                     )
 
                 // Track consecutive BufferAndWait count at the same playback position (<= 1s delta).
-                if (lastBufferWaitPosMs >= 0L && abs(resumeAt - lastBufferWaitPosMs) > 1_000L) {
-                    consecutiveBufferWaitCount = 0
+                if (fallbackState.lastBufferWaitPosMs >= 0L && abs(resumeAt - fallbackState.lastBufferWaitPosMs) > 1_000L) {
+                    fallbackState.consecutiveBufferWaitCount = 0
                 }
 
                 val isQuarkOrig = isQuarkProvider && curr != null && QuarkStreamSelector.isOriginalVariant(curr)
@@ -1575,10 +1575,10 @@ private fun CinemaPlayerRoot(
                         otherRetryCount = otherRetryCount,
                         formatSupport = formatSupport,
                         allowStarvationBufferWait = allowStarvation,
-                        consecutiveBufferWaitCount = consecutiveBufferWaitCount,
+                        consecutiveBufferWaitCount = fallbackState.consecutiveBufferWaitCount,
                         failedDecoderName = failedDecoder,
                         formatSpecSummary = formatSpec,
-                        fallbackStage = fallbackStage,
+                        fallbackStage = fallbackState.fallbackStage,
                         dolbyVisionProfile = detectedDvProfile,
                         failedOnHevcFallbackForDv = failedOnHevcForDv
                     )
@@ -1594,7 +1594,7 @@ private fun CinemaPlayerRoot(
                         errorKind = "${kind.name}${if (formatSupport != FormatSupportKind.SUPPORTED) "/${formatSupport.name}" else ""}",
                         exceptionChain = PlaybackDiagnosticLog.extractExceptionChain(error),
                         decisionName = PlaybackDiagnosticLog.describeDecision(decision),
-                        retrySummary = "${currentRetrySummary()} samePosBuf=$consecutiveBufferWaitCount",
+                        retrySummary = "${currentRetrySummary()} samePosBuf=${fallbackState.consecutiveBufferWaitCount}",
                         bufferedAheadMs = aheadMs,
                         positionMs = resumeAt,
                         mediaName = currentFile?.name ?: displayTitle
@@ -1658,13 +1658,12 @@ private fun CinemaPlayerRoot(
                 when (decision) {
                     is ErrorDecision.FallbackToHdr10BaseLayer -> {
                         buffering = true
-                        hdr10FallbackActiveRef.set(true)
-                        fallbackStage = PlaybackFallbackStage.HDR10_BASE_LAYER
+                        fallbackState.hdr10FallbackActiveRef.set(true)
+                        fallbackState.fallbackStage = PlaybackFallbackStage.HDR10_BASE_LAYER
                         decodeRetryCount = 0
                         bufferWaitRetryAttempt = 0
-                        consecutiveBufferWaitCount = 0
-                        lastBufferWaitPosMs = -1L
-                        fallbackStatusNote = "第 2 级：HDR10 基础层（HEVC + RPU 过滤）"
+                        fallbackState.resetBufferWait()
+                        fallbackState.fallbackStatusNote = "第 2 级：HDR10 基础层（HEVC + RPU 过滤）"
                         showFallbackToastOnce(
                             PlaybackFallbackStage.HDR10_BASE_LAYER,
                             "杜比视界不兼容，已降级 HDR10 播放"
@@ -1685,8 +1684,8 @@ private fun CinemaPlayerRoot(
                     is ErrorDecision.BufferAndWait -> {
                         buffering = true
                         bufferWaitRetryAttempt++
-                        consecutiveBufferWaitCount++
-                        lastBufferWaitPosMs = resumeAt
+                        fallbackState.consecutiveBufferWaitCount++
+                        fallbackState.lastBufferWaitPosMs = resumeAt
                         if (decision.showStarvationHint) {
                             subStatusToast = "供数不足，正在缓冲等待数据…"
                         }
@@ -1778,17 +1777,16 @@ private fun CinemaPlayerRoot(
                         }
                         if (fb != null) {
                             if (decision.fromDecodeFailure) {
-                                hdr10FallbackActiveRef.set(false)
-                                fallbackStage = PlaybackFallbackStage.TRANSCODE
+                                fallbackState.hdr10FallbackActiveRef.set(false)
+                                fallbackState.fallbackStage = PlaybackFallbackStage.TRANSCODE
                                 decodeRetryCount = 0
                                 bufferWaitRetryAttempt = 0
-                                consecutiveBufferWaitCount = 0
-                                lastBufferWaitPosMs = -1L
-                                fallbackStatusNote = "第 3 级：转码流（${fb.label}）"
+                                fallbackState.resetBufferWait()
+                                fallbackState.fallbackStatusNote = "第 3 级：转码流（${fb.label}）"
                                 val baseMsg = decision.toastMessage.ifBlank { "硬件解码不兼容，已降级转码播放" }
                                 val toastMsg = "$baseMsg（${fb.label}）"
-                                val shouldToast = lastFallbackToastStage != PlaybackFallbackStage.TRANSCODE
-                                if (shouldToast) lastFallbackToastStage = PlaybackFallbackStage.TRANSCODE
+                                val shouldToast = fallbackState.lastFallbackToastStage != PlaybackFallbackStage.TRANSCODE
+                                if (shouldToast) fallbackState.lastFallbackToastStage = PlaybackFallbackStage.TRANSCODE
                                 switchToVariantInPlace(
                                     target = fb,
                                     toast = if (shouldToast) toastMsg else "",
@@ -1820,16 +1818,15 @@ private fun CinemaPlayerRoot(
                                 val fb = pickDecodeTranscodeFallback(fresh?.all ?: streamInfo?.all.orEmpty())
                                 if (fb != null && fb.url != curr?.url) {
                                     if (curr != null) triedFallbackUrls.add(curr.url)
-                                    hdr10FallbackActiveRef.set(false)
-                                    fallbackStage = PlaybackFallbackStage.TRANSCODE
+                                    fallbackState.hdr10FallbackActiveRef.set(false)
+                                    fallbackState.fallbackStage = PlaybackFallbackStage.TRANSCODE
                                     decodeRetryCount = 0
                                     bufferWaitRetryAttempt = 0
-                                    consecutiveBufferWaitCount = 0
-                                    lastBufferWaitPosMs = -1L
-                                    fallbackStatusNote = "第 3 级：转码流（${fb.label}）"
+                                    fallbackState.resetBufferWait()
+                                    fallbackState.fallbackStatusNote = "第 3 级：转码流（${fb.label}）"
                                     val toastMsg = "硬件解码不兼容，已降级转码播放（${fb.label}）"
-                                    val shouldToast = lastFallbackToastStage != PlaybackFallbackStage.TRANSCODE
-                                    if (shouldToast) lastFallbackToastStage = PlaybackFallbackStage.TRANSCODE
+                                    val shouldToast = fallbackState.lastFallbackToastStage != PlaybackFallbackStage.TRANSCODE
+                                    if (shouldToast) fallbackState.lastFallbackToastStage = PlaybackFallbackStage.TRANSCODE
                                     switchToVariantInPlace(
                                         target = fb,
                                         toast = if (shouldToast) toastMsg else "",
@@ -1838,7 +1835,7 @@ private fun CinemaPlayerRoot(
                                 } else {
                                     // 解码降级刷新后仍无转码流：直接弹第 4 级诊断面板，不进入无限缓冲
                                     closeOverlaysForError()
-                                    fallbackStage = PlaybackFallbackStage.DIAGNOSTIC_PANEL
+                                    fallbackState.fallbackStage = PlaybackFallbackStage.DIAGNOSTIC_PANEL
                                     val stageLabel = decision.stuckStageHint.ifBlank { "第 1 级（硬解失败）" }
                                     val detail = formatSpec.ifBlank { reasonSummary }
                                     panelTitle = "解码失败"
@@ -1931,7 +1928,7 @@ private fun CinemaPlayerRoot(
 
                     is ErrorDecision.ShowDecodeFailurePanel -> {
                         closeOverlaysForError()
-                        fallbackStage = PlaybackFallbackStage.DIAGNOSTIC_PANEL
+                        fallbackState.fallbackStage = PlaybackFallbackStage.DIAGNOSTIC_PANEL
                         panelTitle = decision.title
                         panelMessage = decision.message
                         panelPrimaryLabel = if (decision.allowSwitchTranscode) "重试" else "重试原画"
@@ -2065,13 +2062,9 @@ private fun CinemaPlayerRoot(
         readyResetJob = null
         droppedVideoFrames = 0L
         sessionErrorRecords = emptyList()
-        videoCodecErrorOccurred = false
-        videoDecoderInitCount = 0
         mediaInfoOpenedFromError = false
         advancedInfoExpanded = false
-        resetFallbackLadderState()
-        consecutiveBufferWaitCount = 0
-        lastBufferWaitPosMs = -1L
+        fallbackState.resetSession()
         clearNonFatalPanel()
         resetPullRateMeters()
         unregisterActiveProxy()
@@ -2529,10 +2522,10 @@ private fun CinemaPlayerRoot(
         // 2. 动态范围（DV / HDR10 / HLG / SDR）
         run {
             val dynamicRange = when {
-                fallbackStage == PlaybackFallbackStage.HDR10_BASE_LAYER -> "HDR10（已降级）"
+                fallbackState.fallbackStage == PlaybackFallbackStage.HDR10_BASE_LAYER -> "HDR10（已降级）"
                 else -> parseBasicDynamicRangeLabel(
-                    codecs = vf?.codecs ?: lastSourceVideoCodecs,
-                    sampleMimeType = vf?.sampleMimeType ?: lastSourceVideoMime,
+                    codecs = vf?.codecs ?: fallbackState.lastSourceVideoCodecs,
+                    sampleMimeType = vf?.sampleMimeType ?: fallbackState.lastSourceVideoMime,
                     colorTransfer = vf?.colorInfo?.colorTransfer
                 )
             }
@@ -2613,12 +2606,12 @@ private fun CinemaPlayerRoot(
                 else "%.3f".format(it).trimEnd('0').trimEnd('.') + " fps"
                 rows.add("帧率" to txt)
             }
-            (f.codecs?.takeIf { it.isNotBlank() } ?: lastSourceVideoCodecs)?.let { c ->
+            (f.codecs?.takeIf { it.isNotBlank() } ?: fallbackState.lastSourceVideoCodecs)?.let { c ->
                 parseVideoCodecLabel(c)?.let { rows.add("视频编码" to it) }
                 parseBitDepth(c)?.let { rows.add("色深" to it) }
             }
             parseHdrLabel(
-                codecs = if (fallbackStage == PlaybackFallbackStage.HDR10_BASE_LAYER) null else (f.codecs ?: lastSourceVideoCodecs),
+                codecs = if (fallbackState.fallbackStage == PlaybackFallbackStage.HDR10_BASE_LAYER) null else (f.codecs ?: fallbackState.lastSourceVideoCodecs),
                 colorTransfer = f.colorInfo?.colorTransfer
             )?.let { rows.add("动态范围详情" to it) }
             f.colorInfo?.colorSpace?.let { cs -> parseColorSpace(cs)?.let { rows.add("色彩空间" to it) } }
@@ -2643,7 +2636,7 @@ private fun CinemaPlayerRoot(
             val rows = ArrayList<Pair<String, String>>()
             videoDecoderName?.let { rows.add("视频解码器" to "${decodeKind(it)} · $it") }
             audioDecoderName?.let { rows.add("音频解码器" to "${decodeKind(it)} · $it") }
-            fallbackStatusNote?.let { rows.add("降级档位" to it) }
+            fallbackState.fallbackStatusNote?.let { rows.add("降级档位" to it) }
             if (rows.isNotEmpty()) advancedGroups.add(MediaInfoGroup("解码与降级", rows))
         }
 
@@ -2715,7 +2708,7 @@ private fun CinemaPlayerRoot(
         run {
             val diagRows = PlaybackDiagnosticLog.formatMediaInfoRows(
                 records = sessionErrorRecords,
-                softwareFallbackNote = fallbackStatusNote
+                softwareFallbackNote = fallbackState.fallbackStatusNote
             )
             if (diagRows.isNotEmpty()) advancedGroups.add(MediaInfoGroup("诊断记录", diagRows))
         }
@@ -3248,11 +3241,10 @@ private fun CinemaPlayerRoot(
             keepOriginalRetryAttempt = 0
             keepOriginalToastShown = false
             bufferWaitRetryAttempt = 0
-            consecutiveBufferWaitCount = 0
-            lastBufferWaitPosMs = -1L
+            fallbackState.resetBufferWait()
             resetFallbackLadderState()
             if (targetVariant.isTranscode) {
-                fallbackStage = PlaybackFallbackStage.TRANSCODE
+                fallbackState.fallbackStage = PlaybackFallbackStage.TRANSCODE
             }
             containerRebuildRetried = false
             streamListForceRefreshedOnError = false
@@ -3626,8 +3618,7 @@ private fun CinemaPlayerRoot(
                                 val curr = activeVariant
                                 clearNonFatalPanel()
                                 resetFallbackLadderState()
-                                consecutiveBufferWaitCount = 0
-                                lastBufferWaitPosMs = -1L
+                                fallbackState.resetBufferWait()
                                 decodeRetryCount = 0
                                 bufferWaitRetryAttempt = 0
                                 if (curr != null) {
@@ -4808,8 +4799,8 @@ private fun CinemaPlayerRoot(
                 currentFid,
                 mediaInfoTick,
                 sessionErrorRecords,
-                fallbackStatusNote,
-                fallbackStage,
+                fallbackState.fallbackStatusNote,
+                fallbackState.fallbackStage,
                 activeSubId,
                 activeAudioId
             ) {

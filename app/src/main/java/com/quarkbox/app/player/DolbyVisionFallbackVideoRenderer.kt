@@ -3,6 +3,12 @@ package com.quarkbox.app.player
 import android.content.Context
 import android.os.Handler
 import androidx.annotation.OptIn
+import androidx.compose.runtime.Stable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableLongStateOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
 import androidx.media3.common.Format
 import androidx.media3.common.MimeTypes
 import androidx.media3.common.util.UnstableApi
@@ -11,17 +17,61 @@ import androidx.media3.exoplayer.DecoderReuseEvaluation
 import androidx.media3.exoplayer.DefaultRenderersFactory
 import androidx.media3.exoplayer.FormatHolder
 import androidx.media3.exoplayer.Renderer
+import androidx.media3.exoplayer.mediacodec.MediaCodecAdapter
 import androidx.media3.exoplayer.mediacodec.MediaCodecInfo
 import androidx.media3.exoplayer.mediacodec.MediaCodecSelector
 import androidx.media3.exoplayer.video.MediaCodecVideoRenderer
 import androidx.media3.exoplayer.video.VideoRendererEventListener
+import java.util.concurrent.atomic.AtomicBoolean
+
+/**
+ * Compact state holder for the 4-level video playback fallback ladder & codec diagnostics.
+ * Keeps these states grouped out of [CinemaPlayerRoot] so R8 register pressure stays well
+ * within ART DEX verifier bounds.
+ */
+@Stable
+internal class PlaybackFallbackState {
+    val hdr10FallbackActiveRef = AtomicBoolean(false)
+    var fallbackStage by mutableStateOf(PlaybackFallbackStage.DV_NATIVE)
+    var activeDolbyVisionProfile by mutableStateOf(DolbyVisionProfile.NONE)
+    var lastFallbackToastStage by mutableStateOf<PlaybackFallbackStage?>(null)
+    var fallbackStatusNote by mutableStateOf<String?>(null)
+    var lastSourceVideoCodecs by mutableStateOf<String?>(null)
+    var lastSourceVideoMime by mutableStateOf<String?>(null)
+    var videoCodecErrorOccurred by mutableStateOf(false)
+    var videoDecoderInitCount by mutableIntStateOf(0)
+    var consecutiveBufferWaitCount by mutableIntStateOf(0)
+    var lastBufferWaitPosMs by mutableLongStateOf(-1L)
+
+    fun resetLadder() {
+        hdr10FallbackActiveRef.set(false)
+        fallbackStage = PlaybackFallbackStage.DV_NATIVE
+        activeDolbyVisionProfile = DolbyVisionProfile.NONE
+        lastFallbackToastStage = null
+        fallbackStatusNote = null
+        lastSourceVideoCodecs = null
+        lastSourceVideoMime = null
+    }
+
+    fun resetBufferWait() {
+        consecutiveBufferWaitCount = 0
+        lastBufferWaitPosMs = -1L
+    }
+
+    fun resetSession() {
+        videoCodecErrorOccurred = false
+        videoDecoderInitCount = 0
+        resetLadder()
+        resetBufferWait()
+    }
+}
 
 /**
  * Custom [MediaCodecVideoRenderer] supporting Level 2 (HDR10 base-layer) fallback for
  * Dolby Vision Profile 8 / Profile 7 streams.
  *
- * - Level 1 (`hdr10FallbackActive() == false`): 100% pass-through; normal DV hardware decoding
- *   is never altered or downgraded.
+ * - Level 1 (`hdr10FallbackActive() == false`): zero-allocation, 100% pass-through directly to
+ *   [MediaCodecVideoRenderer]; normal SDR, HDR10, and native DV hardware decoding are untouched.
  * - Level 2 (`hdr10FallbackActive() == true`): rewrites DV Profile 8/7 format metadata to plain
  *   `video/hevc` (clearing the DV codec profile tag so hardware HEVC decoders accept it while
  *   preserving HDR10 ColorInfo) and strips HEVC NAL type 62 (RPU, plus type 63 EL for Profile 7)
@@ -30,6 +80,7 @@ import androidx.media3.exoplayer.video.VideoRendererEventListener
 @OptIn(UnstableApi::class)
 internal class DolbyVisionFallbackVideoRenderer(
     context: Context,
+    codecAdapterFactory: MediaCodecAdapter.Factory,
     mediaCodecSelector: MediaCodecSelector,
     allowedJoiningTimeMs: Long,
     enableDecoderFallback: Boolean,
@@ -40,6 +91,7 @@ internal class DolbyVisionFallbackVideoRenderer(
     private val onHdr10RewriteApplied: ((DolbyVisionProfile) -> Unit)? = null
 ) : MediaCodecVideoRenderer(
     context,
+    codecAdapterFactory,
     mediaCodecSelector,
     allowedJoiningTimeMs,
     enableDecoderFallback,
@@ -73,6 +125,9 @@ internal class DolbyVisionFallbackVideoRenderer(
     }
 
     override fun supportsFormat(mediaCodecSelector: MediaCodecSelector, format: Format): Int {
+        if (!hdr10FallbackActive()) {
+            return super.supportsFormat(mediaCodecSelector, format)
+        }
         val (effective, _) = rewriteFormatIfNeeded(format)
         return super.supportsFormat(mediaCodecSelector, effective)
     }
@@ -82,11 +137,18 @@ internal class DolbyVisionFallbackVideoRenderer(
         decoderInputFormat: Format,
         requiresSecureDecoder: Boolean
     ): List<MediaCodecInfo> {
+        if (!hdr10FallbackActive()) {
+            return super.getDecoderInfos(mediaCodecSelector, decoderInputFormat, requiresSecureDecoder)
+        }
         val (effective, _) = rewriteFormatIfNeeded(decoderInputFormat)
         return super.getDecoderInfos(mediaCodecSelector, effective, requiresSecureDecoder)
     }
 
     override fun onInputFormatChanged(formatHolder: FormatHolder): DecoderReuseEvaluation? {
+        if (!hdr10FallbackActive()) {
+            activeStrippedProfile = DolbyVisionProfile.NONE
+            return super.onInputFormatChanged(formatHolder)
+        }
         val fmt = formatHolder.format
         if (fmt != null) {
             val (effective, profile) = rewriteFormatIfNeeded(fmt)
@@ -103,8 +165,8 @@ internal class DolbyVisionFallbackVideoRenderer(
 
     override fun onQueueInputBuffer(buffer: DecoderInputBuffer) {
         val profile = activeStrippedProfile
-        if (hdr10FallbackActive() &&
-            profile != DolbyVisionProfile.NONE &&
+        if (profile != DolbyVisionProfile.NONE &&
+            hdr10FallbackActive() &&
             !buffer.isEncrypted &&
             !buffer.isEndOfStream
         ) {
@@ -140,7 +202,8 @@ internal class DolbyVisionFallbackVideoRenderer(
 
 /**
  * RenderersFactory unifying the 4-level video fallback ladder while preserving FFmpeg
- * software audio decoding (`EXTENSION_RENDERER_MODE_ON` via `media3-ffmpeg-decoder`).
+ * software audio decoding (`EXTENSION_RENDERER_MODE_ON` via `media3-ffmpeg-decoder`)
+ * and exact [DefaultRenderersFactory.getCodecAdapterFactory] wiring.
  */
 @OptIn(UnstableApi::class)
 internal class QplayerRenderersFactory(
@@ -167,6 +230,7 @@ internal class QplayerRenderersFactory(
         out.add(
             DolbyVisionFallbackVideoRenderer(
                 context = context,
+                codecAdapterFactory = codecAdapterFactory,
                 mediaCodecSelector = mediaCodecSelector,
                 allowedJoiningTimeMs = allowedVideoJoiningTimeMs,
                 enableDecoderFallback = enableDecoderFallback,
