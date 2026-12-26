@@ -64,6 +64,8 @@ import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.layout.wrapContentWidth
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
@@ -193,6 +195,7 @@ import androidx.media3.ui.AspectRatioFrameLayout
 import androidx.media3.ui.PlayerView
 import com.quarkbox.app.QuarkBoxApp
 import com.quarkbox.app.data.AudioTrackLabelHelper
+import com.quarkbox.app.data.EmbyChapterInfo
 import com.quarkbox.app.data.EmbyProgressReconciler
 import com.quarkbox.app.data.LOCAL_LIBRARY_SOURCE_ID
 import com.quarkbox.app.data.LocalStreamProxy
@@ -3907,6 +3910,9 @@ private fun CinemaPlayerRoot(
                                 tag = "speed",
                                 onFocusedTagChange = { focusedRoundTag = it },
                                 highlight = playbackSpeed != 1.0f,
+                                activeBadgeText = if (playbackSpeed != 1.0f) {
+                                    if (playbackSpeed % 1f == 0f) "${playbackSpeed.toInt()}×" else "${playbackSpeed}×"
+                                } else null,
                                 diameter = btnSize,
                                 focusRequester = pillFocusRequesters[DrawerType.SPEED],
                                 onClick = { activeDrawer = DrawerType.SPEED }
@@ -3947,15 +3953,26 @@ private fun CinemaPlayerRoot(
                         }
                     }
 
-                    Spacer(Modifier.height(5.dp))
+                    Spacer(Modifier.height(10.dp))
 
                     // 层2：全宽细进度条（默认焦点在此；左右快进/快退，UP 进上方菜单按钮排）
+                    // 仅当 Emby 存在真实章节数据时启用章节分段与章节名预览；夸克/115/SMB/WebDAV 等保持完整整条
+                    val activeEmbyChapters = remember(isEmby, currentFile, mediaItem?.embyDetail) {
+                        PlayerChapterScrubberHelper.resolveEmbyChapters(
+                            isEmby = isEmby,
+                            fileChapters = currentFile?.embyChapters,
+                            detailChapters = mediaItem?.embyDetail?.chapters
+                        )
+                    }
                     CinemaScrubberBar(
                         progress = if (durationMs > 0L) (positionMs.toFloat() / durationMs.toFloat()).coerceIn(0f, 1f) else 0f,
                         buffered = if (durationMs > 0L) (bufferedMs.toFloat() / durationMs.toFloat()).coerceIn(0f, 1f) else 0f,
                         isScrubbing = isScrubbing,
                         previewMs = if (isScrubbing) scrubTargetMs.takeIf { it > 0L } else null,
                         previewOffsetMs = if (isScrubbing) scrubTargetMs - scrubAnchorMs else null,
+                        chapters = activeEmbyChapters,
+                        durationMs = durationMs,
+                        currentPositionMs = positionMs,
                         focusRequester = scrubberFocus,
                         onFocusedChanged = { scrubberFocused = it },
                         onScrubChange = { frac ->
@@ -4687,8 +4704,49 @@ private fun CinemaPlayerRoot(
     }
 }
 
+/**
+ * 纯 Kotlin 播放页 Emby 真实章节分段助手（便于 JVM 单元测试）：
+ * - 仅当来源为 Emby 且存在真实章节数据（≥ 2 段、总时长有效）时输出分段刻度；
+ * - 夸克 / 115 / SMB / WebDAV 或无章节影片一律返回空，绝不造假分段。
+ */
+internal object PlayerChapterScrubberHelper {
+    fun resolveEmbyChapters(
+        isEmby: Boolean,
+        fileChapters: List<EmbyChapterInfo>?,
+        detailChapters: List<EmbyChapterInfo>?
+    ): List<EmbyChapterInfo> {
+        if (!isEmby) return emptyList()
+        val raw = fileChapters?.takeIf { it.isNotEmpty() } ?: detailChapters.orEmpty()
+        return raw
+            .filter { it.startPositionMs >= 0L }
+            .sortedBy { it.startPositionMs }
+    }
+
+    /** 返回 (0, 1) 区间内的章节切分点（不含 0 起点与结尾边界）；不足 2 段或无有效时长返回空。 */
+    fun chapterNotchFractions(
+        chapters: List<EmbyChapterInfo>,
+        durationMs: Long
+    ): List<Float> {
+        if (durationMs <= 0L || chapters.size < 2) return emptyList()
+        return chapters
+            .map { (it.startPositionMs.toFloat() / durationMs.toFloat()).coerceIn(0f, 1f) }
+            .filter { it > 0.008f && it < 0.992f }
+            .distinct()
+    }
+
+    /** 查找当前播放/快进时间戳所在的真实章节名；无章节返回 null。 */
+    fun activeChapterName(
+        chapters: List<EmbyChapterInfo>,
+        positionMs: Long
+    ): String? {
+        if (chapters.isEmpty() || positionMs < 0L) return null
+        val matched = chapters.lastOrNull { it.startPositionMs <= positionMs } ?: chapters.firstOrNull()
+        return matched?.name?.trim()?.takeIf { it.isNotEmpty() }
+    }
+}
+
 @Composable
-private fun CinemaScrubberBar(
+internal fun CinemaScrubberBar(
     progress: Float,
     buffered: Float,
     isScrubbing: Boolean,
@@ -4696,6 +4754,9 @@ private fun CinemaScrubberBar(
     onScrubFinish: (Float) -> Unit,
     previewMs: Long? = null,
     previewOffsetMs: Long? = null,
+    chapters: List<EmbyChapterInfo> = emptyList(),
+    durationMs: Long = 0L,
+    currentPositionMs: Long = 0L,
     focusRequester: FocusRequester? = null,
     onFocusedChanged: (Boolean) -> Unit = {},
     modifier: Modifier = Modifier
@@ -4704,14 +4765,29 @@ private fun CinemaScrubberBar(
     var isTouchDragging by remember { mutableStateOf(false) }
     val shownProgress = if (isTouchDragging) dragFraction else progress
     var barWidthPx by remember { mutableIntStateOf(0) }
+    var bubbleWidthPx by remember { mutableIntStateOf(0) }
     val interaction = remember { MutableInteractionSource() }
     val isFocused by interaction.collectIsFocusedAsState()
     val showActive = isScrubbing || isFocused
+    val trackHeightDp by animateDpAsState(
+        targetValue = if (showActive) 6.dp else 3.dp,
+        animationSpec = tween(durationMillis = 150),
+        label = "scrubberTrackH"
+    )
+    val chapterNotches = remember(chapters, durationMs) {
+        PlayerChapterScrubberHelper.chapterNotchFractions(chapters, durationMs)
+    }
+    val displayPreviewMs = previewMs ?: if (showActive && chapterNotches.isNotEmpty() && durationMs > 0L) {
+        currentPositionMs
+    } else null
+    val activeChapterTitle = remember(chapters, displayPreviewMs) {
+        displayPreviewMs?.let { PlayerChapterScrubberHelper.activeChapterName(chapters, it) }
+    }
 
     Box(
         contentAlignment = Alignment.Center,
         modifier = modifier
-            .height(14.dp)
+            .height(18.dp)
             .then(if (focusRequester != null) Modifier.focusRequester(focusRequester) else Modifier)
             .onFocusChanged { onFocusedChanged(it.isFocused) }
             .focusable(interactionSource = interaction)
@@ -4760,10 +4836,10 @@ private fun CinemaScrubberBar(
         Canvas(
             modifier = Modifier
                 .fillMaxWidth()
-                .height(16.dp)
+                .height(18.dp)
         ) {
-            // v75 Qplayer 进度条：未聚焦 3.5dp 细腻轨道；聚焦/拖动加粗到 5dp 并浮出纯白拇指 + 柔光
-            val trackH = if (showActive) 5.dp.toPx() else 3.5.dp.toPx()
+            // v76 审计 #3：未聚焦 3dp 细腻轨道；聚焦/拖动加粗至 6dp + 纯白大拇指点 + 柔和白光
+            val trackH = trackHeightDp.toPx()
             val cy = size.height / 2f
             val corner = CornerRadius(trackH / 2f, trackH / 2f)
 
@@ -4793,65 +4869,102 @@ private fun CinemaScrubberBar(
                     cornerRadius = corner
                 )
             }
-            // 常态不显示拇指；聚焦/拖动时出现纯白小圆点
+            // 仅当 Emby 存在真实章节数据时画 2dp 深色细缺口分段；无章节来源保持完整整条
+            if (chapterNotches.isNotEmpty()) {
+                val notchW = 2.dp.toPx()
+                chapterNotches.forEach { frac ->
+                    val nx = (size.width * frac - notchW / 2f).coerceIn(0f, (size.width - notchW).coerceAtLeast(0f))
+                    drawRect(
+                        color = Color(0xEB08090C),
+                        topLeft = Offset(nx, cy - trackH / 2f),
+                        size = Size(notchW, trackH)
+                    )
+                }
+            }
+            // 常态不显示拇指；聚焦/拖动时出现纯白圆点 + 柔光环
             if (showActive) {
                 val thumbX = playW.coerceIn(0f, size.width)
                 drawCircle(
-                    color = Color.White.copy(alpha = 0.24f),
-                    radius = 9.5.dp.toPx(),
+                    color = Color.White.copy(alpha = 0.28f),
+                    radius = 11.dp.toPx(),
                     center = Offset(thumbX, cy)
                 )
                 drawCircle(
                     color = Color.White,
-                    radius = 5.dp.toPx(),
+                    radius = 6.dp.toPx(),
                     center = Offset(thumbX, cy)
                 )
             }
         }
 
-        // 拖动预览胶囊：「目标时间 · 偏移量」（统一圆角胶囊）
-        if (previewMs != null && barWidthPx > 0) {
+        // 拖动/Emby 章节预览胶囊：「[章节名 |] 目标时间 [±偏移]」
+        if (displayPreviewMs != null && barWidthPx > 0) {
             val density = LocalDensity.current
             val barWidthDp = with(density) { barWidthPx.toDp() }
-            val bubbleW = 128.dp
+            val bubbleW = if (bubbleWidthPx > 0) with(density) { bubbleWidthPx.toDp() } else 148.dp
             val xDp = with(density) { (shownProgress.coerceIn(0f, 1f) * barWidthPx).toDp() }
             val bubbleX = (xDp - bubbleW / 2f).coerceIn(0.dp, (barWidthDp - bubbleW).coerceAtLeast(0.dp))
             val offsetText = previewOffsetMs?.let { off ->
                 val sign = if (off >= 0L) "+" else "-"
-                " · $sign${formatDurationMs(abs(off))}"
+                " $sign${formatDurationMs(abs(off))}"
             }.orEmpty()
-            Box(
-                contentAlignment = Alignment.Center,
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(7.dp),
                 modifier = Modifier
                     .align(Alignment.TopStart)
-                    .offset(x = bubbleX, y = (-28).dp)
-                    .size(width = bubbleW, height = 22.dp)
-                    .clip(RoundedCornerShape(50))
-                    .background(Color(0xEB18181C))
-                    .border(1.dp, Color.White.copy(alpha = 0.16f), RoundedCornerShape(50))
+                    .offset(x = bubbleX, y = (-32).dp)
+                    .wrapContentWidth()
+                    .widthIn(min = 96.dp, max = 300.dp)
+                    .onSizeChanged { bubbleWidthPx = it.width }
+                    .height(26.dp)
+                    .clip(RoundedCornerShape(8.dp))
+                    .background(Color(0xEB10131A))
+                    .border(1.dp, Color.White.copy(alpha = 0.22f), RoundedCornerShape(8.dp))
+                    .padding(horizontal = 10.dp)
             ) {
+                if (!activeChapterTitle.isNullOrBlank()) {
+                    Text(
+                        text = activeChapterTitle,
+                        color = Color.White.copy(alpha = 0.78f),
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.Medium,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.widthIn(max = 148.dp)
+                    )
+                    Box(
+                        modifier = Modifier
+                            .width(1.dp)
+                            .height(11.dp)
+                            .background(Color.White.copy(alpha = 0.22f))
+                    )
+                }
                 Text(
-                    text = "${formatDurationMs(previewMs)}$offsetText",
-                    color = Color(0xFFF2F2F7),
-                    fontSize = 10.5.sp,
-                    lineHeight = 12.sp,
-                    fontWeight = FontWeight.SemiBold,
+                    text = "${formatDurationMs(displayPreviewMs)}$offsetText",
+                    color = Color.White,
+                    fontSize = 12.sp,
+                    lineHeight = 14.sp,
+                    fontWeight = FontWeight.Bold,
                     fontFamily = FontFamily.Monospace,
-                    maxLines = 1
+                    maxLines = 1,
+                    softWrap = false
                 )
             }
         }
     }
 }
 
-/** v75 Qplayer 统一风格底部圆形控制按钮：
- *  - 未聚焦：深色半透明玻璃底（#18181C @74%）+ 白 16% 细描边；启用项（highlight）用白 20% 提亮底与聚焦纯白清晰区分；
- *  - 聚焦：纯白实底 + 深色图标 + 1.08 轻放大 + 上方圆角胶囊功能标签；150ms 平滑颜色过渡。 */
+/** v76 审计 #3 三态圆形控制按钮（照 audit_preview_3）：
+ *  - 未开启态：深色半透底（#18181C @74%）+ 白 16% 细描边；
+ *  - 已开启态（highlight && !focused）：20% 白底 + 35% 白描边 + 底部居中 4dp 纯白小白点（倍速等支持微标）；
+ *  - 聚焦态：纯白实底 + 深色图标 + 1.08 轻放大 + 上方清晰胶囊功能标签（11.5sp）。 */
 @Composable
-private fun PlayerRoundButton(
+internal fun PlayerRoundButton(
     icon: androidx.compose.ui.graphics.vector.ImageVector,
     label: String,
     highlight: Boolean = false,
+    activeBadgeText: String? = null,
     enabled: Boolean = true,
     focusRequester: FocusRequester? = null,
     tag: String? = null,
@@ -4874,8 +4987,8 @@ private fun PlayerRoundButton(
     val bgColor by animateColorAsState(
         targetValue = when {
             !enabled -> Color.White.copy(alpha = 0.06f)
-            focused -> Color.White
-            highlight -> Color.White.copy(alpha = 0.22f)
+            focused -> Color(0xFFF2F2F7)
+            highlight -> Color.White.copy(alpha = 0.20f)
             else -> Color(0xBD18181C)
         },
         animationSpec = tween(durationMillis = 150),
@@ -4885,7 +4998,7 @@ private fun PlayerRoundButton(
         targetValue = when {
             !enabled -> Color.White.copy(alpha = 0.08f)
             focused -> Color.White
-            highlight -> Color.White.copy(alpha = 0.36f)
+            highlight -> Color.White.copy(alpha = 0.35f)
             else -> Color.White.copy(alpha = 0.16f)
         },
         animationSpec = tween(durationMillis = 150),
@@ -4930,31 +5043,54 @@ private fun PlayerRoundButton(
                 .border(width = 1.dp, color = borderColor, shape = CircleShape)
                 .clickable(enabled = enabled, interactionSource = remember { MutableInteractionSource() }, indication = null, onClick = onClick)
         ) {
-            Icon(
-                imageVector = icon,
-                contentDescription = label,
-                tint = iconTint,
-                modifier = Modifier.size(diameter * 0.54f)
+            if (!focused && highlight && !activeBadgeText.isNullOrBlank()) {
+                Text(
+                    text = activeBadgeText,
+                    color = Color.White,
+                    fontSize = 10.sp,
+                    fontWeight = FontWeight.Bold,
+                    maxLines = 1,
+                    softWrap = false
+                )
+            } else {
+                Icon(
+                    imageVector = icon,
+                    contentDescription = label,
+                    tint = iconTint,
+                    modifier = Modifier.size(diameter * 0.54f)
+                )
+            }
+        }
+
+        // 已开启未聚焦态：底部居中 4dp 纯白微光圆点，与未开启态、纯白聚焦态三态清晰可分
+        if (highlight && enabled && !focused) {
+            Box(
+                modifier = Modifier
+                    .align(Alignment.BottomCenter)
+                    .offset(y = 6.dp)
+                    .size(4.dp)
+                    .clip(CircleShape)
+                    .background(Color.White)
             )
         }
 
-        // 聚焦时按钮上方居中浮出 Qplayer 统一风格胶囊标签
+        // 聚焦时按钮上方居中浮出清晰胶囊标签
         if (labelAlpha > 0.01f) {
             Box(
                 contentAlignment = Alignment.Center,
                 modifier = Modifier
                     .align(Alignment.TopCenter)
                     .graphicsLayer { alpha = labelAlpha }
-                    .offset(y = -(diameter + 4.dp))
+                    .offset(y = -(diameter + 5.dp))
                     .clip(RoundedCornerShape(50))
-                    .background(Color(0xEB18181C))
-                    .border(1.dp, Color.White.copy(alpha = 0.16f), RoundedCornerShape(50))
+                    .background(Color(0xF214171F))
+                    .border(1.dp, Color.White.copy(alpha = 0.18f), RoundedCornerShape(50))
                     .padding(horizontal = 10.dp, vertical = 3.dp)
             ) {
                 Text(
                     text = label,
                     color = Color(0xFFF2F2F7),
-                    fontSize = 10.5.sp,
+                    fontSize = 11.5.sp,
                     fontWeight = FontWeight.SemiBold,
                     maxLines = 1,
                     softWrap = false

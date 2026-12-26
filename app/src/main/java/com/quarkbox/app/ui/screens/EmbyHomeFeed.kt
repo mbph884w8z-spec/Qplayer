@@ -945,11 +945,6 @@ internal fun EmbyPosterCard(
                 .aspectRatio(2f / 3f)
                 .clip(shape)
                 .background(Color(0xFF23262E))
-                .border(
-                    width = if (focused) 1.5.dp else 0.5.dp,
-                    color = if (focused) Color.White.copy(alpha = 0.85f) else Color.White.copy(alpha = 0.12f),
-                    shape = shape
-                )
         ) {
             if (item.posterModel != null) {
                 SubcomposeAsyncImage(
@@ -984,6 +979,24 @@ internal fun EmbyPosterCard(
                     modifier = Modifier
                         .fillMaxSize()
                         .background(Color.White.copy(alpha = 0.08f))
+                )
+                val innerShape = RoundedCornerShape((cornerRadius - 2.5.dp).coerceAtLeast(2.dp))
+                Box(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .padding(2.5.dp)
+                        .border(1.dp, Color.Black.copy(alpha = 0.42f), innerShape)
+                )
+                Box(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .border(2.5.dp, Color.White, shape)
+                )
+            } else {
+                Box(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .border(0.5.dp, Color.White.copy(alpha = 0.12f), shape)
                 )
             }
         }

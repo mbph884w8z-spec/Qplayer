@@ -629,7 +629,6 @@ private fun CategoryFeed(
                         firstCardFocusRequester = if (recentRowVisible) firstRowFocusRequester else null,
                         modifier = Modifier
                             .fillMaxWidth()
-                            .padding(horizontal = adaptive.horizontalPadding + 20.dp)
                             .padding(bottom = 8.dp)
                     )
                 }
@@ -1393,8 +1392,13 @@ internal fun ImmersivePosterCard(
                 scaleY = scale
                 translationY = liftPx
                 alpha = cardAlpha
-                if (strongFocus) {
-                    shadowElevation = elevationPx
+                val effectiveShadow = when {
+                    strongFocus -> elevationPx
+                    effectivelyFocused -> 14.dp.toPx()
+                    else -> 0f
+                }
+                if (effectiveShadow > 0f) {
+                    shadowElevation = effectiveShadow
                     shape = posterShape
                     clip = false
                     if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.P) {
@@ -1423,31 +1427,15 @@ internal fun ImmersivePosterCard(
                     .clip(posterShape)
                     // 缺图时的兜底底色（深灰玻璃底，由 FallbackPosterArt 接管内容）
                     .background(Color(0xFF23262E))
-                    .then(
-                        when {
-                            effectivelyFocused && strongFocus && libMetrics != null -> {
-                                Modifier.border(
-                                    libMetrics.posterWallFocusRingWidth,
-                                    com.quarkbox.app.ui.library.LibraryColors.AccentLight,
-                                    posterShape
-                                )
-                            }
-                            effectivelyFocused -> {
-                                // 聚焦：一圈很淡的白色细描边（不做粗边框/重阴影）
-                                Modifier.border(1.dp, Color.White.copy(alpha = 0.35f), posterShape)
-                            }
-                            else -> Modifier
-                        }
-                    )
             ) {
                 PosterArtwork(item = item, store = store, modifier = Modifier.fillMaxSize())
 
-                // 3.2 聚焦提亮：白色薄纱叠加，靠「变亮 + 放大」区分层级
+                // 3.2 聚焦提亮 + v76 审计 #4：强化纯白聚焦描边 + 极细内暗边，亮色海报上绝不隐身
                 if (effectivelyFocused) {
                     Box(
                         modifier = Modifier
                             .fillMaxSize()
-                            .background(Color.White.copy(alpha = 0.10f))
+                            .background(Color.White.copy(alpha = 0.08f))
                     )
                     if (strongFocus) {
                         Box(
@@ -1461,6 +1449,19 @@ internal fun ImmersivePosterCard(
                                 )
                         )
                     }
+                    val ringW = if (strongFocus && libMetrics != null) libMetrics.posterWallFocusRingWidth else 2.5.dp
+                    val innerShape = RoundedCornerShape((cornerRadius - ringW).coerceAtLeast(2.dp))
+                    Box(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .padding(ringW)
+                            .border(1.dp, Color.Black.copy(alpha = 0.42f), innerShape)
+                    )
+                    Box(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .border(ringW, Color.White, posterShape)
+                    )
                 }
 
                 // 榜单排名数字：白色 85%，字号约为卡片宽度的 25%，压在海报图上层左上角
@@ -1557,24 +1558,31 @@ private fun RecentPlaybackRow(
         }
     }
 
-    Column(modifier = modifier) {
-        Row(verticalAlignment = Alignment.CenterVertically) {
-            Icon(
-                Icons.Rounded.History,
-                null,
-                tint = ObsidianColors.TextSecondary,
-                modifier = Modifier.size(14.dp)
+    val scale = tvUiScale()
+    val safeMargin = with(LocalDensity.current) { (LocalConfiguration.current.screenWidthDp * 0.04f).dp }
+
+    Column(
+        modifier = modifier.padding(top = (28f * scale).dp)
+    ) {
+        // v76 审计 #4：分区标题字号与「媒体分类 / 精选分类 / Emby 最近播放」完全对齐
+        Text(
+            text = title,
+            color = Color.White,
+            fontWeight = FontWeight.Bold,
+            fontSize = (LocalConfiguration.current.screenHeightDp * 0.025f).coerceAtLeast(16f).sp,
+            modifier = Modifier.padding(horizontal = safeMargin)
+        )
+        Spacer(Modifier.height((14f * scale).dp))
+        LazyRow(
+            state = rowListState,
+            horizontalArrangement = Arrangement.spacedBy((14f * scale).dp),
+            contentPadding = PaddingValues(
+                start = safeMargin,
+                end = safeMargin,
+                top = (10f * scale).dp,
+                bottom = (16f * scale).dp
             )
-            Spacer(Modifier.width(6.dp))
-            Text(
-                title,
-                color = Color.White.copy(alpha = 0.85f),
-                fontWeight = FontWeight.SemiBold,
-                fontSize = 12.5.sp
-            )
-        }
-        Spacer(Modifier.height(6.dp))
-        LazyRow(state = rowListState, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+        ) {
             itemsIndexed(entries, key = { _, it -> it.first.id }) { idx, (item, prog) ->
                 RecentPlaybackCard(
                     item = item,

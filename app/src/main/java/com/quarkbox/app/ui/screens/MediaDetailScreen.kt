@@ -234,7 +234,8 @@ fun MediaDetailScreen(
     onItemUpdated: (MediaItem) -> Unit,
     onOpenItem: (MediaItem) -> Unit = {},
     preloadedCast: List<MetadataService.CastMember>? = null,
-    preloadedEpisodes: List<MetadataService.EpisodeInfo>? = null
+    preloadedEpisodes: List<MetadataService.EpisodeInfo>? = null,
+    initialSeasonMenuOpen: Boolean = false
 ) {
     val isEmbySource = parseEmbyRecordId(item.provider) != null
     var showRematchDialog by remember { mutableStateOf(false) }
@@ -359,7 +360,8 @@ fun MediaDetailScreen(
     // 因此先 scrollToItem(0) 归零，再请求播放按钮焦点（播放按钮在首屏内，不会再触发滚动）。
     val playFocus = remember { FocusRequester() }
     val listState = rememberLazyListState()
-    LaunchedEffect(item.id) {
+    LaunchedEffect(item.id, initialSeasonMenuOpen) {
+        if (initialSeasonMenuOpen) return@LaunchedEffect
         kotlinx.coroutines.delay(100L)
         runCatching {
             // 请求焦点后，焦点系统会触发一次 bringIntoView 动画把列表滚 ~200-250px；
@@ -548,6 +550,7 @@ fun MediaDetailScreen(
                         playFocus = playFocus,
                         editFocus = editTriggerFocus,
                         onPlay = { primaryFile?.let { onPlay(item, it) } },
+                        initialSeasonMenuOpen = initialSeasonMenuOpen,
                         // 回归保障：从剧集区向上回到首屏控件（播放/编辑/季选择）时，
                         // 焦点系统的 bringIntoView 只做最小滚动（标题可能仍被裁切）。
                         // 首屏任一控件重新获得焦点后，把列表拉回顶部，标题区完整可见。
@@ -675,11 +678,12 @@ private fun PlayPrimaryButton(
     width: Dp,
     modifier: Modifier = Modifier,
     focusRequester: FocusRequester? = null,
+    suppressFocusHighlight: Boolean = false,
     onFocused: () -> Unit = {},
     // H8 小尾巴修正：下键回调（多季内容返回 true 表示已显式落焦季选择器，拦截默认搜索）
     onDown: () -> Boolean = { false }
 ) {
-    // H17：单行紧凑版白色实心胶囊播放键（尺寸比 H16 收小一档）。三种内容全部来自真实 WatchProgress：
+    // H17：单行紧凑版胶囊播放键。三种内容全部来自真实 WatchProgress：
     //  - 只有「属于当前播放文件、看过 >10 秒、未播完、总时长有效（能算出剩余时间）」的记录才算看过一部分；
     //  - 无记录 / 已播完 / 记录属于别的集 / 时长缺失 → 一律按没看过处理，不编造进度、剩余时间或集数。
     val resume = progress?.takeIf {
@@ -699,40 +703,41 @@ private fun PlayPrimaryButton(
 
     val interaction = remember { MutableInteractionSource() }
     val focused by interaction.collectIsFocusedAsState()
-    // v75：播放键与编辑键焦点区分（同一时刻仅聚焦键白底，150ms 平滑颜色过渡）
-    // - 聚焦：纯白底 + 浅灰满高进度填充 + 黑色图标与文字
-    // - 未聚焦：半透明灰底（白 20%）+ 白色（85%）左向右进度填充 + 白色图标与文字
+    val effectiveFocused = focused && !suppressFocusHighlight
+    // v76 审计 #2 单焦点规范（整屏同一时刻仅唯一纯白实底）：
+    // - 聚焦：纯白实底 + 浅灰满高进度填充 + 黑色图标与文字
+    // - 失焦 / 选季菜单展开：退为 18% 白透底 + 24% 柔白续播进度填充 + 28% 白细描边 + 白色文字
     val scaleAnim by animateFloatAsState(
-        targetValue = if (focused) 1.04f else 1f,
+        targetValue = if (effectiveFocused) 1.04f else 1f,
         animationSpec = tween(durationMillis = 150),
         label = "playBtnScale"
     )
     val shadowAnim by animateDpAsState(
-        targetValue = if (focused) 24.dp else 0.dp,
+        targetValue = if (effectiveFocused) 24.dp else 0.dp,
         animationSpec = tween(durationMillis = 150),
         label = "playBtnShadow"
     )
     val bgColor by animateColorAsState(
-        targetValue = if (focused) Color.White else Color.White.copy(alpha = 0.20f),
+        targetValue = if (effectiveFocused) Color.White else Color.White.copy(alpha = 0.18f),
         animationSpec = tween(durationMillis = 150),
         label = "playBtnBg"
     )
     val contentColor by animateColorAsState(
-        targetValue = if (focused) Color(0xFF12151C) else Color.White,
+        targetValue = if (effectiveFocused) Color(0xFF12151C) else Color.White,
         animationSpec = tween(durationMillis = 150),
         label = "playBtnContent"
     )
     val progressFillColor by animateColorAsState(
-        targetValue = if (focused) Color(0xFFC9CED8) else Color.White.copy(alpha = 0.45f),
+        targetValue = if (effectiveFocused) Color(0xFFC9CED8) else Color.White.copy(alpha = 0.24f),
         animationSpec = tween(durationMillis = 150),
         label = "playBtnProgress"
     )
     val borderColor by animateColorAsState(
-        targetValue = if (focused) Color.White else Color.White.copy(alpha = 0.16f),
+        targetValue = if (effectiveFocused) Color.White else Color.White.copy(alpha = 0.28f),
         animationSpec = tween(durationMillis = 150),
         label = "playBtnBorder"
     )
-    val unfocusedTextShadow = if (!focused && resume != null && progressFraction > 0f) {
+    val unfocusedTextShadow = if (!effectiveFocused && resume != null && progressFraction > 0f) {
         androidx.compose.ui.graphics.Shadow(
             color = Color.Black.copy(alpha = 0.50f),
             offset = Offset(0f, 1f),
@@ -1025,6 +1030,7 @@ private fun DetailHero(
     playFocus: FocusRequester,
     editFocus: FocusRequester? = null,
     onPlay: () -> Unit,
+    initialSeasonMenuOpen: Boolean = false,
     onHeroControlFocused: () -> Unit = {}
 ) {
     val scale = tvUiScale()
@@ -1043,6 +1049,7 @@ private fun DetailHero(
     // H8 小尾巴修正：播放按钮「下键」确定性落到季选择器——默认几何搜索在
     // 播放按钮下方有季选择器和剧集卡两个候选，实测会随机落进剧集行直接触发播放。
     val seasonTriggerFocus = remember { FocusRequester() }
+    var seasonMenuOpen by remember(item.id, initialSeasonMenuOpen) { mutableStateOf(initialSeasonMenuOpen) }
 
     Box(
         modifier = Modifier
@@ -1068,6 +1075,7 @@ private fun DetailHero(
                         onClick = onPlay,
                         width = playWidth,
                         focusRequester = playFocus,
+                        suppressFocusHighlight = seasonMenuOpen,
                         onFocused = onHeroControlFocused,
                         // 多季内容时：下键显式交给季选择器（返回 false 则回退默认几何搜索）
                         onDown = if (seasons.size > 1) {
@@ -1078,7 +1086,7 @@ private fun DetailHero(
                     )
                 }
 
-                // 次级键一行：深色半透明胶囊（黑底 40% 透明 + 白字），与播放键同宽；
+                // 次级键一行：深色半透明胶囊，与播放键同宽；
                 // Emby 来源仅隐藏「编辑 / 识别」按钮，其余版式保持完全一致
                 val showSeason = seasons.size > 1
                 if (showSeason || allowEdit) {
@@ -1097,7 +1105,9 @@ private fun DetailHero(
                                 onSelected = onSeasonSelected,
                                 modifier = Modifier.width(if (allowEdit) halfWidth else playWidth),
                                 onFocused = onHeroControlFocused,
-                                externalFocusRequester = seasonTriggerFocus
+                                externalFocusRequester = seasonTriggerFocus,
+                                initialOpen = initialSeasonMenuOpen,
+                                onOpenChanged = { seasonMenuOpen = it }
                             )
                         }
                         if (allowEdit) {
@@ -1108,6 +1118,7 @@ private fun DetailHero(
                                 modifier = Modifier
                                     .width(if (showSeason) halfWidth else playWidth)
                                     .then(if (editFocus != null) Modifier.focusRequester(editFocus) else Modifier),
+                                suppressFocusHighlight = seasonMenuOpen,
                                 onFocused = onHeroControlFocused
                             )
                         }
@@ -1280,32 +1291,34 @@ private fun GlassPillButton(
     label: String,
     onClick: () -> Unit,
     modifier: Modifier = Modifier,
+    suppressFocusHighlight: Boolean = false,
     onFocused: () -> Unit = {}
 ) {
     val interaction = remember { MutableInteractionSource() }
     val focused by interaction.collectIsFocusedAsState()
+    val effectiveFocused = focused && !suppressFocusHighlight
     val scaleAnim by animateFloatAsState(
-        targetValue = if (focused) 1.04f else 1f,
+        targetValue = if (effectiveFocused) 1.04f else 1f,
         animationSpec = tween(durationMillis = 150),
         label = "pillBtnScale"
     )
     val shadowAnim by animateDpAsState(
-        targetValue = if (focused) 10.dp else 0.dp,
+        targetValue = if (effectiveFocused) 10.dp else 0.dp,
         animationSpec = tween(durationMillis = 150),
         label = "pillBtnShadow"
     )
     val bgColor by animateColorAsState(
-        targetValue = if (focused) Color.White else Color.White.copy(alpha = 0.20f),
+        targetValue = if (effectiveFocused) Color.White else Color.White.copy(alpha = 0.16f),
         animationSpec = tween(durationMillis = 150),
         label = "pillBtnBg"
     )
     val borderColor by animateColorAsState(
-        targetValue = if (focused) Color.White else Color.White.copy(alpha = 0.16f),
+        targetValue = if (effectiveFocused) Color.White else Color.White.copy(alpha = 0.18f),
         animationSpec = tween(durationMillis = 150),
         label = "pillBtnBorder"
     )
     val contentColor by animateColorAsState(
-        targetValue = if (focused) Color(0xFF12151C) else Color.White,
+        targetValue = if (effectiveFocused) Color(0xFF12151C) else Color.White,
         animationSpec = tween(durationMillis = 150),
         label = "pillBtnFg"
     )
@@ -1364,9 +1377,17 @@ private fun SeasonSelector(
     onSelected: (Int) -> Unit,
     modifier: Modifier = Modifier,
     onFocused: () -> Unit = {},
-    externalFocusRequester: FocusRequester? = null
+    externalFocusRequester: FocusRequester? = null,
+    initialOpen: Boolean = false,
+    onOpenChanged: (Boolean) -> Unit = {}
 ) {
     var open by remember { mutableStateOf(false) }
+    LaunchedEffect(initialOpen) {
+        if (initialOpen) {
+            kotlinx.coroutines.delay(350L)
+            open = true
+        }
+    }
     var menuWasOpen by remember { mutableStateOf(false) }
     var triggerRect by remember { mutableStateOf(IntRect.Zero) }
     val interaction = remember { MutableInteractionSource() }
@@ -1380,9 +1401,11 @@ private fun SeasonSelector(
     val overlayHost = LocalDetailOverlay.current
     val overlayOwner = remember { Any() }
     val latestOnSelected by rememberUpdatedState(onSelected)
+    val latestOnOpenChanged by rememberUpdatedState(onOpenChanged)
 
-    // 切季或 BACK 关闭后重试把焦点确认送回季选择器，防止重组吞焦
+    // 同步菜单开关态给上层 DetailHero（用于压制播放键/编辑键纯白高亮，确保单焦点）
     LaunchedEffect(open) {
+        latestOnOpenChanged(open)
         if (!open && menuWasOpen) {
             repeat(12) {
                 kotlinx.coroutines.delay(70L)
@@ -1460,12 +1483,20 @@ private fun SeasonSelector(
             label = "seasonTriggerShadow"
         )
         val triggerBg by animateColorAsState(
-            targetValue = if (triggerActive) Color.White else Color.White.copy(alpha = 0.20f),
+            targetValue = when {
+                triggerActive -> Color.White
+                open -> Color.White.copy(alpha = 0.16f)
+                else -> Color.White.copy(alpha = 0.16f)
+            },
             animationSpec = tween(durationMillis = 150),
             label = "seasonTriggerBg"
         )
         val triggerBorder by animateColorAsState(
-            targetValue = if (triggerActive) Color.White else Color.White.copy(alpha = 0.16f),
+            targetValue = when {
+                triggerActive -> Color.White
+                open -> Color.White.copy(alpha = 0.30f)
+                else -> Color.White.copy(alpha = 0.18f)
+            },
             animationSpec = tween(durationMillis = 150),
             label = "seasonTriggerBorder"
         )
@@ -1573,6 +1604,18 @@ private fun androidx.compose.foundation.layout.BoxScope.SeasonMenuOverlay(
     val x = relLeft.coerceIn(marginPx, maxX)
     val y = (relTop - menuHeightPx - gapPx).coerceAtLeast(marginPx)
 
+    val measured = menuSize.height > 0
+    val panelAlpha by animateFloatAsState(
+        targetValue = if (measured) 1f else 0f,
+        animationSpec = tween(durationMillis = 150),
+        label = "seasonMenuAlpha"
+    )
+    val panelScale by animateFloatAsState(
+        targetValue = if (measured) 1f else 0.94f,
+        animationSpec = tween(durationMillis = 160),
+        label = "seasonMenuScale"
+    )
+
     Box(
         modifier = Modifier
             .fillMaxSize()
@@ -1581,13 +1624,14 @@ private fun androidx.compose.foundation.layout.BoxScope.SeasonMenuOverlay(
                 hostSize = it.size
             }
     ) {
-        // 点击菜单外空白关闭
+        // 轻压暗底层 + 点击菜单外空白关闭，突出选季菜单内唯一纯白焦点
         Box(
             modifier = Modifier
                 .matchParentSize()
+                .background(Color.Black.copy(alpha = 0.32f * panelAlpha))
                 .pointerInput(Unit) { detectTapGestures(onTap = { onDismiss() }) }
         )
-        // 深色实心面板（接近纯黑、不透明）：圆角加大 + 柔和投影 + 1dp 细描边勾边
+        // 深色实心面板：从触发器上沿锚点轻缩放淡入
         Box(
             modifier = Modifier
                 .offset { IntOffset(x, y) }
@@ -1598,7 +1642,10 @@ private fun androidx.compose.foundation.layout.BoxScope.SeasonMenuOverlay(
                     shadowElevation = 22.dp.toPx()
                     shape = panelShape
                     clip = false
-                    alpha = if (menuSize.height > 0) 1f else 0f
+                    alpha = panelAlpha
+                    scaleX = panelScale
+                    scaleY = panelScale
+                    transformOrigin = TransformOrigin(0f, 1f)
                 }
                 .clip(panelShape)
                 .background(Color(0xFF0B0D12))

@@ -10,6 +10,8 @@ import androidx.activity.enableEdgeToEdge
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.animateDpAsState
+import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
@@ -37,10 +39,12 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.Cloud
+import androidx.compose.material.icons.rounded.Home
 import androidx.compose.material.icons.rounded.Movie
 import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material.icons.rounded.Settings
@@ -153,8 +157,8 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
 import java.io.File
 
-private enum class AppTab(val label: String, val icon: ImageVector) {
-    LIBRARY("片库", Icons.Rounded.Movie),
+internal enum class AppTab(val label: String, val icon: ImageVector) {
+    LIBRARY("首页", Icons.Rounded.Home),
     CLOUD("资源库", Icons.Rounded.Cloud),
     SEARCH("搜索", Icons.Rounded.Search),
     SETTINGS("设置", Icons.Rounded.Settings)
@@ -203,6 +207,13 @@ class MainActivity : ComponentActivity() {
                 "v75_detail_emby" -> com.quarkbox.app.ui.screens.V75DetailShowcase(isEmby = true)
                 "v76_hero_unfocused" -> com.quarkbox.app.ui.screens.V76HeroArrowsShowcase(heroFocused = false)
                 "v76_hero_focused" -> com.quarkbox.app.ui.screens.V76HeroArrowsShowcase(heroFocused = true)
+                "v76_nav_focus_bar" -> com.quarkbox.app.ui.screens.V76NavBarShowcase(focusZone = "nav", brightScene = false)
+                "v76_nav_focus_content" -> com.quarkbox.app.ui.screens.V76NavBarShowcase(focusZone = "content", brightScene = false)
+                "v76_nav_bright_bg" -> com.quarkbox.app.ui.screens.V76NavBarShowcase(focusZone = "nav", brightScene = true)
+                "v76_detail_season_menu" -> com.quarkbox.app.ui.screens.V76DetailSeasonMenuShowcase()
+                "v76_player_osd_scrubber" -> com.quarkbox.app.ui.screens.V76PlayerOsdShowcase(withEmbyChapters = false)
+                "v76_player_osd_chapters" -> com.quarkbox.app.ui.screens.V76PlayerOsdShowcase(withEmbyChapters = true)
+                "v76_home_bright_poster" -> com.quarkbox.app.ui.screens.V76HomeBrightPosterShowcase()
                 "v75_login_dialog" -> com.quarkbox.app.ui.screens.V75LoginDialogShowcase()
                 "v75_source_menu_short" -> com.quarkbox.app.ui.screens.V75SourceMenuShowcase(longNames = false)
                 "v75_source_menu_long" -> com.quarkbox.app.ui.screens.V75SourceMenuShowcase(longNames = true)
@@ -1124,42 +1135,40 @@ private fun QuarkBoxRootApp(debugUpdateApiUrl: String? = null) {
                 }
             }
 
-            if (showSourceMenu && showSourceCapsule) {
-                Box(modifier = Modifier.fillMaxSize().zIndex(30f)) {
-                    com.quarkbox.app.ui.library.LibraryTheme {
-                        val metrics = com.quarkbox.app.ui.library.LibraryTheme.metrics
-                        SourceSwitcherMenuOverlay(
-                            visible = true,
-                            sources = switchableHomeSources,
-                            activeSourceId = activeSourceId,
-                            anchorStartPadding = metrics.safeMarginH,
-                            anchorTopPadding = 58.dp,
-                            onSelectSource = { chosen ->
-                                store.updateConfig { it.copy(activeSourceId = chosen.id) }
-                                showSourceMenu = false
-                                homeSourceSwitchTick++
-                                homeScrollProgressState.floatValue = 0f
-                                scope.launch {
-                                    kotlinx.coroutines.delay(60)
-                                    runCatching { navTabFocusRequesters[AppTab.LIBRARY.ordinal].requestFocus() }
-                                }
-                            },
-                            onManageSources = {
-                                showSourceMenu = false
-                                rlSuppressAutoLand = false
-                                selectedDetailId = null
-                                rlCategoryWallKey = null
-                                currentTab = AppTab.CLOUD
-                            },
-                            onDismiss = {
-                                showSourceMenu = false
-                                scope.launch {
-                                    kotlinx.coroutines.delay(50)
-                                    runCatching { sourceCapsuleFocusRequester.requestFocus() }
-                                }
+            Box(modifier = Modifier.fillMaxSize().zIndex(30f)) {
+                com.quarkbox.app.ui.library.LibraryTheme {
+                    val metrics = com.quarkbox.app.ui.library.LibraryTheme.metrics
+                    SourceSwitcherMenuOverlay(
+                        visible = showSourceMenu && showSourceCapsule,
+                        sources = switchableHomeSources,
+                        activeSourceId = activeSourceId,
+                        anchorStartPadding = metrics.safeMarginH,
+                        anchorTopPadding = 58.dp,
+                        onSelectSource = { chosen ->
+                            store.updateConfig { it.copy(activeSourceId = chosen.id) }
+                            showSourceMenu = false
+                            homeSourceSwitchTick++
+                            homeScrollProgressState.floatValue = 0f
+                            scope.launch {
+                                kotlinx.coroutines.delay(60)
+                                runCatching { navTabFocusRequesters[AppTab.LIBRARY.ordinal].requestFocus() }
                             }
-                        )
-                    }
+                        },
+                        onManageSources = {
+                            showSourceMenu = false
+                            rlSuppressAutoLand = false
+                            selectedDetailId = null
+                            rlCategoryWallKey = null
+                            currentTab = AppTab.CLOUD
+                        },
+                        onDismiss = {
+                            showSourceMenu = false
+                            scope.launch {
+                                kotlinx.coroutines.delay(50)
+                                runCatching { sourceCapsuleFocusRequester.requestFocus() }
+                            }
+                        }
+                    )
                 }
             }
             }
@@ -1248,7 +1257,7 @@ private fun QuarkBoxRootApp(debugUpdateApiUrl: String? = null) {
 }
 
 @Composable
-private fun TopNavigationBar(
+internal fun TopNavigationBar(
     currentTab: AppTab,
     onSelectTab: (AppTab) -> Unit,
     onSelectTabByDpad: (AppTab) -> Unit = onSelectTab,
@@ -1268,27 +1277,24 @@ private fun TopNavigationBar(
     onCapsuleFocusChanged: (Boolean) -> Unit = {},
     modifier: Modifier = Modifier
 ) {
+    // 方案 B 无框影院顶栏：左（去框来源图标）、中（纯文字 + 底部短白条）、右（纯文字时钟）三区统一零边框悬浮
     Box(
         modifier = modifier
             .fillMaxWidth()
             .graphicsLayer { alpha = alphaProvider() }
-            .padding(horizontal = 28.dp, vertical = 8.dp)
+            .padding(horizontal = 28.dp, vertical = 12.dp)
     ) {
-        // Apple tvOS 风格液态玻璃导航组：
-        // 用 backdrop 真实采样背后海报内容 + 折射(lens) + 模糊(blur) + 色散/饱和(vibrancy) + 边缘高光。
-        // 按 API 分级：FULL(33+，含折射) / LITE(31-32，仅模糊+染色) / FLAT(<31，实色兜底)。
         // G5：当前真实焦点所在页签的索引（-1 = 焦点不在导航栏）
         var focusedTabIndex by remember { mutableStateOf(-1) }
-        var capsuleFocusedLocal by remember { mutableStateOf(false) }
-        val capsuleHighlighted = showSourceCapsule && (capsuleFocusedLocal || sourceMenuOpen)
-        val sdkInt = Build.VERSION.SDK_INT
-        val navSurfaceTint = Color(0x40151B26)
-        val navBorderColor = Color.White.copy(alpha = 0.18f)
-        // 透明底上保证文字清晰：柔和深色投影（仅未高亮的普通页签需要）
         val navTextShadow = Shadow(
-            color = Color.Black.copy(alpha = 0.58f),
+            color = Color.Black.copy(alpha = 0.54f),
             offset = Offset(0f, 1.5f),
             blurRadius = 6f
+        )
+        val navFocusedTextShadow = Shadow(
+            color = Color.Black.copy(alpha = 0.64f),
+            offset = Offset(0f, 1.5f),
+            blurRadius = 8f
         )
 
         // 记录通过遥控器左右键主动切页的目标索引，重组后若焦点被内容区/动画打断则立即钉回该页签
@@ -1302,7 +1308,7 @@ private fun TopNavigationBar(
             }
             dpadTargetTab = null
         }
-        // 同步非方向键切页（点击/代码跳转）：确保顶部导航高亮始终与 currentTab 一致，绝不滞留在「片库」
+        // 同步非方向键切页（点击/代码跳转）：确保顶部导航高亮始终与 currentTab 一致
         LaunchedEffect(currentTab, isNavFocused) {
             if (isNavFocused && focusedTabIndex != currentTab.ordinal) {
                 focusedTabIndex = currentTab.ordinal
@@ -1310,11 +1316,10 @@ private fun TopNavigationBar(
             }
         }
 
-        // H29 + 资源库 tvOS 规范：移除资源库蓝色描边/柔光，当前页「资源库」白底深字；右上角四页常驻 HH:mm 纯文字时钟（无旁置图标）
         val navClockText = rememberMinuteClockText()
         com.quarkbox.app.ui.library.LibraryTheme {
             val metrics = com.quarkbox.app.ui.library.LibraryTheme.metrics
-            // Round 1c：屏幕左上角绝对定位的来源胶囊（与导航栏同水平行、不进居中 Row，展开绝不挤压导航）
+            // 屏幕左上角绝对定位的去框来源入口（与导航栏同水平行、不进居中 Row，展开绝不挤压导航）
             if (showSourceCapsule && activeSource != null && sourceCapsuleFocusRequester != null) {
                 SourceCapsule(
                     activeSource = activeSource,
@@ -1327,7 +1332,6 @@ private fun TopNavigationBar(
                     },
                     onFocusHero = { onNavDown() },
                     onFocusChanged = { focused ->
-                        capsuleFocusedLocal = focused
                         onCapsuleFocusChanged(focused)
                     },
                     modifier = Modifier
@@ -1346,35 +1350,9 @@ private fun TopNavigationBar(
 
         Row(
             verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(28.dp),
             modifier = Modifier
                 .align(Alignment.Center)
-                .then(
-                    if (sdkInt >= 31 && navEnabled) {
-                        // API 31+：真液态玻璃（背景采样 + 模糊 + 折射 + 染色）
-                        Modifier.drawBackdrop(
-                            backdrop = backdrop,
-                            shape = { RoundedCornerShape(50) },
-                            effects = {
-                                vibrancy()
-                                blur(10.dp.toPx())
-                                if (sdkInt >= 33) {
-                                    // 仅 API 33+ 支持 AGSL 折射（SDF 透镜 + 色散）
-                                    lens(20.dp.toPx(), 40.dp.toPx(), depthEffect = true, chromaticAberration = true)
-                                }
-                            },
-                            onDrawSurface = {
-                                drawRect(navSurfaceTint)
-                            }
-                        )
-                    } else {
-                        // H24：API < 31 导航胶囊改回透明底（不再用深色实心/深蓝渐变兜底）——
-                        // 胶囊内不铺任何底色，只保留细描边轮廓；文字/图标加柔和投影，
-                        // 亮/暗海报上都保持清晰，焦点白底胶囊仍一眼可辨。
-                        Modifier
-                    }
-                )
-                // 透明胶囊的细轮廓：白 18%（只勾边、不压暗背景）
-                .border(1.dp, navBorderColor, RoundedCornerShape(50))
                 // G4：导航栏淡出后整体退出焦点链（canFocus=false 会连带子项不可聚焦）
                 .then(if (navFocusRequester != null) Modifier.focusRequester(navFocusRequester) else Modifier)
                 .focusProperties {
@@ -1384,42 +1362,68 @@ private fun TopNavigationBar(
                     }
                 }
                 .onFocusChanged { st -> onNavFocusChanged(st.isFocused || st.hasFocus) }
-                .padding(horizontal = 5.dp, vertical = 5.dp)
         ) {
             AppTab.entries.forEachIndexed { index, tab ->
                 val interaction = remember { MutableInteractionSource() }
-                // 只有当前页签真正获得导航焦点时显示实心白底；避免切换页签后旧页签滞留白底高亮
+                // 只有当前页签真正获得导航焦点时显示纯白加粗 + 18×3.5dp 短粗白条；
+                // 焦点离开顶栏到内容区时，当前页退为柔白半亮文字 + 12×2.5dp 柔白短条，选中与焦点清晰可分
                 val isFocusedTab = isNavFocused && focusedTabIndex == index && currentTab == tab
                 val isActiveTab = currentTab == tab
-                val isSolidWhite = isFocusedTab
-                val isTranslucentActive = isActiveTab && !isFocusedTab
-                val itemBg by animateColorAsState(
-                    targetValue = when {
-                        isSolidWhite -> Color(0xFFF2F2F7)
-                        isTranslucentActive -> Color.White.copy(alpha = 0.14f)
-                        else -> Color.Transparent
-                    },
-                    animationSpec = tween(220),
-                    label = "navItemBg"
-                )
-                val iconTint by animateColorAsState(
-                    targetValue = if (isSolidWhite) Color(0xFF1C1C1E) else Color.White.copy(alpha = 0.92f),
-                    animationSpec = tween(220),
-                    label = "navIconTint"
-                )
+                val isContentCurrent = isActiveTab && !isFocusedTab
+
                 val textColor by animateColorAsState(
-                    targetValue = if (isSolidWhite) Color(0xFF1C1C1E) else Color.White.copy(alpha = 0.90f),
-                    animationSpec = tween(220),
+                    targetValue = when {
+                        isFocusedTab -> Color.White
+                        isContentCurrent -> Color.White.copy(alpha = 0.88f)
+                        else -> Color.White.copy(alpha = 0.70f)
+                    },
+                    animationSpec = tween(160),
                     label = "navTextColor"
                 )
+                val textScale by animateFloatAsState(
+                    targetValue = if (isFocusedTab) 1.05f else 1f,
+                    animationSpec = tween(160),
+                    label = "navTextScale"
+                )
+                val barWidth by animateDpAsState(
+                    targetValue = when {
+                        isFocusedTab -> 18.dp
+                        isContentCurrent -> 12.dp
+                        else -> 0.dp
+                    },
+                    animationSpec = tween(160),
+                    label = "navBarW"
+                )
+                val barHeight by animateDpAsState(
+                    targetValue = when {
+                        isFocusedTab -> 3.5.dp
+                        isContentCurrent -> 2.5.dp
+                        else -> 0.dp
+                    },
+                    animationSpec = tween(160),
+                    label = "navBarH"
+                )
+                val barColor by animateColorAsState(
+                    targetValue = when {
+                        isFocusedTab -> Color.White
+                        isContentCurrent -> Color.White.copy(alpha = 0.45f)
+                        else -> Color.Transparent
+                    },
+                    animationSpec = tween(160),
+                    label = "navBarColor"
+                )
+
                 val prevIndex = (index - 1 + AppTab.entries.size) % AppTab.entries.size
                 val nextIndex = (index + 1) % AppTab.entries.size
-                Surface(
-                    shape = RoundedCornerShape(50),
-                    color = itemBg,
+
+                Column(
+                    horizontalAlignment = Alignment.CenterHorizontally,
                     modifier = Modifier
-                        // 保持 Modifier 链结构在重组间完全稳定（不用 if 增删节点），
-                        // 避免切换页签时 FocusTargetNode 被重建导致焦点弹回第 0 项「片库」
+                        .graphicsLayer {
+                            scaleX = textScale
+                            scaleY = textScale
+                        }
+                        // 保持 Modifier 链结构在重组间完全稳定，避免切换页签时 FocusTargetNode 被重建
                         .focusRequester(tabFocusRequesters[index])
                         .focusProperties {
                             left = if (index == 0 && showSourceCapsule && sourceCapsuleFocusRequester != null) {
@@ -1430,11 +1434,9 @@ private fun TopNavigationBar(
                             right = tabFocusRequesters[nextIndex]
                         }
                         .onFocusChanged { if (it.isFocused) focusedTabIndex = index }
-                        // 必须在 clickable(focusTarget) 之前挂 onPreviewKeyEvent，
-                        // 否则按键事件沿聚焦节点祖先链传播时会跳过它，导致左右导航走默认几何搜索而卡住
+                        // 必须在 clickable(focusTarget) 之前挂 onPreviewKeyEvent
                         .onPreviewKeyEvent { event ->
                             when (event.key) {
-                                // 左右键：切换页面（无需按 OK），并把焦点移到新项（白底跟随）；KeyUp 同步消费防泄漏
                                 Key.DirectionLeft -> {
                                     if (event.type == KeyEventType.KeyDown) {
                                         val (targetKind, targetIdx) = SourceCapsuleFocusLogic.onNavTabLeft(
@@ -1460,7 +1462,6 @@ private fun TopNavigationBar(
                                     }
                                     true
                                 }
-                                // 向下键：交还焦点给各自内容区
                                 Key.DirectionDown -> {
                                     if (event.type == KeyEventType.KeyDown) onNavDown() else false
                                 }
@@ -1476,42 +1477,42 @@ private fun TopNavigationBar(
                                 runCatching { tabFocusRequesters[index].requestFocus() }
                             }
                         )
+                        .padding(horizontal = 4.dp, vertical = 2.dp)
                 ) {
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        modifier = Modifier.padding(horizontal = 18.dp, vertical = 10.dp)
+                    Text(
+                        text = tab.label,
+                        color = textColor,
+                        fontWeight = when {
+                            isFocusedTab -> FontWeight.Bold
+                            isContentCurrent -> FontWeight.SemiBold
+                            else -> FontWeight.Medium
+                        },
+                        style = MaterialTheme.typography.labelLarge.copy(
+                            fontSize = 15.5.sp,
+                            shadow = if (isFocusedTab) navFocusedTextShadow else navTextShadow
+                        )
+                    )
+                    Spacer(Modifier.height(5.dp))
+                    Box(
+                        contentAlignment = Alignment.Center,
+                        modifier = Modifier.height(3.5.dp)
                     ) {
-                        Icon(
-                            imageVector = tab.icon,
-                            contentDescription = tab.label,
-                            tint = iconTint,
-                            modifier = Modifier
-                                .size(20.dp)
-                                .then(
-                                    // 透明底上给图标垫一层极淡的径向投影，亮海报上也不糊
-                                    if (isSolidWhite) Modifier else Modifier.drawBehind {
-                                        drawCircle(
-                                            brush = Brush.radialGradient(
-                                                colors = listOf(
-                                                    Color.Black.copy(alpha = 0.34f),
-                                                    Color.Transparent
-                                                ),
-                                                radius = size.minDimension * 1.15f
-                                            )
-                                        )
-                                    }
-                                )
-                        )
-                        Spacer(Modifier.width(6.dp))
-                        Text(
-                            text = tab.label,
-                            color = textColor,
-                            fontWeight = if (isSolidWhite || isTranslucentActive) FontWeight.SemiBold else FontWeight.Medium,
-                            style = MaterialTheme.typography.labelLarge.copy(
-                                fontSize = 14.sp,
-                                shadow = if (isSolidWhite) null else navTextShadow
+                        if (barWidth > 0.dp && barHeight > 0.dp) {
+                            Box(
+                                modifier = Modifier
+                                    .width(barWidth)
+                                    .height(barHeight)
+                                    .shadow(
+                                        elevation = if (isFocusedTab) 6.dp else 0.dp,
+                                        shape = CircleShape,
+                                        clip = false,
+                                        ambientColor = Color.Black.copy(alpha = 0.65f),
+                                        spotColor = Color.Black.copy(alpha = 0.65f)
+                                    )
+                                    .clip(CircleShape)
+                                    .background(barColor)
                             )
-                        )
+                        }
                     }
                 }
             }

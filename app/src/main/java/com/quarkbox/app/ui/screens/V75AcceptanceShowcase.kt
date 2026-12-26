@@ -8,11 +8,22 @@ import android.graphics.Paint
 import android.graphics.RadialGradient
 import android.graphics.Shader
 import androidx.compose.foundation.background
+import androidx.compose.foundation.focusable
+import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.interaction.collectIsFocusedAsState
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.rounded.List
+import androidx.compose.material.icons.rounded.Hd
+import androidx.compose.material.icons.rounded.MoreHoriz
+import androidx.compose.material.icons.rounded.Pause
+import androidx.compose.material.icons.rounded.Speed
+import androidx.compose.material.icons.rounded.Subtitles
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -22,6 +33,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
@@ -506,6 +518,474 @@ fun V76HeroArrowsShowcase(heroFocused: Boolean) {
                 onNext = { pageIdx = (pageIdx + 1) % 6 },
                 modifier = Modifier.fillMaxSize()
             )
+        }
+    }
+}
+
+/** 生成用于亮色海报/背景验收的本地晴空雪景图（纯程序绘制，不含敏感数据）。 */
+internal fun ensureBrightSnowPng(context: Context, filename: String = "v76_bright_snow.png", w: Int = 1280, h: Int = 720): String {
+    val outFile = File(context.cacheDir, filename)
+    if (outFile.exists() && outFile.length() > 25_000L) return outFile.absolutePath
+
+    val bmp = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+    val c = Canvas(bmp)
+    val p = Paint(Paint.ANTI_ALIAS_FLAG)
+    p.shader = LinearGradient(
+        0f, 0f, 0f, h.toFloat(),
+        intArrayOf(0xFFEAF4FF.toInt(), 0xFFFFFFFF.toInt(), 0xFFD6E7F7.toInt(), 0xFF9CB7D2.toInt()),
+        floatArrayOf(0f, 0.34f, 0.68f, 1f),
+        Shader.TileMode.CLAMP
+    )
+    c.drawRect(0f, 0f, w.toFloat(), h.toFloat(), p)
+
+    p.shader = RadialGradient(
+        w * 0.52f, h * 0.14f, w * 0.42f,
+        intArrayOf(0xFFFFFFFF.toInt(), 0x00FFFFFF),
+        floatArrayOf(0f, 1f),
+        Shader.TileMode.CLAMP
+    )
+    c.drawCircle(w * 0.52f, h * 0.14f, w * 0.42f, p)
+    p.shader = null
+
+    // 明亮雪峰轮廓
+    val path = android.graphics.Path().apply {
+        moveTo(0f, h * 0.72f)
+        lineTo(w * 0.24f, h * 0.44f)
+        lineTo(w * 0.44f, h * 0.60f)
+        lineTo(w * 0.66f, h * 0.34f)
+        lineTo(w * 0.88f, h * 0.56f)
+        lineTo(w.toFloat(), h * 0.46f)
+        lineTo(w.toFloat(), h.toFloat())
+        lineTo(0f, h.toFloat())
+        close()
+    }
+    p.color = 0xFFEBF2F9.toInt()
+    c.drawPath(path, p)
+
+    FileOutputStream(outFile).use { fos ->
+        bmp.compress(Bitmap.CompressFormat.PNG, 95, fos)
+    }
+    bmp.recycle()
+    return outFile.absolutePath
+}
+
+/**
+ * 仅 BuildConfig.DEBUG 使用的 v76 补充验收页 1：
+ * 方案 B 无框顶栏 + 去框来源入口（分别验证焦点在顶栏、焦点在内容区、亮色雪景背景）。
+ */
+@Composable
+fun V76NavBarShowcase(focusZone: String, brightScene: Boolean) {
+    val context = LocalContext.current
+    val bgPath = remember(context, brightScene) {
+        if (brightScene) ensureBrightSnowPng(context) else ensureColorfulBackdropPng(context)
+    }
+    val tabReqs = remember { com.quarkbox.app.AppTab.entries.map { FocusRequester() } }
+    val navReq = remember { FocusRequester() }
+    val capsuleReq = remember { FocusRequester() }
+    val heroReq = remember { FocusRequester() }
+    var isNavFocused by remember { mutableStateOf(focusZone == "nav") }
+    val backdrop = com.kyant.backdrop.backdrops.rememberLayerBackdrop {
+        drawRect(ObsidianColors.Bg)
+        drawContent()
+    }
+    val activeSource = remember {
+        Source(id = LOCAL_LIBRARY_SOURCE_ID, type = SourceType.LOCAL_QUARK, name = "自建片库")
+    }
+
+    LaunchedEffect(focusZone) {
+        kotlinx.coroutines.delay(220L)
+        if (focusZone == "nav") {
+            runCatching { tabReqs[com.quarkbox.app.AppTab.LIBRARY.ordinal].requestFocus() }
+        } else {
+            runCatching { heroReq.requestFocus() }
+        }
+    }
+
+    QuarkBoxTheme {
+        Box(modifier = Modifier.fillMaxSize().statusBarsPadding()) {
+            coil.compose.AsyncImage(
+                model = File(bgPath),
+                contentDescription = null,
+                contentScale = androidx.compose.ui.layout.ContentScale.Crop,
+                modifier = Modifier.fillMaxSize()
+            )
+            // 保留首页同款顶部渐隐深色渐变遮罩
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .background(
+                        Brush.verticalGradient(
+                            colors = listOf(
+                                Color(0x73071020),
+                                Color(0x00071020),
+                                Color(0x00071020),
+                                Color(0xCC040812)
+                            )
+                        )
+                    )
+            )
+
+            // 模拟首页 Hero 内容焦点锚点
+            val heroInteraction = remember { MutableInteractionSource() }
+            val heroFocused by heroInteraction.collectIsFocusedAsState()
+            androidx.compose.foundation.layout.Column(
+                modifier = Modifier
+                    .align(Alignment.BottomStart)
+                    .padding(start = 48.dp, bottom = 38.dp)
+            ) {
+                androidx.compose.material3.Text(
+                    text = if (brightScene) "阿尔卑斯白昼 · 亮色剧照" else "沙丘2 · 霓虹星海",
+                    color = Color.White,
+                    fontSize = androidx.compose.ui.unit.TextUnit(34f, androidx.compose.ui.unit.TextUnitType.Sp),
+                    fontWeight = androidx.compose.ui.text.font.FontWeight.Bold
+                )
+                androidx.compose.foundation.layout.Spacer(modifier = Modifier.padding(top = 6.dp))
+                androidx.compose.material3.Text(
+                    text = when {
+                        brightScene -> "2025 · 剧情 · 4K HDR（亮背景顶栏可读性验收）"
+                        focusZone == "content" -> "2024 · 科幻 · 4K HDR（焦点在内容区：顶栏退为柔白短条）"
+                        else -> "2024 · 科幻 · 4K HDR（焦点在顶栏：纯白加粗 + 18×3.5dp 短白条）"
+                    },
+                    color = Color.White.copy(alpha = 0.86f),
+                    fontSize = androidx.compose.ui.unit.TextUnit(14f, androidx.compose.ui.unit.TextUnitType.Sp)
+                )
+            }
+            Box(
+                modifier = Modifier
+                    .align(Alignment.BottomStart)
+                    .padding(start = 48.dp, bottom = 12.dp)
+                    .focusRequester(heroReq)
+                    .focusable(interactionSource = heroInteraction)
+            )
+            HeroFocusArrows(
+                visible = heroFocused || focusZone == "content",
+                onPrev = {},
+                onNext = {},
+                modifier = Modifier.fillMaxSize()
+            )
+            HeroPaginationDots(
+                pageIndex = 1,
+                pageCount = 5,
+                modifier = Modifier
+                    .align(Alignment.BottomEnd)
+                    .padding(end = 48.dp, bottom = 34.dp)
+            )
+
+            com.quarkbox.app.TopNavigationBar(
+                currentTab = com.quarkbox.app.AppTab.LIBRARY,
+                onSelectTab = {},
+                onNavDown = { true },
+                navFocusRequester = navReq,
+                tabFocusRequesters = tabReqs,
+                isNavFocused = isNavFocused,
+                onNavFocusChanged = { isNavFocused = it },
+                backdrop = backdrop,
+                alphaProvider = { 1f },
+                navEnabled = true,
+                showSourceCapsule = true,
+                activeSource = activeSource,
+                sourceCapsuleFocusRequester = capsuleReq,
+                sourceMenuOpen = false,
+                onOpenSourceMenu = {},
+                modifier = Modifier.align(Alignment.TopCenter)
+            )
+        }
+    }
+}
+
+/**
+ * 仅 BuildConfig.DEBUG 使用的 v76 补充验收页 2：
+ * 详情页多季选季菜单展开（验证整屏唯一纯白焦点在菜单内，播放键退为 18% 白透底并保留进度条）。
+ */
+@Composable
+fun V76DetailSeasonMenuShowcase() {
+    val context = LocalContext.current
+    val app = QuarkBoxApp.instance
+    val backdropPath = remember(context) { ensureColorfulBackdropPng(context) }
+    val sampleCast = remember { buildSampleCast() }
+    val sampleItem = remember(backdropPath) {
+        MediaItem(
+            id = "v76_tv_season_demo",
+            key = "v76_tv_season_demo",
+            title = "风骚律师",
+            kind = "tv",
+            category = "tv",
+            year = 2015,
+            provider = "quark",
+            sourceRootName = "夸克影视 / 美剧",
+            defaultFid = "s1e5",
+            files = listOf(
+                MediaFile(fid = "s1e1", name = "Better.Call.Saul.S01E01.2160p.mkv", ext = "mkv", size = 4_800_000_000L, season = 1, episode = 1, quality = MediaQuality(resolution = "4K", hdr = true, codec = "HEVC", label = "4K HDR")),
+                MediaFile(fid = "s1e5", name = "Better.Call.Saul.S01E05.2160p.mkv", ext = "mkv", size = 4_920_000_000L, season = 1, episode = 5, quality = MediaQuality(resolution = "4K", hdr = true, codec = "HEVC", label = "4K HDR")),
+                MediaFile(fid = "s2e1", name = "Better.Call.Saul.S02E01.2160p.mkv", ext = "mkv", size = 5_100_000_000L, season = 2, episode = 1, quality = MediaQuality(resolution = "4K", hdr = true, codec = "HEVC", label = "4K HDR")),
+                MediaFile(fid = "s3e1", name = "Better.Call.Saul.S03E01.2160p.mkv", ext = "mkv", size = 5_200_000_000L, season = 3, episode = 1, quality = MediaQuality(resolution = "4K", hdr = true, codec = "HEVC", label = "4K HDR")),
+                MediaFile(fid = "s4e1", name = "Better.Call.Saul.S04E01.2160p.mkv", ext = "mkv", size = 5_050_000_000L, season = 4, episode = 1, quality = MediaQuality(resolution = "4K", hdr = true, codec = "HEVC", label = "4K HDR"))
+            ),
+            meta = MediaMeta(
+                rating = 9.4,
+                intro = "讲述小律师吉米·麦吉尔如何在道德与生存的夹缝中一步步蜕变为索尔·古德曼的故事。",
+                genres = listOf("剧情", "犯罪"),
+                durations = listOf("48 分钟"),
+                imdbRating = "9.0",
+                rottenTomatoes = "98%",
+                metacritic = "86",
+                backdropLocal = backdropPath
+            )
+        )
+    }
+    val sampleProgress = remember {
+        WatchProgress(
+            itemId = "v76_tv_season_demo",
+            fid = "s1e5",
+            episodeLabel = "S01E05",
+            positionMs = 1_260_000L,
+            durationMs = 2_880_000L
+        )
+    }
+    QuarkBoxTheme {
+        BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
+            val adaptive = computeAdaptiveLayout(maxWidth, maxHeight)
+            MediaDetailScreen(
+                item = sampleItem,
+                progress = sampleProgress,
+                store = app.store,
+                metadataService = app.metadataService,
+                adaptive = adaptive,
+                onBack = {},
+                onPlay = { _, _ -> },
+                onItemUpdated = {},
+                onOpenItem = {},
+                preloadedCast = sampleCast,
+                initialSeasonMenuOpen = true
+            )
+        }
+    }
+}
+
+/**
+ * 仅 BuildConfig.DEBUG 使用的 v76 补充验收页 3：
+ * 播放页底栏（复用真实 CinemaScrubberBar 与 PlayerRoundButton，分别验收无章节整条聚焦与 Emby 真实章节分段）。
+ */
+@Composable
+fun V76PlayerOsdShowcase(withEmbyChapters: Boolean) {
+    val context = LocalContext.current
+    val bgPath = remember(context) { ensureColorfulBackdropPng(context) }
+    val scrubberFocus = remember { FocusRequester() }
+    val durationMs = 9_960_000L
+    val positionMs = 4_860_000L
+    val chapters = remember(withEmbyChapters) {
+        if (withEmbyChapters) {
+            listOf(
+                EmbyChapterInfo(name = "序幕 · 沙海暗影", startPositionMs = 0L),
+                EmbyChapterInfo(name = "弗雷曼伏击", startPositionMs = 1_650_000L),
+                EmbyChapterInfo(name = "骑行沙虫", startPositionMs = 3_900_000L),
+                EmbyChapterInfo(name = "生命之水", startPositionMs = 6_450_000L),
+                EmbyChapterInfo(name = "帝国决战", startPositionMs = 8_280_000L)
+            )
+        } else {
+            emptyList()
+        }
+    }
+
+    LaunchedEffect(Unit) {
+        kotlinx.coroutines.delay(220L)
+        runCatching { scrubberFocus.requestFocus() }
+    }
+
+    QuarkBoxTheme {
+        Box(modifier = Modifier.fillMaxSize().background(Color.Black)) {
+            coil.compose.AsyncImage(
+                model = File(bgPath),
+                contentDescription = null,
+                contentScale = androidx.compose.ui.layout.ContentScale.Crop,
+                modifier = Modifier.fillMaxSize()
+            )
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .background(
+                        Brush.verticalGradient(
+                            0f to Color.Black.copy(alpha = 0.45f),
+                            0.45f to Color.Transparent,
+                            1f to Color.Black.copy(alpha = 0.88f)
+                        )
+                    )
+            )
+
+            androidx.compose.foundation.layout.Column(
+                modifier = Modifier
+                    .align(Alignment.BottomCenter)
+                    .fillMaxSize()
+                    .padding(horizontal = 32.dp, vertical = 22.dp),
+                verticalArrangement = androidx.compose.foundation.layout.Arrangement.Bottom
+            ) {
+                androidx.compose.foundation.layout.Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    modifier = Modifier.fillMaxSize().weight(1f)
+                ) {}
+
+                androidx.compose.foundation.layout.Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = androidx.compose.foundation.layout.Arrangement.SpaceBetween,
+                    modifier = Modifier.fillMaxWidth().padding(bottom = 16.dp)
+                ) {
+                    androidx.compose.foundation.layout.Column {
+                        androidx.compose.material3.Text(
+                            text = if (withEmbyChapters) "沙丘2 · Emby 真实章节" else "沙丘2 · 夸克原画（无章节整条）",
+                            color = Color(0xFFF2F2F7),
+                            fontWeight = androidx.compose.ui.text.font.FontWeight.SemiBold,
+                            fontSize = androidx.compose.ui.unit.TextUnit(16f, androidx.compose.ui.unit.TextUnitType.Sp)
+                        )
+                    }
+                    androidx.compose.foundation.layout.Row(
+                        horizontalArrangement = androidx.compose.foundation.layout.Arrangement.spacedBy(12.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        com.quarkbox.app.player.PlayerRoundButton(
+                            icon = Icons.Rounded.Pause,
+                            label = "暂停",
+                            onClick = {}
+                        )
+                        com.quarkbox.app.player.PlayerRoundButton(
+                            icon = Icons.AutoMirrored.Rounded.List,
+                            label = "选集",
+                            onClick = {}
+                        )
+                        com.quarkbox.app.player.PlayerRoundButton(
+                            icon = Icons.Rounded.Subtitles,
+                            label = "字幕",
+                            highlight = true,
+                            onClick = {}
+                        )
+                        com.quarkbox.app.player.PlayerRoundButton(
+                            icon = Icons.Rounded.Speed,
+                            label = "倍速",
+                            highlight = true,
+                            activeBadgeText = "1.5×",
+                            onClick = {}
+                        )
+                        com.quarkbox.app.player.PlayerRoundButton(
+                            icon = Icons.Rounded.Hd,
+                            label = "4K",
+                            highlight = true,
+                            onClick = {}
+                        )
+                        com.quarkbox.app.player.PlayerRoundButton(
+                            icon = Icons.Rounded.MoreHoriz,
+                            label = "更多",
+                            onClick = {}
+                        )
+                    }
+                }
+
+                com.quarkbox.app.player.CinemaScrubberBar(
+                    progress = positionMs.toFloat() / durationMs.toFloat(),
+                    buffered = 0.68f,
+                    isScrubbing = true,
+                    previewMs = positionMs,
+                    previewOffsetMs = 180_000L,
+                    chapters = chapters,
+                    durationMs = durationMs,
+                    currentPositionMs = positionMs,
+                    focusRequester = scrubberFocus,
+                    onScrubChange = {},
+                    onScrubFinish = {},
+                    modifier = Modifier.fillMaxWidth().padding(bottom = 6.dp)
+                )
+
+                androidx.compose.foundation.layout.Row(
+                    horizontalArrangement = androidx.compose.foundation.layout.Arrangement.SpaceBetween,
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    androidx.compose.material3.Text(
+                        text = com.quarkbox.app.data.formatDurationMs(positionMs) + "  ·  28.4 Mbps",
+                        color = Color.White.copy(alpha = 0.85f),
+                        fontSize = androidx.compose.ui.unit.TextUnit(12f, androidx.compose.ui.unit.TextUnitType.Sp),
+                        fontFamily = androidx.compose.ui.text.font.FontFamily.Monospace
+                    )
+                    androidx.compose.material3.Text(
+                        text = "-" + com.quarkbox.app.data.formatDurationMs(durationMs - positionMs),
+                        color = Color.White.copy(alpha = 0.75f),
+                        fontSize = androidx.compose.ui.unit.TextUnit(12f, androidx.compose.ui.unit.TextUnitType.Sp),
+                        fontFamily = androidx.compose.ui.text.font.FontFamily.Monospace
+                    )
+                }
+            }
+        }
+    }
+}
+
+/**
+ * 仅 BuildConfig.DEBUG 使用的 v76 补充验收页 4：
+ * 首页亮色海报聚焦（纯白雪景海报上验证 2.5dp 纯白外框 + 1dp 内暗边绝不隐身，以及「最近播放」字号对齐）。
+ */
+@Composable
+fun V76HomeBrightPosterShowcase() {
+    val context = LocalContext.current
+    val app = QuarkBoxApp.instance
+    val brightPoster = remember(context) { ensureBrightSnowPng(context, filename = "v76_bright_poster.png", w = 480, h = 720) }
+    val colorfulPoster = remember(context) { ensureColorfulBackdropPng(context) }
+    val focusReq = remember { FocusRequester() }
+    val items = remember(brightPoster, colorfulPoster) {
+        listOf(
+            MediaItem(id = "bp1", key = "bp1", title = "白日梦想家", kind = "movie", year = 2013, coverLocal = brightPoster, meta = MediaMeta(genres = listOf("剧情"), rating = 8.6)),
+            MediaItem(id = "bp2", key = "bp2", title = "雪国列车", kind = "movie", year = 2014, coverLocal = brightPoster, meta = MediaMeta(genres = listOf("科幻"), rating = 8.1)),
+            MediaItem(id = "bp3", key = "bp3", title = "沙丘2", kind = "movie", year = 2024, coverLocal = colorfulPoster, meta = MediaMeta(genres = listOf("冒险"), rating = 8.6)),
+            MediaItem(id = "bp4", key = "bp4", title = "银翼杀手", kind = "movie", year = 2017, coverLocal = colorfulPoster, meta = MediaMeta(genres = listOf("科幻"), rating = 8.4)),
+            MediaItem(id = "bp5", key = "bp5", title = "极地冰川", kind = "movie", year = 2025, coverLocal = brightPoster, meta = MediaMeta(genres = listOf("纪录片"), rating = 8.9))
+        )
+    }
+
+    LaunchedEffect(Unit) {
+        kotlinx.coroutines.delay(220L)
+        runCatching { focusReq.requestFocus() }
+    }
+
+    QuarkBoxTheme {
+        androidx.compose.foundation.layout.Column(
+            modifier = Modifier
+                .fillMaxSize()
+                .background(
+                    Brush.verticalGradient(listOf(Color(0xFF141821), Color(0xFF0A0B0C)))
+                )
+                .padding(horizontal = 38.dp, vertical = 28.dp)
+        ) {
+            androidx.compose.material3.Text(
+                text = "最近播放",
+                color = Color.White,
+                fontWeight = androidx.compose.ui.text.font.FontWeight.Bold,
+                fontSize = androidx.compose.ui.unit.TextUnit(
+                    (androidx.compose.ui.platform.LocalConfiguration.current.screenHeightDp * 0.025f).coerceAtLeast(16f),
+                    androidx.compose.ui.unit.TextUnitType.Sp
+                )
+            )
+            androidx.compose.foundation.layout.Spacer(modifier = Modifier.padding(top = 18.dp))
+            androidx.compose.material3.Text(
+                text = "精选电影（亮色海报聚焦描边验收）",
+                color = Color.White,
+                fontWeight = androidx.compose.ui.text.font.FontWeight.Bold,
+                fontSize = androidx.compose.ui.unit.TextUnit(
+                    (androidx.compose.ui.platform.LocalConfiguration.current.screenHeightDp * 0.025f).coerceAtLeast(16f),
+                    androidx.compose.ui.unit.TextUnitType.Sp
+                )
+            )
+            androidx.compose.foundation.layout.Spacer(modifier = Modifier.padding(top = 14.dp))
+            androidx.compose.foundation.layout.Row(
+                horizontalArrangement = androidx.compose.foundation.layout.Arrangement.spacedBy(16.dp)
+            ) {
+                items.forEachIndexed { idx, item ->
+                    ImmersivePosterCard(
+                        item = item,
+                        store = app.store,
+                        progress = null,
+                        focused = idx == 0,
+                        onFocus = {},
+                        onClick = {},
+                        focusRequester = if (idx == 0) focusReq else null,
+                        width = 148.dp
+                    )
+                }
+            }
         }
     }
 }

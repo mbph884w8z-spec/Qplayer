@@ -3,10 +3,14 @@ package com.quarkbox.app.ui.components
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.animateDpAsState
+import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.expandHorizontally
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
+import androidx.compose.animation.scaleIn
+import androidx.compose.animation.scaleOut
 import androidx.compose.animation.shrinkHorizontally
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -27,6 +31,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Check
@@ -42,12 +47,18 @@ import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusProperties
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.focus.onFocusChanged
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Shadow
+import androidx.compose.ui.graphics.TransformOrigin
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.key.Key
 import androidx.compose.ui.input.key.KeyEventType
 import androidx.compose.ui.input.key.key
@@ -128,11 +139,12 @@ object SourceSwitcherMenuSizing {
 }
 
 /**
- * 屏幕左上角绝对定位的「来源胶囊」：
- * - 未聚焦：32dp 轻盈圆形玻璃徽标（仅 Logo）；
- * - 聚焦：200ms 向右展开显示来源名（上限 216dp，超长省略），纯白实底深字，绝不挤压居中导航栏；
- * - 菜单展开（选中非焦点）：保持展开并呈半透提亮白框，与菜单内纯白焦点行一眼可分；
- * - 无放大效果（放大微亮仅限资源库/海报墙）。
+ * 屏幕左上角绝对定位的「来源入口」（v76 方案 B 去框去下拉箭头）：
+ * - 未聚焦：无边框无底色、仅浮一枚干净来源图标（带柔和暗投影）；
+ * - 聚焦：200ms 无框向右展开「图标 + 来源名」（纯白加粗 + 清晰投影，上限 216dp 省略）
+ *   + 底部居中 18×3.5dp 纯白短粗条，与中央无框导航栏焦点语言完全一致；
+ * - 菜单展开（选中非焦点）：保持展开、文字柔和半亮、底部短条收短降透（12×2.5dp 48% 白），
+ *   绝不与菜单内纯白焦点行抢白。
  */
 @Composable
 fun SourceCapsule(
@@ -151,38 +163,61 @@ fun SourceCapsule(
     val expanded = isFocused || menuOpen
     val menuAnchored = menuOpen && !isFocused
 
-    val bgColor by animateColorAsState(
-        targetValue = when {
-            isFocused -> Color(0xFFF2F2F7)
-            menuAnchored -> Color.White.copy(alpha = 0.22f)
-            else -> Color(0x4D151B26)
-        },
-        animationSpec = tween(200),
-        label = "sourceCapsuleBg"
-    )
-    val borderColor by animateColorAsState(
-        targetValue = when {
-            isFocused -> Color(0xFFF2F2F7)
-            menuAnchored -> Color.White.copy(alpha = 0.50f)
-            else -> Color.White.copy(alpha = 0.22f)
-        },
-        animationSpec = tween(200),
-        label = "sourceCapsuleBorder"
+    val scaleAnim by animateFloatAsState(
+        targetValue = if (isFocused) 1.04f else 1f,
+        animationSpec = tween(160),
+        label = "sourceScale"
     )
     val fgColor by animateColorAsState(
-        targetValue = if (isFocused) Color(0xFF1C1C1E) else Color.White.copy(alpha = 0.94f),
-        animationSpec = tween(200),
-        label = "sourceCapsuleFg"
+        targetValue = when {
+            isFocused -> Color.White
+            menuAnchored -> Color.White.copy(alpha = 0.90f)
+            else -> Color.White.copy(alpha = 0.78f)
+        },
+        animationSpec = tween(160),
+        label = "sourceFg"
+    )
+    val barWidth by animateDpAsState(
+        targetValue = when {
+            isFocused -> 18.dp
+            menuAnchored -> 12.dp
+            else -> 0.dp
+        },
+        animationSpec = tween(160),
+        label = "sourceBarW"
+    )
+    val barHeight by animateDpAsState(
+        targetValue = when {
+            isFocused -> 3.5.dp
+            menuAnchored -> 2.5.dp
+            else -> 0.dp
+        },
+        animationSpec = tween(160),
+        label = "sourceBarH"
+    )
+    val barColor by animateColorAsState(
+        targetValue = when {
+            isFocused -> Color.White
+            menuAnchored -> Color.White.copy(alpha = 0.48f)
+            else -> Color.Transparent
+        },
+        animationSpec = tween(160),
+        label = "sourceBarColor"
+    )
+    val textShadow = Shadow(
+        color = Color.Black.copy(alpha = if (isFocused) 0.62f else 0.50f),
+        offset = Offset(0f, 1.5f),
+        blurRadius = if (isFocused) 8f else 6f
     )
 
-    Row(
-        verticalAlignment = Alignment.CenterVertically,
+    Column(
+        horizontalAlignment = Alignment.CenterHorizontally,
         modifier = modifier
-            .height(32.dp)
-            .widthIn(min = 32.dp, max = 216.dp)
-            .clip(RoundedCornerShape(50))
-            .background(bgColor)
-            .border(if (expanded) 1.dp else 0.8.dp, borderColor, RoundedCornerShape(50))
+            .widthIn(min = 28.dp, max = 216.dp)
+            .graphicsLayer {
+                scaleX = scaleAnim
+                scaleY = scaleAnim
+            }
             .focusRequester(focusRequester)
             .focusProperties { canFocus = enabled }
             .onFocusChanged { st -> onFocusChanged(st.isFocused || st.hasFocus) }
@@ -212,49 +247,91 @@ fun SourceCapsule(
                 enabled = enabled,
                 onClick = onOpenMenu
             )
+            .padding(horizontal = 4.dp, vertical = 2.dp)
     ) {
-        Box(
-            contentAlignment = Alignment.Center,
-            modifier = Modifier.size(32.dp)
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            modifier = Modifier.height(24.dp)
         ) {
-            if (activeSource.type == SourceType.EMBY) {
-                SourceBrandLogo(provider = "emby", size = 17.dp)
-            } else {
-                Icon(
-                    imageVector = Icons.Rounded.VideoLibrary,
-                    contentDescription = activeSource.name,
-                    tint = fgColor,
-                    modifier = Modifier.size(16.dp)
+            Box(
+                contentAlignment = Alignment.Center,
+                modifier = Modifier
+                    .size(22.dp)
+                    .drawBehind {
+                        drawCircle(
+                            brush = Brush.radialGradient(
+                                colors = listOf(
+                                    Color.Black.copy(alpha = 0.42f),
+                                    Color.Transparent
+                                ),
+                                radius = size.minDimension * 0.95f
+                            )
+                        )
+                    }
+            ) {
+                if (activeSource.type == SourceType.EMBY) {
+                    SourceBrandLogo(provider = "emby", size = 18.dp)
+                } else {
+                    Icon(
+                        imageVector = Icons.Rounded.VideoLibrary,
+                        contentDescription = activeSource.name,
+                        tint = fgColor,
+                        modifier = Modifier.size(18.dp)
+                    )
+                }
+            }
+
+            AnimatedVisibility(
+                visible = expanded,
+                enter = expandHorizontally(tween(180), expandFrom = Alignment.Start) + fadeIn(tween(180)),
+                exit = shrinkHorizontally(tween(150), shrinkTowards = Alignment.Start) + fadeOut(tween(150))
+            ) {
+                Text(
+                    text = activeSource.name,
+                    color = fgColor,
+                    style = TextStyle(
+                        fontSize = 14.sp,
+                        lineHeight = 18.sp,
+                        fontWeight = if (isFocused) FontWeight.Bold else FontWeight.SemiBold,
+                        shadow = textShadow,
+                        platformStyle = PlatformTextStyle(includeFontPadding = false)
+                    ),
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.padding(start = 6.dp)
                 )
             }
         }
 
-        AnimatedVisibility(
-            visible = expanded,
-            enter = expandHorizontally(tween(200), expandFrom = Alignment.Start) + fadeIn(tween(200)),
-            exit = shrinkHorizontally(tween(200), shrinkTowards = Alignment.Start) + fadeOut(tween(200))
+        Spacer(Modifier.height(5.dp))
+        Box(
+            contentAlignment = Alignment.Center,
+            modifier = Modifier.height(3.5.dp)
         ) {
-            Text(
-                text = activeSource.name,
-                color = fgColor,
-                style = TextStyle(
-                    fontSize = 12.5.sp,
-                    lineHeight = 16.sp,
-                    fontWeight = FontWeight.SemiBold,
-                    platformStyle = PlatformTextStyle(includeFontPadding = false)
-                ),
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-                modifier = Modifier.padding(end = 11.dp)
-            )
+            if (barWidth > 0.dp && barHeight > 0.dp) {
+                Box(
+                    modifier = Modifier
+                        .width(barWidth)
+                        .height(barHeight)
+                        .shadow(
+                            elevation = if (isFocused) 6.dp else 0.dp,
+                            shape = CircleShape,
+                            clip = false,
+                            ambientColor = Color.Black.copy(alpha = 0.65f),
+                            spotColor = Color.Black.copy(alpha = 0.65f)
+                        )
+                        .clip(CircleShape)
+                        .background(barColor)
+                )
+            }
         }
     }
 }
 
 /**
- * 锚定在「来源胶囊」下方的来源切换菜单：
- * - 当前来源打勾；
- * - 底部固定分隔项「管理来源」（跳转资源库页）；
+ * 锚定在「来源入口」下方的来源切换菜单（v76 审计 #5：锚点缩放淡入/淡出，消除硬切）：
+ * - 保持 IntrinsicSize.Max + SourceSwitcherMenuSizing 宽度自适应逻辑不变；
+ * - 当前来源打勾；底部固定分隔项「管理来源」（跳转资源库页）；
  * - 焦点锁在菜单内，返回键关闭并归还焦点。
  */
 @Composable
@@ -268,9 +345,7 @@ fun SourceSwitcherMenuOverlay(
     onManageSources: () -> Unit,
     onDismiss: () -> Unit
 ) {
-    if (!visible) return
-
-    BackHandler(enabled = true) { onDismiss() }
+    BackHandler(enabled = visible) { onDismiss() }
 
     val rowCount = sources.size + 1 // sources + 管理来源
     val rowRequesters = remember(rowCount) { List(rowCount) { FocusRequester() } }
@@ -279,7 +354,8 @@ fun SourceSwitcherMenuOverlay(
     }
 
     LaunchedEffect(visible, sources, activeSourceId) {
-        delay(40)
+        if (!visible) return@LaunchedEffect
+        delay(45)
         runCatching { rowRequesters[initialIndex].requestFocus() }
     }
 
@@ -291,80 +367,104 @@ fun SourceSwitcherMenuOverlay(
         anchorStartDp = anchorStartPadding.value
     ).dp
 
-    Box(
-        modifier = Modifier
-            .fillMaxSize()
-            .background(Color.Black.copy(alpha = 0.45f))
-            .clickable(
-                interactionSource = remember { MutableInteractionSource() },
-                indication = null,
-                onClick = onDismiss
-            )
-            .onPreviewKeyEvent { event ->
-                if (event.key == Key.Back && event.type == KeyEventType.KeyDown) {
-                    onDismiss()
-                    true
-                } else {
-                    false
-                }
-            }
+    AnimatedVisibility(
+        visible = visible,
+        enter = fadeIn(tween(150)),
+        exit = fadeOut(tween(120)),
+        modifier = Modifier.fillMaxSize()
     ) {
-        Column(
+        Box(
             modifier = Modifier
-                .align(Alignment.TopStart)
-                .padding(start = anchorStartPadding, top = anchorTopPadding)
-                .widthIn(min = minMenuWidth, max = maxMenuWidth)
-                .width(IntrinsicSize.Max)
-                .shadow(16.dp, panelShape, clip = false)
-                .clip(panelShape)
-                .background(Color(0xF21C1C1E), panelShape)
-                .border(1.dp, Color.White.copy(alpha = 0.14f), panelShape)
+                .fillMaxSize()
+                .background(Color.Black.copy(alpha = 0.45f))
                 .clickable(
                     interactionSource = remember { MutableInteractionSource() },
                     indication = null,
-                    onClick = {}
+                    enabled = visible,
+                    onClick = onDismiss
                 )
-                .padding(8.dp),
-            verticalArrangement = Arrangement.spacedBy(2.dp)
+                .onPreviewKeyEvent { event ->
+                    if (visible && event.key == Key.Back && event.type == KeyEventType.KeyDown) {
+                        onDismiss()
+                        true
+                    } else {
+                        false
+                    }
+                }
         ) {
-            sources.forEachIndexed { idx, source ->
-                val isSelected = source.id == activeSourceId
-                SourceMenuRow(
-                    label = source.name,
-                    isSelected = isSelected,
-                    isEmby = source.type == SourceType.EMBY,
-                    isManage = false,
-                    focusRequester = rowRequesters[idx],
-                    onUp = {
-                        if (idx > 0) runCatching { rowRequesters[idx - 1].requestFocus() }
-                        true
-                    },
-                    onDown = {
-                        if (idx + 1 < rowCount) runCatching { rowRequesters[idx + 1].requestFocus() }
-                        true
-                    },
-                    onClick = { onSelectSource(source) }
-                )
+            Box(
+                modifier = Modifier
+                    .align(Alignment.TopStart)
+                    .padding(start = anchorStartPadding, top = anchorTopPadding)
+                    .animateEnterExit(
+                        enter = scaleIn(
+                            initialScale = 0.92f,
+                            transformOrigin = TransformOrigin(0f, 0f),
+                            animationSpec = tween(160)
+                        ) + fadeIn(tween(150)),
+                        exit = scaleOut(
+                            targetScale = 0.94f,
+                            transformOrigin = TransformOrigin(0f, 0f),
+                            animationSpec = tween(110)
+                        ) + fadeOut(tween(110))
+                    )
+            ) {
+                Column(
+                    modifier = Modifier
+                        .widthIn(min = minMenuWidth, max = maxMenuWidth)
+                        .width(IntrinsicSize.Max)
+                        .shadow(16.dp, panelShape, clip = false)
+                        .clip(panelShape)
+                        .background(Color(0xF21C1C1E), panelShape)
+                        .border(1.dp, Color.White.copy(alpha = 0.14f), panelShape)
+                        .clickable(
+                            interactionSource = remember { MutableInteractionSource() },
+                            indication = null,
+                            onClick = {}
+                        )
+                        .padding(8.dp),
+                    verticalArrangement = Arrangement.spacedBy(2.dp)
+                ) {
+                    sources.forEachIndexed { idx, source ->
+                        val isSelected = source.id == activeSourceId
+                        SourceMenuRow(
+                            label = source.name,
+                            isSelected = isSelected,
+                            isEmby = source.type == SourceType.EMBY,
+                            isManage = false,
+                            focusRequester = rowRequesters[idx],
+                            onUp = {
+                                if (idx > 0) runCatching { rowRequesters[idx - 1].requestFocus() }
+                                true
+                            },
+                            onDown = {
+                                if (idx + 1 < rowCount) runCatching { rowRequesters[idx + 1].requestFocus() }
+                                true
+                            },
+                            onClick = { onSelectSource(source) }
+                        )
+                    }
+
+                    HorizontalDivider(
+                        color = Color.White.copy(alpha = 0.10f),
+                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 6.dp)
+                    )
+
+                    SourceMenuRow(
+                        label = "管理来源",
+                        isSelected = false,
+                        isEmby = false,
+                        isManage = true,
+                        focusRequester = rowRequesters[sources.size],
+                        onUp = {
+                            if (sources.isNotEmpty()) runCatching { rowRequesters[sources.lastIndex].requestFocus() }
+                            true
+                        },
+                        onDown = { true },
+                        onClick = onManageSources
+                    )
+                }
             }
-
-            HorizontalDivider(
-                color = Color.White.copy(alpha = 0.10f),
-                modifier = Modifier.padding(horizontal = 8.dp, vertical = 6.dp)
-            )
-
-            SourceMenuRow(
-                label = "管理来源",
-                isSelected = false,
-                isEmby = false,
-                isManage = true,
-                focusRequester = rowRequesters[sources.size],
-                onUp = {
-                    if (sources.isNotEmpty()) runCatching { rowRequesters[sources.lastIndex].requestFocus() }
-                    true
-                },
-                onDown = { true },
-                onClick = onManageSources
-            )
         }
     }
 }
