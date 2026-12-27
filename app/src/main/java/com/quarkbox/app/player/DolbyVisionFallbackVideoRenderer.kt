@@ -17,6 +17,9 @@ import androidx.media3.exoplayer.DecoderReuseEvaluation
 import androidx.media3.exoplayer.DefaultRenderersFactory
 import androidx.media3.exoplayer.FormatHolder
 import androidx.media3.exoplayer.Renderer
+import androidx.media3.exoplayer.audio.AudioSink
+import androidx.media3.exoplayer.audio.DefaultAudioOffloadSupportProvider
+import androidx.media3.exoplayer.audio.DefaultAudioSink
 import androidx.media3.exoplayer.mediacodec.MediaCodecAdapter
 import androidx.media3.exoplayer.mediacodec.MediaCodecInfo
 import androidx.media3.exoplayer.mediacodec.MediaCodecSelector
@@ -270,7 +273,8 @@ internal class QplayerRenderersFactory(
     private val hdr10FallbackActive: () -> Boolean,
     private val excludedVideoDecoders: () -> Set<String> = { emptySet() },
     private val forceSoftwareOnlyVideo: () -> Boolean = { false },
-    private val onHdr10RewriteApplied: ((DolbyVisionProfile) -> Unit)? = null
+    private val onHdr10RewriteApplied: ((DolbyVisionProfile) -> Unit)? = null,
+    private val audioPassthroughState: AudioPassthroughState? = null
 ) : DefaultRenderersFactory(context) {
 
     init {
@@ -312,6 +316,37 @@ internal class QplayerRenderersFactory(
                 else -> all
             }
         }
+    }
+
+    override fun buildAudioSink(
+        context: Context,
+        enableFloatOutput: Boolean,
+        enableAudioTrackPlaybackParams: Boolean
+    ): AudioSink? {
+        val ptState = audioPassthroughState
+            ?: return super.buildAudioSink(context, enableFloatOutput, enableAudioTrackPlaybackParams)
+        @Suppress("DEPRECATION")
+        val delegate = DefaultAudioSink.Builder()
+            .setAudioCapabilities(AudioPassthroughHelper.buildAudioCapabilities(ptState.plan))
+            .setAudioOffloadSupportProvider(DefaultAudioOffloadSupportProvider(context))
+            .setEnableFloatOutput(enableFloatOutput)
+            .setEnableAudioTrackPlaybackParams(enableAudioTrackPlaybackParams)
+            .build()
+        val guarded = PassthroughGuardedAudioSink(
+            delegate = delegate,
+            isPassthroughAllowed = { ptState.isPassthroughAllowed() },
+            onConfigureMode = { isPassthrough, inputFormat ->
+                ptState.configuredPassthroughRef.set(isPassthrough)
+                ptState.configuredMimeRef.set(inputFormat.sampleMimeType)
+                android.util.Log.i(
+                    AudioPassthroughHelper.LOG_TAG,
+                    "AudioSink.configure: passthrough=$isPassthrough mime=${inputFormat.sampleMimeType} " +
+                        "codecs=${inputFormat.codecs} ch=${inputFormat.channelCount} sr=${inputFormat.sampleRate}"
+                )
+            }
+        )
+        ptState.sinkRef.set(guarded)
+        return guarded
     }
 
     override fun buildVideoRenderers(

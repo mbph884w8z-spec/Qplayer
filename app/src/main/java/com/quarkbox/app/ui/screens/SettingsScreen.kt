@@ -547,6 +547,52 @@ private fun SettingsPlayCategory(
             }
         }
     }
+
+    Spacer(Modifier.height(18.dp))
+
+    SettingsGroupSection(title = "音频输出") {
+        val audioCtx = LocalContext.current
+        Column(modifier = Modifier.padding(horizontal = 16.dp, vertical = 14.dp)) {
+            Text(
+                text = "HDMI 音频源码直通",
+                color = LibraryColors.TextPrimary,
+                fontSize = 14.sp,
+                fontWeight = FontWeight.Medium
+            )
+            Spacer(Modifier.height(4.dp))
+            Text(
+                text = "自动模式仅放行系统音频 HAL 实测支持的编码（AC-3 / E-AC-3 / E-AC-3 JOC / DTS / DTS-HD / TrueHD）；兼容模式强制尝试 E-AC-3 直通，不支持或失败自动回退 PCM；非 1.0× 倍速时自动切回 PCM",
+                color = LibraryColors.TextSecondary,
+                fontSize = 12.sp
+            )
+            Spacer(Modifier.height(10.dp))
+            val curPassthrough = PlayerPrefs.normalizeAudioPassthroughMode(prefs.audioPassthroughMode)
+            val passthroughOptions = listOf(
+                PlayerPrefs.AUDIO_PASSTHROUGH_AUTO to "自动直通（默认）",
+                PlayerPrefs.AUDIO_PASSTHROUGH_FORCE_EAC3 to "兼容强制尝试直通（E-AC-3）",
+                PlayerPrefs.AUDIO_PASSTHROUGH_OFF to "关闭（PCM 解码）"
+            )
+            LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                items(passthroughOptions.size) { idx ->
+                    val (modeKey, modeLabel) = passthroughOptions[idx]
+                    SettingsGlassChoicePill(
+                        label = modeLabel,
+                        selected = curPassthrough == modeKey,
+                        onClick = {
+                            if (curPassthrough != modeKey) {
+                                onUpdatePrefs { it.copy(audioPassthroughMode = modeKey) }
+                                android.widget.Toast.makeText(
+                                    audioCtx,
+                                    "已切换为「$modeLabel」，下次播放生效",
+                                    android.widget.Toast.LENGTH_SHORT
+                                ).show()
+                            }
+                        }
+                    )
+                }
+            }
+        }
+    }
 }
 
 /* ---------------- 字幕 ---------------- */

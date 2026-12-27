@@ -635,7 +635,8 @@ data class PlayerPrefs(
     val bilingualEnZh: Boolean = false, // 英中字幕：英文上 1.0x / 中文下 0.75x；关闭保持原行序与原字号比例
     val bilingualZhColor: String = SUBTITLE_COLOR_ORIGINAL, // 双语中文独立颜色（独立于英中开关）
     val bilingualEnColor: String = SUBTITLE_COLOR_ORIGINAL, // 双语英文独立颜色（独立于英中开关）
-    val quarkProxyEnabled: Boolean = true // 夸克原画分段加速（本地多连接 Range 代理），默认开，老配置迁移默认开
+    val quarkProxyEnabled: Boolean = true, // 夸克原画分段加速（本地多连接 Range 代理），默认开，老配置迁移默认开
+    val audioPassthroughMode: String = AUDIO_PASSTHROUGH_AUTO // HDMI/HAL 标准音频直通：auto | force_eac3 | off
 ) {
     fun toJson(): JSONObject = JSONObject().apply {
         put("preferredResolution", preferredResolution)
@@ -652,6 +653,7 @@ data class PlayerPrefs(
         put("bilingualZhColor", bilingualZhColor)
         put("bilingualEnColor", bilingualEnColor)
         put("quarkProxyEnabled", quarkProxyEnabled)
+        put("audioPassthroughMode", normalizeAudioPassthroughMode(audioPassthroughMode))
     }
 
     companion object {
@@ -660,9 +662,17 @@ data class PlayerPrefs(
         const val DEFAULT_SUBTITLE_SIZE_SP = 26f
         const val SUBTITLE_SIZE_STEP_SP = 2f
         const val SUBTITLE_COLOR_ORIGINAL = "original"
+        const val AUDIO_PASSTHROUGH_AUTO = "auto"
+        const val AUDIO_PASSTHROUGH_FORCE_EAC3 = "force_eac3"
+        const val AUDIO_PASSTHROUGH_OFF = "off"
 
         val VALID_SUBTITLE_COLORS = setOf(SUBTITLE_COLOR_ORIGINAL, "white", "yellow", "cyan", "gray")
         val VALID_SUBTITLE_FONTS = setOf("sans", "bold", "serif", "mono")
+        val VALID_AUDIO_PASSTHROUGH_MODES = setOf(
+            AUDIO_PASSTHROUGH_AUTO,
+            AUDIO_PASSTHROUGH_FORCE_EAC3,
+            AUDIO_PASSTHROUGH_OFF
+        )
 
         fun normalizeSubtitleSize(raw: Float): Float =
             raw.coerceIn(MIN_SUBTITLE_SIZE_SP, MAX_SUBTITLE_SIZE_SP)
@@ -672,6 +682,9 @@ data class PlayerPrefs(
 
         fun normalizeSubtitleFont(raw: String?): String =
             raw?.lowercase()?.takeIf { it in VALID_SUBTITLE_FONTS } ?: "sans"
+
+        fun normalizeAudioPassthroughMode(raw: String?): String =
+            raw?.trim()?.lowercase()?.takeIf { it in VALID_AUDIO_PASSTHROUGH_MODES } ?: AUDIO_PASSTHROUGH_AUTO
 
         fun fromJson(o: JSONObject?): PlayerPrefs {
             if (o == null) return PlayerPrefs()
@@ -691,7 +704,10 @@ data class PlayerPrefs(
                 bilingualEnZh = o.optBoolean("bilingualEnZh", false),
                 bilingualZhColor = normalizeSubtitleColor(o.optString("bilingualZhColor", SUBTITLE_COLOR_ORIGINAL)),
                 bilingualEnColor = normalizeSubtitleColor(o.optString("bilingualEnColor", SUBTITLE_COLOR_ORIGINAL)),
-                quarkProxyEnabled = o.optBoolean("quarkProxyEnabled", true)
+                quarkProxyEnabled = o.optBoolean("quarkProxyEnabled", true),
+                audioPassthroughMode = normalizeAudioPassthroughMode(
+                    o.optString("audioPassthroughMode", AUDIO_PASSTHROUGH_AUTO)
+                )
             )
         }
     }

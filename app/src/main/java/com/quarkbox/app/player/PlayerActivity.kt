@@ -186,6 +186,7 @@ import androidx.media3.exoplayer.DefaultRenderersFactory
 import androidx.media3.exoplayer.ExoPlaybackException
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.analytics.AnalyticsListener
+import androidx.media3.exoplayer.audio.AudioSink
 import androidx.media3.exoplayer.mediacodec.MediaCodecDecoderException
 import androidx.media3.exoplayer.mediacodec.MediaCodecInfo
 import androidx.media3.exoplayer.mediacodec.MediaCodecRenderer
@@ -464,7 +465,8 @@ private fun createCinemaExoPlayer(
     smb: com.quarkbox.app.data.SmbClient,
     activeCallFactory: AtomicReference<okhttp3.Call.Factory>,
     httpRateMeter: RollingRateMeter,
-    fallbackState: PlaybackFallbackState
+    fallbackState: PlaybackFallbackState,
+    audioPassthroughState: AudioPassthroughState
 ): ExoPlayer {
     val mediaTransferListener = object : TransferListener {
         override fun onTransferInitializing(source: DataSource, dataSpec: DataSpec, isNetwork: Boolean) {}
@@ -494,15 +496,13 @@ private fun createCinemaExoPlayer(
     ).setTransferListener(mediaTransferListener)
     val smbDataSourceFactory = DataSource.Factory { SmbDataSource(smb) }
     val dataSourceFactory = RoutingDataSourceFactory(httpDataSourceFactory, smbDataSourceFactory)
-    val audioAttrs = AudioAttributes.Builder()
-        .setUsage(C.USAGE_MEDIA)
-        .setContentType(C.AUDIO_CONTENT_TYPE_MOVIE)
-        .build()
+    val audioAttrs = audioPassthroughState.audioAttributes
     val renderersFactory = QplayerRenderersFactory(
         context = activity,
         hdr10FallbackActive = { fallbackState.hdr10FallbackActiveRef.get() },
         excludedVideoDecoders = { fallbackState.excludedVideoDecodersRef.get() },
-        forceSoftwareOnlyVideo = { fallbackState.forceSoftwareOnlyVideoRef.get() }
+        forceSoftwareOnlyVideo = { fallbackState.forceSoftwareOnlyVideoRef.get() },
+        audioPassthroughState = audioPassthroughState
     )
     return ExoPlayer.Builder(activity)
         .setRenderersFactory(renderersFactory)
@@ -690,6 +690,28 @@ private fun CinemaPlayerRoot(
     var mediaInfoOpenedFromError by remember { mutableStateOf(false) }
     // v77/v78 四级播放降级阶梯与解码诊断状态（收拢进独立状态对象，避免 CinemaPlayerRoot 寄存器压力触发 R8 VerifyError）
     val fallbackState = remember { PlaybackFallbackState() }
+    // HDMI / HAL 音频源码直通状态（同样收拢进独立 @Stable 状态对象）
+    val audioPassthroughState = remember {
+        val attrs = AudioAttributes.Builder()
+            .setUsage(C.USAGE_MEDIA)
+            .setContentType(C.AUDIO_CONTENT_TYPE_MOVIE)
+            .build()
+        val mode = AudioPassthroughMode.normalize(store.prefs.audioPassthroughMode)
+        val snapshot = AudioPassthroughHelper.probeHalAudioCapabilities(activity, attrs)
+        val plan = AudioPassthroughHelper.resolvePassthroughPlan(snapshot, mode)
+        android.util.Log.i(
+            AudioPassthroughHelper.LOG_TAG,
+            "Resolved passthrough plan: mode=${plan.mode} enabled=${plan.passthroughEnabled} " +
+                "effective=${AudioPassthroughHelper.formatEncodingSet(plan.effectiveEncodings)} " +
+                "maxCh=${plan.maxChannelCount} forcedEac3=${plan.forcedEac3Injected} " +
+                "btSuppressed=${plan.suppressedForBluetooth} iecOnly=${plan.iec61937OnlyDetected}"
+        )
+        AudioPassthroughState(
+            audioAttributes = attrs,
+            plan = plan,
+            initialSpeed = playbackSpeed
+        )
+    }
 
     // Resume prompt & Next episode countdown
     var resumeBannerText by remember { mutableStateOf("") }
@@ -1087,8 +1109,51 @@ private fun CinemaPlayerRoot(
             smb = smb,
             activeCallFactory = activeCallFactory,
             httpRateMeter = httpRateMeter,
-            fallbackState = fallbackState
+            fallbackState = fallbackState,
+            audioPassthroughState = audioPassthroughState
         )
+    }
+
+    fun applyPlaybackSpeed(newSpeed: Float, persistPref: Boolean = false) {
+        val wasSpeedBypassed = audioPassthroughState.speedBypassedRef.get()
+        val nextSpeedBypassed = abs(newSpeed - 1.0f) > 0.001f
+        playbackSpeed = newSpeed
+        if (persistPref) {
+            store.updatePrefs { it.copy(defaultSpeed = newSpeed) }
+        }
+        audioPassthroughState.speedBypassedRef.set(nextSpeedBypassed)
+        exoPlayer.playbackParameters = PlaybackParameters(newSpeed)
+        val curAudioFmt = runCatching { exoPlayer.audioFormat }.getOrNull()
+        val curAudioEnc = curAudioFmt?.sampleMimeType?.let { mime ->
+            if (mime == MimeTypes.AUDIO_RAW) C.ENCODING_INVALID
+            else MimeTypes.getEncoding(mime, curAudioFmt.codecs)
+        } ?: C.ENCODING_INVALID
+        val isEligibleCompressedTrack = audioPassthroughState.configuredPassthroughRef.get() ||
+            (curAudioEnc in audioPassthroughState.plan.effectiveEncodings &&
+                AudioPassthroughHelper.isCompressedPassthroughEncoding(curAudioEnc)) ||
+            (curAudioEnc == AudioPassthroughHelper.ENC_E_AC3_JOC &&
+                AudioPassthroughHelper.ENC_E_AC3 in audioPassthroughState.plan.effectiveEncodings)
+        if (audioPassthroughState.plan.passthroughEnabled &&
+            !audioPassthroughState.runtimeDisabledRef.get() &&
+            wasSpeedBypassed != nextSpeedBypassed &&
+            isEligibleCompressedTrack &&
+            exoPlayer.playbackState != Player.STATE_IDLE
+        ) {
+            android.util.Log.i(
+                AudioPassthroughHelper.LOG_TAG,
+                "Speed changed to ${newSpeed}x -> reselecting audio renderer (passthroughAllowed=${!nextSpeedBypassed})"
+            )
+            val prevParams = exoPlayer.trackSelectionParameters
+            exoPlayer.trackSelectionParameters = prevParams.buildUpon()
+                .setTrackTypeDisabled(C.TRACK_TYPE_AUDIO, true)
+                .build()
+            exoPlayer.trackSelectionParameters = prevParams
+            subStatusToast = if (nextSpeedBypassed) {
+                "${newSpeed}× 倍速：已自动切换 PCM 软解"
+            } else {
+                "1.0× 常速：已恢复 HDMI 源码直通"
+            }
+        }
     }
 
     fun reportEmbyProgressNow(posMs: Long, isPaused: Boolean) {
@@ -1190,6 +1255,62 @@ private fun CinemaPlayerRoot(
         readyResetJob = null
         val curr = activeVariant
         val resumeAt = exoPlayer.currentPosition.coerceAtLeast(0L)
+
+        // One-shot automatic PCM fallback when HDMI/HAL bitstream passthrough AudioTrack fails.
+        if (!isTimeout && error != null) {
+            val isAudioTrackFailure =
+                error.errorCode == PlaybackException.ERROR_CODE_AUDIO_TRACK_INIT_FAILED ||
+                    error.errorCode == PlaybackException.ERROR_CODE_AUDIO_TRACK_WRITE_FAILED ||
+                    error.cause is AudioSink.InitializationException ||
+                    error.cause is AudioSink.WriteException ||
+                    error.cause is AudioSink.ConfigurationException
+            if (isAudioTrackFailure &&
+                audioPassthroughState.configuredPassthroughRef.get() &&
+                !audioPassthroughState.runtimeDisabledRef.get()
+            ) {
+                val mimeTag = audioPassthroughState.configuredMimeRef.get().orEmpty().ifBlank { "audio" }
+                val errChain = PlaybackDiagnosticLog.extractExceptionChain(error)
+                val shortReason = "${error.errorCodeName} ($mimeTag)"
+                audioPassthroughState.runtimeDisabledRef.set(true)
+                audioPassthroughState.configuredPassthroughRef.set(false)
+                audioPassthroughState.fallbackReason = shortReason
+                audioPassthroughState.activeAudioTrackConfig = null
+                fallbackState.recordTrailStep("音频直通失败($shortReason) → 回退 PCM 软解")
+                android.util.Log.w(
+                    AudioPassthroughHelper.LOG_TAG,
+                    "Passthrough AudioTrack failed ($shortReason), auto-falling back to PCM: $errChain"
+                )
+                recordDiagnosticEvent(
+                    PlaybackErrorRecord(
+                        timestampMs = System.currentTimeMillis(),
+                        sourceType = PlaybackDiagnosticLog.sourceTypeLabel(currentProvider, usingProxyForActive),
+                        usingProxy = usingProxyForActive,
+                        errorCode = error.errorCode,
+                        errorCodeName = "AUDIO_PASSTHROUGH_FALLBACK",
+                        errorKind = "AUDIO_PASSTHROUGH",
+                        exceptionChain = errChain,
+                        decisionName = "直通失败自动回退 PCM",
+                        retrySummary = currentRetrySummary(),
+                        bufferedAheadMs = (exoPlayer.bufferedPosition - exoPlayer.currentPosition).coerceAtLeast(0L),
+                        positionMs = resumeAt,
+                        mediaName = currentFile?.name ?: displayTitle
+                    )
+                )
+                subStatusToast = "音频直通失败，已自动回退 PCM 软解"
+                buffering = true
+                fallbackState.markNewAttempt()
+                val gen = ++loadGeneration
+                scope.launch {
+                    delay(150L)
+                    if (gen != loadGeneration) return@launch
+                    exoPlayer.prepare()
+                    if (resumeAt > 1000L) exoPlayer.seekTo(resumeAt)
+                    exoPlayer.playWhenReady = true
+                }
+                return
+            }
+        }
+
         val quarkMode = QuarkOriginalMode.normalize(store.config.quarkOriginalMode)
         val exoErr = error as? ExoPlaybackException
         val rendererFmtSupport = exoErr?.takeIf { it.type == ExoPlaybackException.TYPE_RENDERER }?.rendererFormatSupport
@@ -1976,7 +2097,43 @@ private fun CinemaPlayerRoot(
                 decoderName: String,
                 elapsedRealtimeMs: Long,
                 initializationDurationMs: Long
-            ) { audioDecoderName = decoderName }
+            ) {
+                audioDecoderName = decoderName
+                android.util.Log.i(
+                    AudioPassthroughHelper.LOG_TAG,
+                    "onAudioDecoderInitialized: decoder=$decoderName"
+                )
+            }
+
+            override fun onAudioTrackInitialized(
+                eventTime: AnalyticsListener.EventTime,
+                audioTrackConfig: AudioSink.AudioTrackConfig
+            ) {
+                audioPassthroughState.activeAudioTrackConfig = audioTrackConfig
+                val isPassthrough = AudioPassthroughHelper.isCompressedPassthroughEncoding(audioTrackConfig.encoding)
+                if (isPassthrough) {
+                    audioDecoderName = null
+                }
+                android.util.Log.i(
+                    AudioPassthroughHelper.LOG_TAG,
+                    "onAudioTrackInitialized: passthrough=$isPassthrough " +
+                        "encoding=${AudioPassthroughHelper.encodingShortName(audioTrackConfig.encoding)}(${audioTrackConfig.encoding}) " +
+                        "ch=${AudioPassthroughHelper.formatChannelConfigLabel(audioTrackConfig.channelConfig)}(0x${Integer.toHexString(audioTrackConfig.channelConfig)}) " +
+                        "sr=${audioTrackConfig.sampleRate} offload=${audioTrackConfig.offload} " +
+                        "tunneling=${audioTrackConfig.tunneling} buf=${audioTrackConfig.bufferSize}"
+                )
+            }
+
+            override fun onAudioSinkError(
+                eventTime: AnalyticsListener.EventTime,
+                audioSinkError: Exception
+            ) {
+                android.util.Log.w(
+                    AudioPassthroughHelper.LOG_TAG,
+                    "onAudioSinkError: passthroughConfigured=${audioPassthroughState.configuredPassthroughRef.get()} " +
+                        "err=${PlaybackDiagnosticLog.extractExceptionChain(audioSinkError)}"
+                )
+            }
 
             // onDroppedVideoFrames 给的是该时段丢帧增量，必须累加
             override fun onDroppedVideoFrames(
@@ -2335,6 +2492,8 @@ private fun CinemaPlayerRoot(
             mediaItem?.isTv == true && it.seriesKey == mediaItem.id && retryToken == 0
         }
         fallbackState.resetSession()
+        audioPassthroughState.resetForEpisode(playbackSpeed)
+        audioDecoderName = null
         fallbackState.seriesSessionHint = preservedHint
         clearNonFatalPanel()
         resetPullRateMeters()
@@ -2977,6 +3136,11 @@ private fun CinemaPlayerRoot(
                 val summary = listOfNotNull(codec, ch).joinToString(" · ")
                 if (summary.isNotBlank()) basicRows.add("音轨" to summary)
             }
+            AudioPassthroughHelper.formatActiveAudioPath(
+                trackConfig = audioPassthroughState.activeAudioTrackConfig,
+                speedBypassedForNon1x = audioPassthroughState.speedBypassedRef.get(),
+                fallbackReason = audioPassthroughState.fallbackReason
+            )?.let { basicRows.add("音频路径" to it) }
         }
 
         // 4. 字幕（当前字幕状态/语言）
@@ -3066,7 +3230,24 @@ private fun CinemaPlayerRoot(
         run {
             val rows = ArrayList<Pair<String, String>>()
             videoDecoderName?.let { rows.add("视频解码器" to "${decodeKind(it)} · $it") }
-            audioDecoderName?.let { rows.add("音频解码器" to "${decodeKind(it)} · $it") }
+            AudioPassthroughHelper.formatActiveAudioPath(
+                trackConfig = audioPassthroughState.activeAudioTrackConfig,
+                speedBypassedForNon1x = audioPassthroughState.speedBypassedRef.get(),
+                fallbackReason = audioPassthroughState.fallbackReason
+            )?.let { rows.add("音频路径" to it) }
+            val isPassthroughNow = audioPassthroughState.activeAudioTrackConfig?.let {
+                AudioPassthroughHelper.isCompressedPassthroughEncoding(it.encoding)
+            } == true
+            when {
+                isPassthroughNow -> rows.add("音频解码器" to "旁路直通（交给系统 Audio HAL）")
+                audioDecoderName != null -> rows.add("音频解码器" to "${decodeKind(audioDecoderName!!)} · $audioDecoderName")
+            }
+            rows.add(
+                "直通策略" to AudioPassthroughHelper.formatPassthroughProbeSummary(
+                    plan = audioPassthroughState.plan,
+                    fallbackReason = audioPassthroughState.fallbackReason
+                )
+            )
             fallbackState.fallbackStatusNote?.let { rows.add("降级档位" to it) }
             if (rows.isNotEmpty()) advancedGroups.add(MediaInfoGroup("解码与降级", rows))
         }
@@ -4895,9 +5076,7 @@ private fun CinemaPlayerRoot(
                                         selected = playbackSpeed == sp,
                                         focusRequester = drawerFirstFocus.takeIf { sp == playbackSpeed },
                                         onClick = {
-                                            playbackSpeed = sp
-                                            exoPlayer.playbackParameters = PlaybackParameters(sp)
-                                            store.updatePrefs { it.copy(defaultSpeed = sp) }
+                                            applyPlaybackSpeed(sp, persistPref = true)
                                             activeDrawer = DrawerType.NONE
                                         }
                                     )
@@ -5262,6 +5441,9 @@ private fun CinemaPlayerRoot(
                 sessionErrorRecords,
                 fallbackState.fallbackStatusNote,
                 fallbackState.fallbackStage,
+                audioPassthroughState.activeAudioTrackConfig,
+                audioPassthroughState.fallbackReason,
+                playbackSpeed,
                 activeSubId,
                 activeAudioId
             ) {
@@ -6724,10 +6906,8 @@ private fun containerFromName(name: String?): String? {
 }
 
 /** 硬解/软解：MediaCodec 名 c2.android.* / OMX.google.* 为软解，其余（厂商 OMX/c2）为硬解 */
-private fun decodeKind(decoderName: String): String {
-    val n = decoderName.lowercase()
-    return if (n.startsWith("c2.android") || n.startsWith("omx.google") || n.startsWith("sw.")) "软解" else "硬解"
-}
+private fun decodeKind(decoderName: String): String =
+    if (PlaybackDiagnosticLog.isSoftwareDecoderName(decoderName)) "软解" else "硬解"
 
 /** v73：在线字幕时间轴偏差浮层内的 tvOS 胶囊动作键（聚焦纯白底深色字）。 */
 @Composable

@@ -21,8 +21,8 @@ android {
         applicationId = "com.quarkbox.app"
         minSdk = 24
         targetSdk = 35
-        versionCode = 82
-        versionName = "1.0.5"
+        versionCode = 83
+        versionName = "1.0.6"
 
         vectorDrawables {
             useSupportLibrary = true
