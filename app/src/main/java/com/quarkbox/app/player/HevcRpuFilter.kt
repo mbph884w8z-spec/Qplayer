@@ -23,13 +23,13 @@ enum class DolbyVisionProfile {
  */
 object DolbyVisionProfileDetector {
     // Matches RFC6381 / Media3 DolbyVisionConfig codecs strings such as:
-    // hev1.08.06, hvc1.08.06, dvhe.08.06, dvh1.08.06, dvhe.05.06, dvh1.05.07, dvhe.07.06, dvav.09.01
+    // hev1.08.06, hvc1.08.06, dvhe.08.06, dvh1.08.06, dvhe.05.06, dvh1.05.07, dvhe.07.06, dvhe.08
     private val DV_HEVC_CODEC_REGEX = Regex(
-        """\b(?:dvhe|dvh1|hev1|hvc1)\.(\d{2})\.(\d{2})\b""",
+        """\b(?:dvhe|dvh1|hev1|hvc1)\.(\d{2})(?:\.\d{1,2})?\b""",
         RegexOption.IGNORE_CASE
     )
     private val DV_OTHER_CODEC_REGEX = Regex(
-        """\b(?:dvav|dva1)\.(\d{2})\.(\d{2})\b""",
+        """\b(?:dvav|dva1)\.(\d{2})(?:\.\d{1,2})?\b""",
         RegexOption.IGNORE_CASE
     )
 
@@ -119,6 +119,12 @@ object HevcRpuFilter {
     const val NAL_TYPE_DV_RPU = 62
     /** HEVC UNSPEC63: Dolby Vision Enhancement Layer (Profile 7) NAL unit type. */
     const val NAL_TYPE_DV_EL = 63
+    /**
+     * Minimal valid HEVC Access Unit Delimiter (NAL type 35, pic_type=2).
+     * Substituted when stripping RPU/EL removes 100% of a non-EOS sample so hardware MediaCodecs
+     * never receive an invalid 0-byte input buffer.
+     */
+    val SAFE_EMPTY_HEVC_AUD: ByteArray = byteArrayOf(0x00, 0x00, 0x00, 0x01, 0x46, 0x01, 0x50)
 
     data class FilterStats(
         val originalLength: Int,
@@ -169,7 +175,8 @@ object HevcRpuFilter {
     fun stripRpuNalsInPlace(
         buffer: ByteBuffer,
         stripEnhancementLayer: Boolean = false,
-        scratch: ByteArray? = null
+        scratch: ByteArray? = null,
+        substituteAudIfEmpty: Boolean = false
     ): FilterStats {
         val origPos = buffer.position()
         val origLimit = buffer.limit()
@@ -189,6 +196,22 @@ object HevcRpuFilter {
         )
         if (!stats.modified) {
             return stats
+        }
+
+        if (stats.filteredLength == 0 && substituteAudIfEmpty &&
+            buffer.capacity() - origPos >= SAFE_EMPTY_HEVC_AUD.size
+        ) {
+            buffer.position(origPos)
+            buffer.limit(origPos + SAFE_EMPTY_HEVC_AUD.size)
+            buffer.put(SAFE_EMPTY_HEVC_AUD)
+            buffer.position(origPos)
+            buffer.limit(origPos + SAFE_EMPTY_HEVC_AUD.size)
+            return FilterStats(
+                originalLength = len,
+                filteredLength = SAFE_EMPTY_HEVC_AUD.size,
+                removedNalCount = stats.removedNalCount,
+                modified = true
+            )
         }
 
         buffer.position(origPos)

@@ -3,16 +3,19 @@ package com.quarkbox.app.player
 import com.quarkbox.app.data.QuarkOriginalMode
 
 /**
- * Pure-Kotlin playback error taxonomy & 4-level fallback decision engine.
+ * Pure-Kotlin playback error taxonomy & multi-tier fallback decision engine.
  *
  * Strictly separates network/link errors (eligible for URL refresh and link-fallback transcode)
- * from decode/format errors, which follow the 4-level playback fallback ladder one step at a time
- * without skipping levels or falsely claiming that a direct link is dead:
+ * from decode/format/timeout errors, which advance deterministically without skipping levels or
+ * falsely claiming that a direct link is dead:
  *  1. DV / original native hardware decode ([PlaybackFallbackStage.DV_NATIVE])
+ *     (or pre-check rollback back to Level 1 if a pre-checked skip fails on an OEM ROM that
+ *     under-reported capabilities)
  *  2. HDR10 base-layer fallback for DV Profile 8/7 (rewrite to HEVC + strip RPU NALs)
- *  3. Transcode fallback (when Level 2 still fails, or DV Profile 5 / unsupported codec;
- *     Quark ONLY mode never auto-downgrades and lets the user choose on the panel)
- *  4. Non-fatal diagnostic panel stating exactly which stage failed
+ *  3. Progressive transcode fallback (Quark 4K -> 2K -> 1080P -> 720P; Emby lower version / HLS ->
+ *     safe 1080P H.264 8-bit HLS; Quark ONLY mode never auto-downgrades to server transcode)
+ *  3.5. Optional software video decode ONLY for <= 1080p streams when no transcode exists
+ *  4. Non-fatal diagnostic panel stating the exact stuck stage + full fallback trail
  */
 enum class PlaybackErrorKind {
     /** IO / connection failure / timeout / HTTP 403/404/416/5xx / expired direct link */
@@ -23,20 +26,24 @@ enum class PlaybackErrorKind {
     CONTAINER_PARSE,
     /** Runtime decoder failure (check buffer starvation before counting retries) */
     DECODE,
+    /** First-frame / stage stall timeout without producing video frames */
+    STAGE_TIMEOUT,
     /** Anything else */
     OTHER
 }
 
 /**
- * Current position in the 4-level video playback fallback ladder.
+ * Current position in the video playback fallback ladder.
  */
 enum class PlaybackFallbackStage {
     /** Level 1: DV / original native hardware decode (unchanged; working streams never downgrade). */
     DV_NATIVE,
     /** Level 2: DV Profile 8/7 rewritten to plain HEVC with RPU NALs stripped (HDR10 base layer). */
     HDR10_BASE_LAYER,
-    /** Level 3: Server transcode stream (Quark / Emby), preserving playback position. */
+    /** Level 3: Server transcode stream (Quark / Emby), stepping down quality tiers if needed. */
     TRANSCODE,
+    /** Optional software video decode fallback (auto only for <= 1080p when no transcode exists, or manual). */
+    SOFTWARE_DECODE,
     /** Level 4: Exhausted all fallback levels -> non-fatal diagnostic panel. */
     DIAGNOSTIC_PANEL
 }
@@ -82,10 +89,32 @@ data class ErrorDecisionInput(
      * True when a DV Profile 8/7 stream at Level 1 internally fell back inside Media3 to a
      * non-DV HEVC decoder without RPU filtering and failed (e.g. Error 0x800).
      */
-    val failedOnHevcFallbackForDv: Boolean = false
+    val failedOnHevcFallbackForDv: Boolean = false,
+    /**
+     * True when the current stage was entered via capability pre-check without trying native
+     * Level 1 first. If that pre-checked stage fails, we roll back once to native Level 1.
+     */
+    val precheckApplied: Boolean = false,
+    /** False only when pre-check skipped Level 1 and Level 1 has not yet been attempted. */
+    val nativeLevel1Tried: Boolean = true,
+    /** True ONLY when stream is confirmed <= 1080p and a software video decoder is available. */
+    val canTryAutoSoftwareFallback: Boolean = false,
+    val softwareFallbackAttempted: Boolean = false,
+    /** Concise human-readable fallback trail accumulated so far for the Level 4 panel. */
+    val fallbackTrailSummary: String = ""
 )
 
 sealed interface ErrorDecision {
+    /**
+     * Pre-check rollback: capability pre-check skipped Level 1, but the pre-checked fallback
+     * failed. Roll back once to Level 1 native hardware decode (some TV OEMs under-report DV
+     * profiles in MediaCodecList).
+     */
+    data class RollbackPrecheckToNative(
+        val reasonDetail: String,
+        val delayMs: Long = 200L
+    ) : ErrorDecision
+
     /**
      * Level 2: DV Profile 8/7 decode failed at Level 1.
      * Rewrite codec/MIME to plain HEVC, strip RPU NALs, and re-prepare at current position
@@ -94,6 +123,14 @@ sealed interface ErrorDecision {
     data class FallbackToHdr10BaseLayer(
         val profile: DolbyVisionProfile,
         val delayMs: Long = 200L
+    ) : ErrorDecision
+
+    /**
+     * Optional auto software video decoder fallback (only for <= 1080p with no transcode available).
+     */
+    data class FallbackToSoftwareDecoder(
+        val failedDecoderName: String,
+        val delayMs: Long = 250L
     ) : ErrorDecision
 
     /**
@@ -146,13 +183,14 @@ sealed interface ErrorDecision {
     /** Non-fatal overlay panel for link unavailability (ONLY mode). */
     data class ShowLinkUnavailablePanel(val title: String, val message: String) : ErrorDecision
 
-    /** Non-fatal overlay panel for decode/format/container failure (never clears video frame). */
+    /** Non-fatal overlay panel for decode/format/container/timeout failure (never clears video frame). */
     data class ShowDecodeFailurePanel(
         val title: String,
         val message: String,
         val allowSwitchTranscode: Boolean,
         val needForceRefreshTranscodes: Boolean,
-        val stuckStage: String = ""
+        val stuckStage: String = "",
+        val allowManualSoftwareFallback: Boolean = false
     ) : ErrorDecision
 }
 
@@ -287,8 +325,16 @@ object PlaybackErrorClassifier {
                 decideDecodeLadderStep(input, mode, failurePrefix = null)
             }
 
+            PlaybackErrorKind.STAGE_TIMEOUT -> {
+                decideDecodeLadderStep(input, mode, failurePrefix = "起播超时未出画面")
+            }
+
             PlaybackErrorKind.CONTAINER_PARSE -> {
-                if (!input.containerRebuildRetried) {
+                // If a transcode tier itself has broken manifest/container (e.g. bad HLS/fmp4),
+                // step down to the next transcode tier instead of stalling forever.
+                if (input.fallbackStage == PlaybackFallbackStage.TRANSCODE && input.hasTranscodeFallback) {
+                    decideDecodeLadderStep(input, mode, failurePrefix = "转码流容器/清单解析失败")
+                } else if (!input.containerRebuildRetried) {
                     ErrorDecision.RebuildProxyAndRetry(delayMs = 600L)
                 } else {
                     buildDecodeFailurePanel(
@@ -301,11 +347,13 @@ object PlaybackErrorClassifier {
 
             PlaybackErrorKind.DECODE -> {
                 // Explicit exceeds-capabilities / unsupported format / decoder-init failures, or
-                // DV Profile 8/7 failing on Media3's internal HEVC fallback (e.g. Error 0x800):
-                // MUST NEVER enter BufferAndWait; advance 1 step down the 4-level fallback ladder.
+                // DV Profile 8/7 failing on Media3's internal HEVC fallback (e.g. Error 0x800),
+                // or already inside an active fallback stage (HDR10 / TRANSCODE / SOFTWARE):
+                // MUST NEVER loop in BufferAndWait; advance 1 step down the fallback ladder.
                 if (input.formatSupport != FormatSupportKind.SUPPORTED ||
                     !input.allowStarvationBufferWait ||
-                    input.failedOnHevcFallbackForDv
+                    input.failedOnHevcFallbackForDv ||
+                    input.fallbackStage != PlaybackFallbackStage.DV_NATIVE
                 ) {
                     return decideDecodeLadderStep(input, mode, failurePrefix = null)
                 }
@@ -428,24 +476,37 @@ object PlaybackErrorClassifier {
     }
 
     /**
-     * Advances the 4-level video decode fallback ladder by exactly ONE step:
-     *  Level 1 (DV_NATIVE) -> Level 2 (HDR10_BASE_LAYER for DV Profile 8/7)
-     *                      -> Level 3 (TRANSCODE for Level 2 failure / DV Profile 5 / non-DV)
-     *                      -> Level 4 (DIAGNOSTIC_PANEL with exact stuck stage)
-     *
-     * Rules:
-     *  - Never skip Level 2 for DV Profile 8/7.
-     *  - Never auto-downgrade to transcode when Quark is in ONLY mode (open Level 4 panel with
-     *    manual "切换转码播放" option instead).
-     *  - Never misclassify decode failures as expired direct links.
+     * Advances the video decode fallback ladder by exactly ONE deterministic step:
+     *  - Pre-check rollback (once): if pre-check skipped Level 1 and the pre-checked stage failed,
+     *    roll back once to native Level 1 before continuing down the ladder.
+     *  - Level 1 (DV_NATIVE) -> Level 2 (HDR10_BASE_LAYER for DV Profile 8/7)
+     *  - Level 2 / DV Profile 5 / non-DV -> Level 3 (TRANSCODE, stepping down all available tiers)
+     *  - Level 3 (TRANSCODE) with more untried tiers -> next lower transcode tier
+     *  - No transcode available -> optional auto SW decode (ONLY <= 1080p, never 4K)
+     *  - Exhausted -> Level 4 (DIAGNOSTIC_PANEL with exact stuck stage + fallback trail + manual SW)
      */
     private fun decideDecodeLadderStep(
         input: ErrorDecisionInput,
         mode: String,
         failurePrefix: String?
     ): ErrorDecision {
-        // Level 1 -> Level 2: DV Profile 8 / 7 MUST try HDR10 base-layer fallback first (never skip).
+        // 0. Pre-check rollback: if capability pre-check skipped Level 1 and the pre-checked stage
+        //    failed, roll back ONCE to native Level 1 in case OEM MediaCodecList under-reported support.
+        if (input.precheckApplied &&
+            !input.nativeLevel1Tried &&
+            (input.fallbackStage == PlaybackFallbackStage.HDR10_BASE_LAYER ||
+                input.fallbackStage == PlaybackFallbackStage.TRANSCODE)
+        ) {
+            return ErrorDecision.RollbackPrecheckToNative(
+                reasonDetail = input.reasonDetail,
+                delayMs = 200L
+            )
+        }
+
+        // 1. Level 1 -> Level 2: DV Profile 8 / 7 MUST try HDR10 base-layer fallback first (never skip),
+        //    unless pre-check already tried HDR10 and rolled back to Level 1.
         if (input.fallbackStage == PlaybackFallbackStage.DV_NATIVE &&
+            !input.precheckApplied &&
             DolbyVisionProfileDetector.supportsHdr10BaseLayer(input.dolbyVisionProfile)
         ) {
             return ErrorDecision.FallbackToHdr10BaseLayer(
@@ -455,16 +516,45 @@ object PlaybackErrorClassifier {
         }
 
         val spec = input.formatSpecSummary.ifBlank { input.reasonDetail }
+        val trailSuffix = input.fallbackTrailSummary.takeIf { it.isNotBlank() }?.let { "\n轨迹：$it" }.orEmpty()
 
-        // Already at Level 3 (TRANSCODE) -> Level 4 diagnostic panel.
+        // 2. Software decode already attempted and failed -> Level 4 diagnostic panel.
+        if (input.fallbackStage == PlaybackFallbackStage.SOFTWARE_DECODE) {
+            val stage = "软解兜底失败"
+            return ErrorDecision.ShowDecodeFailurePanel(
+                title = "解码失败",
+                message = "卡在$stage（$spec）$trailSuffix",
+                allowSwitchTranscode = input.hasTranscodeFallback,
+                needForceRefreshTranscodes = false,
+                stuckStage = stage,
+                allowManualSoftwareFallback = false
+            )
+        }
+
+        // 3. Already at Level 3 (TRANSCODE): keep stepping down remaining untried lower tiers
+        //    (e.g. Quark 4K -> 2K -> 1080P -> 720P; Emby primary HLS -> safe 1080P HLS) before giving up!
         if (input.fallbackStage == PlaybackFallbackStage.TRANSCODE) {
+            if (input.hasTranscodeFallback) {
+                return ErrorDecision.DegradeToTranscode(
+                    reasonDetail = input.reasonDetail,
+                    fromDecodeFailure = true,
+                    toastMessage = "当前转码档不兼容，已继续降阶播放"
+                )
+            }
+            if (input.canTryAutoSoftwareFallback && !input.softwareFallbackAttempted) {
+                return ErrorDecision.FallbackToSoftwareDecoder(
+                    failedDecoderName = input.failedDecoderName,
+                    delayMs = 250L
+                )
+            }
             val stage = "第 3 级（转码流解码失败）"
             return ErrorDecision.ShowDecodeFailurePanel(
                 title = "解码失败",
-                message = "卡在$stage（$spec）",
-                allowSwitchTranscode = input.hasTranscodeFallback,
+                message = "卡在$stage（$spec）$trailSuffix",
+                allowSwitchTranscode = false,
                 needForceRefreshTranscodes = false,
-                stuckStage = stage
+                stuckStage = stage,
+                allowManualSoftwareFallback = !input.softwareFallbackAttempted
             )
         }
 
@@ -481,16 +571,17 @@ object PlaybackErrorClassifier {
                 "第 1 级（设备硬解不支持此规格）"
         }
 
-        // Strict Quark ONLY mode: never auto-downgrade to transcode; show Level 4 diagnostic panel
-        // with a manual "切换转码播放" button for the user to choose.
+        // 4. Strict Quark ONLY mode: allow Level 2 HDR10 (still original direct stream), but NEVER
+        //    auto-downgrade to server transcode; open Level 4 panel with manual transcode & SW buttons.
         if (input.isQuarkOriginal && mode == QuarkOriginalMode.ONLY) {
             val suffix = if (input.hasTranscodeFallback) "，可点击「切换转码播放」手动切换" else ""
             return ErrorDecision.ShowDecodeFailurePanel(
                 title = "解码失败",
-                message = "卡在$stuckStage（$spec）。当前为「仅原画直连」模式，未自动降级转码$suffix",
+                message = "卡在$stuckStage（$spec）。当前为「仅原画直连」模式，未自动降级转码$suffix$trailSuffix",
                 allowSwitchTranscode = input.hasTranscodeFallback,
                 needForceRefreshTranscodes = !input.hasTranscodeFallback && !input.streamListForceRefreshed,
-                stuckStage = stuckStage
+                stuckStage = stuckStage,
+                allowManualSoftwareFallback = !input.softwareFallbackAttempted
             )
         }
 
@@ -505,7 +596,7 @@ object PlaybackErrorClassifier {
                 "硬件解码不兼容，已降级转码播放"
         }
 
-        // Level 3: auto-downgrade to transcode stream (Quark / Emby) when available.
+        // 5. Level 3: auto-downgrade to transcode stream (Quark / Emby) when available.
         if (input.hasTranscodeFallback) {
             return ErrorDecision.DegradeToTranscode(
                 reasonDetail = input.reasonDetail,
@@ -514,7 +605,7 @@ object PlaybackErrorClassifier {
             )
         }
 
-        // Force-refresh stream list once before concluding no transcode exists (Quark / Emby).
+        // 6. Force-refresh stream list once before concluding no transcode exists (Quark / Emby).
         if (!input.streamListForceRefreshed) {
             return ErrorDecision.RefreshStreamListForFallback(
                 fromDecodeFailure = true,
@@ -522,13 +613,22 @@ object PlaybackErrorClassifier {
             )
         }
 
-        // Level 4: no transcode stream available -> non-fatal diagnostic panel.
+        // 7. No transcode stream available: auto software decode ONLY if confirmed <= 1080p.
+        if (input.canTryAutoSoftwareFallback && !input.softwareFallbackAttempted) {
+            return ErrorDecision.FallbackToSoftwareDecoder(
+                failedDecoderName = input.failedDecoderName,
+                delayMs = 250L
+            )
+        }
+
+        // 8. Level 4: exhausted -> non-fatal diagnostic panel (with manual SW decode button for 4K/high-spec).
         return ErrorDecision.ShowDecodeFailurePanel(
             title = "解码失败",
-            message = "卡在$stuckStage（$spec），无可用转码流",
+            message = "卡在$stuckStage（$spec），无可用转码流$trailSuffix",
             allowSwitchTranscode = false,
             needForceRefreshTranscodes = false,
-            stuckStage = stuckStage
+            stuckStage = stuckStage,
+            allowManualSoftwareFallback = !input.softwareFallbackAttempted
         )
     }
 
@@ -537,27 +637,31 @@ object PlaybackErrorClassifier {
         prefix: String,
         stuckStage: String
     ): ErrorDecision.ShowDecodeFailurePanel {
+        val trailSuffix = input.fallbackTrailSummary.takeIf { it.isNotBlank() }?.let { "\n轨迹：$it" }.orEmpty()
         return when {
             input.hasTranscodeFallback -> ErrorDecision.ShowDecodeFailurePanel(
                 title = "解码失败",
-                message = "$prefix，可重试原画或切换转码播放",
+                message = "$prefix，可重试原画或切换转码播放$trailSuffix",
                 allowSwitchTranscode = true,
                 needForceRefreshTranscodes = false,
-                stuckStage = stuckStage
+                stuckStage = stuckStage,
+                allowManualSoftwareFallback = !input.softwareFallbackAttempted
             )
             !input.streamListForceRefreshed -> ErrorDecision.ShowDecodeFailurePanel(
                 title = "解码失败",
-                message = "$prefix，正在确认可用转码流…",
+                message = "$prefix，正在确认可用转码流…$trailSuffix",
                 allowSwitchTranscode = false,
                 needForceRefreshTranscodes = true,
-                stuckStage = stuckStage
+                stuckStage = stuckStage,
+                allowManualSoftwareFallback = !input.softwareFallbackAttempted
             )
             else -> ErrorDecision.ShowDecodeFailurePanel(
                 title = "解码失败",
-                message = "解码失败，无可用转码流（${input.reasonDetail}）",
+                message = "解码失败，无可用转码流（${input.reasonDetail}）$trailSuffix",
                 allowSwitchTranscode = false,
                 needForceRefreshTranscodes = false,
-                stuckStage = stuckStage
+                stuckStage = stuckStage,
+                allowManualSoftwareFallback = !input.softwareFallbackAttempted
             )
         }
     }

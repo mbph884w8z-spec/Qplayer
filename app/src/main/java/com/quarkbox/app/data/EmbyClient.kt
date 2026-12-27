@@ -457,6 +457,49 @@ object EmbyPlaybackPlanner {
                         isTranscode = true
                     )
                 )
+
+                // For high-spec (>1080p) or HDR/DV sources, append a guaranteed-safe 1080p H.264 8-bit
+                // SDR HLS tier so Level 3 can step down cleanly if primary HLS still fails TV hardware decode.
+                val needsSafe1080pTier = width > 1920 || height > 1088 || isHdr
+                if (needsSafe1080pTier) {
+                    val safeHlsUrl = EmbyUrlHelper.buildApiUrl(
+                        endpoint = endpoint,
+                        apiPath = "Videos/$embyItemId/master.m3u8",
+                        query = linkedMapOf(
+                            "MediaSourceId" to msId,
+                            "DeviceId" to deviceId,
+                            "PlaySessionId" to playSessionId,
+                            "VideoCodec" to "h264",
+                            "AudioCodec" to "aac",
+                            "MaxWidth" to "1920",
+                            "MaxHeight" to "1080",
+                            "VideoBitrate" to "12000000",
+                            "Profile" to "high",
+                            "Level" to "41",
+                            "MaxVideoBitDepth" to "8",
+                            "TranscodingMaxAudioChannels" to "2",
+                            "SegmentContainer" to "ts"
+                        )
+                    )
+                    if (safeHlsUrl != hlsUrl) {
+                        transcodeVariants.add(
+                            VideoVariant(
+                                resolution = if (idx == 0) "hls_safe_1080p" else "hls_safe_v$idx",
+                                url = safeHlsUrl,
+                                width = 1920,
+                                height = 1080,
+                                format = "m3u8",
+                                codec = "h264",
+                                audioCodec = "aac",
+                                bitrate = 12_000_000L,
+                                customLabel = if (sources.length() > 1) "HLS 安全转码(1080P) · $versionName" else "HLS 安全转码 · 1080P",
+                                customBadge = "1080P",
+                                mediaSourceId = msId,
+                                isTranscode = true
+                            )
+                        )
+                    }
+                }
             }
         }
 

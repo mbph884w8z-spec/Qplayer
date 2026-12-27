@@ -7,14 +7,121 @@ import kotlinx.coroutines.flow.asStateFlow
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
+import java.io.FileOutputStream
 import java.security.MessageDigest
+
+/**
+ * Pure-Kotlin internal SharedPreferences + crash-safe JSON file bridge.
+ *
+ * Ensures resource configs (`config.json`), player preferences (`prefs.json`), and manual subtitle
+ * selections live primarily in internal `MODE_PRIVATE` SharedPreferences (committed synchronously
+ * with `.commit()`), while transparently migrating any pre-existing JSON files in
+ * `filesDir/quarkbox` on first launch after an in-app update so users never re-configure sources or settings.
+ */
+internal object AppConfigStorageBridge {
+    const val APP_CONFIG_PREFS_NAME = "qplayer_app_config"
+    const val KEY_CONFIG_JSON = "app_config_json"
+    const val KEY_PREFS_JSON = "player_prefs_json"
+    const val KEY_SUBTITLE_SELECTIONS_JSON = "subtitle_selections_json"
+    const val KEY_MIGRATED_PREFIX = "migrated_v2_"
+
+    fun loadJsonWithMigration(
+        prefsStore: StringKeyValueStore?,
+        prefKey: String,
+        legacyFile: File
+    ): JSONObject? {
+        if (prefsStore == null) {
+            return readJsonObjectWithBackup(legacyFile)
+        }
+        val rawPref = prefsStore.getString(prefKey)
+        if (!rawPref.isNullOrBlank()) {
+            val parsed = parseJsonObject(rawPref)
+            if (parsed != null) return parsed
+        }
+        val migratedFlagKey = KEY_MIGRATED_PREFIX + prefKey
+        val legacyObj = readJsonObjectWithBackup(legacyFile)
+        if (legacyObj != null) {
+            // Migrate existing legacy JSON file into internal SharedPreferences immediately.
+            prefsStore.putStringSync(prefKey, legacyObj.toString())
+            prefsStore.putStringSync(migratedFlagKey, "1")
+            return legacyObj
+        }
+        if (prefsStore.getString(migratedFlagKey).isNullOrBlank()) {
+            prefsStore.putStringSync(migratedFlagKey, "1")
+        }
+        return null
+    }
+
+    fun saveJsonToPrefsAndBackupFile(
+        prefsStore: StringKeyValueStore?,
+        prefKey: String,
+        backupFile: File,
+        json: JSONObject
+    ) {
+        val content = json.toString()
+        prefsStore?.putStringSync(prefKey, content)
+        prefsStore?.putStringSync(KEY_MIGRATED_PREFIX + prefKey, "1")
+        writeAtomicSafe(backupFile, content)
+    }
+
+    fun readJsonObjectWithBackup(file: File): JSONObject? {
+        val candidates = listOf(
+            file,
+            File(file.parentFile, "${file.name}.bak"),
+            File(file.parentFile, "${file.name}.tmp")
+        )
+        for (candidate in candidates) {
+            val parsed = runCatching {
+                if (!candidate.exists() || candidate.length() <= 0L) null
+                else parseJsonObject(candidate.readText(Charsets.UTF_8))
+            }.getOrNull()
+            if (parsed != null) return parsed
+        }
+        return null
+    }
+
+    fun writeAtomicSafe(file: File, content: String) {
+        runCatching {
+            val parent = file.parentFile
+            parent?.mkdirs()
+            val tmp = File(parent, "${file.name}.tmp")
+            val bak = File(parent, "${file.name}.bak")
+            val bytes = content.toByteArray(Charsets.UTF_8)
+            FileOutputStream(tmp).use { fos ->
+                fos.write(bytes)
+                fos.flush()
+                runCatching { fos.fd.sync() }
+            }
+            if (file.exists() && file.length() > 0L) {
+                runCatching { file.copyTo(bak, overwrite = true) }
+            }
+            if (!tmp.renameTo(file)) {
+                // On filesystems where renameTo cannot overwrite an existing target:
+                // bak is already safely written, so replacing file is crash-recoverable.
+                if (file.exists()) file.delete()
+                if (!tmp.renameTo(file)) {
+                    tmp.copyTo(file, overwrite = true)
+                    tmp.delete()
+                }
+            }
+        }
+    }
+
+    private fun parseJsonObject(raw: String): JSONObject? = runCatching {
+        val txt = raw.trimStart('\uFEFF').trim()
+        if (txt.isEmpty()) null else JSONObject(txt)
+    }.getOrNull()
+}
 
 class AppStore(context: Context) {
 
     private val lock = Any()
     // H21：供 MetadataService 读取本机安全存储的 OMDb Key 等应用级配置
-    val appContext: Context = context.applicationContext
-    val dataDir: File = File(context.filesDir, "quarkbox").apply { mkdirs() }
+    val appContext: Context = context.applicationContext ?: context
+    private val configPrefsStore: StringKeyValueStore? = runCatching {
+        appContext.getSharedPreferences(AppConfigStorageBridge.APP_CONFIG_PREFS_NAME, Context.MODE_PRIVATE)
+    }.getOrNull()?.let { SharedPrefsKeyValueStore(it) }
+    val dataDir: File = File(appContext.filesDir, "quarkbox").apply { mkdirs() }
     val coverDir: File = File(dataDir, "covers").apply { mkdirs() }
     val subDir: File = File(dataDir, "subs").apply { mkdirs() }
 
@@ -240,7 +347,11 @@ class AppStore(context: Context) {
     /* ==================== JSON Persistence ==================== */
 
     private fun readConfig(): AppConfig {
-        val o = readJsonObject(configFile) ?: return AppConfig()
+        val o = AppConfigStorageBridge.loadJsonWithMigration(
+            prefsStore = configPrefsStore,
+            prefKey = AppConfigStorageBridge.KEY_CONFIG_JSON,
+            legacyFile = configFile
+        ) ?: return AppConfig()
         val rootsArr = o.optJSONArray("scanRoots")
         val roots = buildList {
             if (rootsArr != null) {
@@ -328,7 +439,12 @@ class AppStore(context: Context) {
             }
             put("activeSourceId", cfg.activeSourceId.ifBlank { LOCAL_LIBRARY_SOURCE_ID })
         }
-        writeAtomic(configFile, o.toString())
+        AppConfigStorageBridge.saveJsonToPrefsAndBackupFile(
+            prefsStore = configPrefsStore,
+            prefKey = AppConfigStorageBridge.KEY_CONFIG_JSON,
+            backupFile = configFile,
+            json = o
+        )
     }
 
     private fun readLibrary(): List<MediaItem> {
@@ -375,12 +491,27 @@ class AppStore(context: Context) {
         writeAtomic(progressFile, o.toString())
     }
 
-    private fun readPrefs(): PlayerPrefs = PlayerPrefs.fromJson(readJsonObject(prefsFile))
+    private fun readPrefs(): PlayerPrefs = PlayerPrefs.fromJson(
+        AppConfigStorageBridge.loadJsonWithMigration(
+            prefsStore = configPrefsStore,
+            prefKey = AppConfigStorageBridge.KEY_PREFS_JSON,
+            legacyFile = prefsFile
+        )
+    )
 
-    private fun savePrefs(p: PlayerPrefs) = writeAtomic(prefsFile, p.toJson().toString())
+    private fun savePrefs(p: PlayerPrefs) = AppConfigStorageBridge.saveJsonToPrefsAndBackupFile(
+        prefsStore = configPrefsStore,
+        prefKey = AppConfigStorageBridge.KEY_PREFS_JSON,
+        backupFile = prefsFile,
+        json = p.toJson()
+    )
 
     private fun readSubtitleSelections(): Map<String, com.quarkbox.app.player.SavedSubtitleSelection> {
-        val o = readJsonObject(subtitleSelectionsFile) ?: return emptyMap()
+        val o = AppConfigStorageBridge.loadJsonWithMigration(
+            prefsStore = configPrefsStore,
+            prefKey = AppConfigStorageBridge.KEY_SUBTITLE_SELECTIONS_JSON,
+            legacyFile = subtitleSelectionsFile
+        ) ?: return emptyMap()
         val out = LinkedHashMap<String, com.quarkbox.app.player.SavedSubtitleSelection>()
         val keys = o.keys()
         while (keys.hasNext()) {
@@ -395,24 +526,19 @@ class AppStore(context: Context) {
     private fun writeSubtitleSelections(map: Map<String, com.quarkbox.app.player.SavedSubtitleSelection>) {
         val o = JSONObject()
         map.forEach { (k, v) -> o.put(k, v.toJson()) }
-        writeAtomic(subtitleSelectionsFile, o.toString())
+        AppConfigStorageBridge.saveJsonToPrefsAndBackupFile(
+            prefsStore = configPrefsStore,
+            prefKey = AppConfigStorageBridge.KEY_SUBTITLE_SELECTIONS_JSON,
+            backupFile = subtitleSelectionsFile,
+            json = o
+        )
     }
 
-    private fun readJsonObject(file: File): JSONObject? = runCatching {
-        if (!file.exists()) return null
-        val txt = file.readText(Charsets.UTF_8).trimStart('\uFEFF')
-        if (txt.isBlank()) null else JSONObject(txt)
-    }.getOrNull()
+    private fun readJsonObject(file: File): JSONObject? =
+        AppConfigStorageBridge.readJsonObjectWithBackup(file)
 
-    private fun writeAtomic(file: File, content: String) {
-        runCatching {
-            file.parentFile?.mkdirs()
-            val tmp = File(file.parentFile, "${file.name}.tmp")
-            tmp.writeText(content, Charsets.UTF_8)
-            if (file.exists()) file.delete()
-            tmp.renameTo(file)
-        }
-    }
+    private fun writeAtomic(file: File, content: String) =
+        AppConfigStorageBridge.writeAtomicSafe(file, content)
 
     companion object {
         fun sha1Short(input: String, length: Int = 14): String {

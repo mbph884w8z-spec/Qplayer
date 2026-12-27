@@ -23,34 +23,85 @@ import androidx.media3.exoplayer.mediacodec.MediaCodecSelector
 import androidx.media3.exoplayer.video.MediaCodecVideoRenderer
 import androidx.media3.exoplayer.video.VideoRendererEventListener
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicReference
 
 /**
- * Compact state holder for the 4-level video playback fallback ladder & codec diagnostics.
+ * Compact state holder for the video playback fallback ladder, capability pre-check,
+ * stall watchdog, series-session memory, and codec diagnostics.
  * Keeps these states grouped out of [CinemaPlayerRoot] so R8 register pressure stays well
  * within ART DEX verifier bounds.
  */
 @Stable
 internal class PlaybackFallbackState {
     val hdr10FallbackActiveRef = AtomicBoolean(false)
+    val excludedVideoDecodersRef = AtomicReference<Set<String>>(emptySet())
+    val forceSoftwareOnlyVideoRef = AtomicBoolean(false)
+
     var fallbackStage by mutableStateOf(PlaybackFallbackStage.DV_NATIVE)
     var activeDolbyVisionProfile by mutableStateOf(DolbyVisionProfile.NONE)
     var lastFallbackToastStage by mutableStateOf<PlaybackFallbackStage?>(null)
     var fallbackStatusNote by mutableStateOf<String?>(null)
+    var pendingSuccessToast by mutableStateOf<String?>(null)
     var lastSourceVideoCodecs by mutableStateOf<String?>(null)
     var lastSourceVideoMime by mutableStateOf<String?>(null)
+    var lastSourceVideoWidth by mutableIntStateOf(0)
+    var lastSourceVideoHeight by mutableIntStateOf(0)
     var videoCodecErrorOccurred by mutableStateOf(false)
     var videoDecoderInitCount by mutableIntStateOf(0)
     var consecutiveBufferWaitCount by mutableIntStateOf(0)
     var lastBufferWaitPosMs by mutableLongStateOf(-1L)
 
+    // Pre-check & rollback state
+    var precheckApplied by mutableStateOf(false)
+    var precheckRolledBack by mutableStateOf(false)
+    var nativeLevel1Tried by mutableStateOf(true)
+    var softwareFallbackAttempted by mutableStateOf(false)
+
+    // First-frame watchdog & diagnostic trail
+    var firstFrameRenderedForAttempt by mutableStateOf(false)
+    var attemptGeneration by mutableIntStateOf(0)
+    var fallbackTrail by mutableStateOf<List<String>>(emptyList())
+    var panelAllowManualSoftware by mutableStateOf(false)
+
+    // In-session series fallback memory (cleared on exit or title switch; never persisted globally)
+    var seriesSessionHint by mutableStateOf<SeriesSessionFallbackHint?>(null)
+
+    fun recordTrailStep(step: String) {
+        val clean = step.trim()
+        if (clean.isEmpty()) return
+        if (fallbackTrail.lastOrNull() == clean) return
+        fallbackTrail = (fallbackTrail + clean).takeLast(12)
+    }
+
+    fun markNewAttempt() {
+        firstFrameRenderedForAttempt = false
+        attemptGeneration += 1
+    }
+
+    fun resetDecoderOverrides() {
+        excludedVideoDecodersRef.set(emptySet())
+        forceSoftwareOnlyVideoRef.set(false)
+        softwareFallbackAttempted = false
+    }
+
     fun resetLadder() {
         hdr10FallbackActiveRef.set(false)
+        resetDecoderOverrides()
         fallbackStage = PlaybackFallbackStage.DV_NATIVE
         activeDolbyVisionProfile = DolbyVisionProfile.NONE
         lastFallbackToastStage = null
         fallbackStatusNote = null
+        pendingSuccessToast = null
         lastSourceVideoCodecs = null
         lastSourceVideoMime = null
+        lastSourceVideoWidth = 0
+        lastSourceVideoHeight = 0
+        precheckApplied = false
+        precheckRolledBack = false
+        nativeLevel1Tried = true
+        firstFrameRenderedForAttempt = false
+        fallbackTrail = emptyList()
+        panelAllowManualSoftware = false
     }
 
     fun resetBufferWait() {
@@ -75,7 +126,8 @@ internal class PlaybackFallbackState {
  * - Level 2 (`hdr10FallbackActive() == true`): rewrites DV Profile 8/7 format metadata to plain
  *   `video/hevc` (clearing the DV codec profile tag so hardware HEVC decoders accept it while
  *   preserving HDR10 ColorInfo) and strips HEVC NAL type 62 (RPU, plus type 63 EL for Profile 7)
- *   in-place right before [MediaCodecAdapter.queueInputBuffer].
+ *   in-place right before [MediaCodecAdapter.queueInputBuffer], substituting a spec-compliant
+ *   AUD NAL if stripping empties a non-EOS frame.
  */
 @OptIn(UnstableApi::class)
 internal class DolbyVisionFallbackVideoRenderer(
@@ -181,7 +233,8 @@ internal class DolbyVisionFallbackVideoRenderer(
                 HevcRpuFilter.stripRpuNalsInPlace(
                     buffer = data,
                     stripEnhancementLayer = profile == DolbyVisionProfile.PROFILE_7,
-                    scratch = scratch
+                    scratch = scratch,
+                    substituteAudIfEmpty = true
                 )
             }
         }
@@ -201,20 +254,59 @@ internal class DolbyVisionFallbackVideoRenderer(
 }
 
 /**
- * RenderersFactory unifying the 4-level video fallback ladder while preserving FFmpeg
- * software audio decoding (`EXTENSION_RENDERER_MODE_ON` via `media3-ffmpeg-decoder`)
- * and exact [DefaultRenderersFactory.getCodecAdapterFactory] wiring.
+ * RenderersFactory unifying the video fallback ladder (HDR10 base-layer rewrite + optional
+ * software-decoder / excluded-decoder filtering) while preserving FFmpeg software audio decoding
+ * (`EXTENSION_RENDERER_MODE_ON` via `media3-ffmpeg-decoder`) and exact
+ * [DefaultRenderersFactory.getCodecAdapterFactory] wiring.
  */
 @OptIn(UnstableApi::class)
 internal class QplayerRenderersFactory(
     context: Context,
     private val hdr10FallbackActive: () -> Boolean,
+    private val excludedVideoDecoders: () -> Set<String> = { emptySet() },
+    private val forceSoftwareOnlyVideo: () -> Boolean = { false },
     private val onHdr10RewriteApplied: ((DolbyVisionProfile) -> Unit)? = null
 ) : DefaultRenderersFactory(context) {
 
     init {
         setExtensionRendererMode(EXTENSION_RENDERER_MODE_ON)
         setEnableDecoderFallback(true)
+        setMediaCodecSelector { mimeType, requiresSecureDecoder, requiresTunnelingDecoder ->
+            val all = MediaCodecSelector.DEFAULT.getDecoderInfos(
+                mimeType,
+                requiresSecureDecoder,
+                requiresTunnelingDecoder
+            )
+            when {
+                mimeType.startsWith("video/", ignoreCase = true) -> {
+                    val excluded = excludedVideoDecoders()
+                    val swOnly = forceSoftwareOnlyVideo()
+                    if (excluded.isEmpty() && !swOnly) {
+                        all
+                    } else {
+                        PlaybackDiagnosticLog.filterVideoDecoders(
+                            decoders = all,
+                            nameOf = { it.name },
+                            excludedNames = excluded,
+                            softwareOnly = swOnly
+                        ).toMutableList()
+                    }
+                }
+                mimeType.startsWith("audio/", ignoreCase = true) -> {
+                    val ffmpegHandlesEac3 = runCatching {
+                        androidx.media3.decoder.ffmpeg.FfmpegLibrary.isAvailable() &&
+                            androidx.media3.decoder.ffmpeg.FfmpegLibrary.supportsFormat(mimeType)
+                    }.getOrDefault(false)
+                    PlaybackFallbackEngine.filterAudioDecoders(
+                        mimeType = mimeType,
+                        decoders = all,
+                        nameOf = { it.name },
+                        ffmpegSupportsMime = ffmpegHandlesEac3
+                    ).toMutableList()
+                }
+                else -> all
+            }
+        }
     }
 
     override fun buildVideoRenderers(

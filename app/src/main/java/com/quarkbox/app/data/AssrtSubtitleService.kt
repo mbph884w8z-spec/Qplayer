@@ -1,19 +1,11 @@
 package com.quarkbox.app.data
 
 import android.content.Context
-import android.util.Base64
 import android.util.Log
 import java.io.File
 import java.io.InputStream
 import java.security.MessageDigest
-import java.security.SecureRandom
 import java.util.concurrent.atomic.AtomicLong
-import javax.crypto.Cipher
-import javax.crypto.KeyGenerator
-import javax.crypto.SecretKey
-import javax.crypto.spec.GCMParameterSpec
-import android.security.keystore.KeyGenParameterSpec
-import android.security.keystore.KeyProperties
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import okhttp3.OkHttpClient
@@ -39,9 +31,6 @@ class AssrtException(message: String) : Exception(message)
 object AssrtSubtitleService {
 
     private const val TAG = "AssrtSub"
-    private const val PREF_NAME = "qplayer_secure_prefs"
-    private const val PREF_TOKEN_ENC = "assrt_token_enc"
-    private const val KS_ALIAS = "qplayer_assrt_token_key"
     private const val BASE = "https://api.assrt.net/v1"
 
     data class AssrtResult(
@@ -71,7 +60,7 @@ object AssrtSubtitleService {
     private val subCache = LinkedHashMap<String, LoadedSubtitle>()
     private val lastSearchAt = AtomicLong(0L)
 
-    // ==================== Token 管理（Keystore 加密） ====================
+    // ==================== Token 管理（内部 SharedPreferences 持久化加密 + 旧版迁移） ====================
 
     fun hasToken(context: Context): Boolean = getToken(context) != null
 
@@ -84,57 +73,20 @@ object AssrtSubtitleService {
     fun saveToken(context: Context, raw: String): Boolean {
         val trimmed = raw.trim()
         if (trimmed.length !in 16..128) return false   // 射手网 token 为 32 位十六进制，宽容校验
-        val enc = runCatching { encrypt(context, trimmed) }.getOrNull() ?: return false
-        context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
-            .edit().putString(PREF_TOKEN_ENC, enc).apply()
-        return true
+        return PersistentSecretStore.saveSecret(context, PersistentSecretStore.KEY_ASSRT, trimmed)
     }
 
     fun clearToken(context: Context) {
-        context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
-            .edit().remove(PREF_TOKEN_ENC).apply()
+        PersistentSecretStore.clearSecret(context, PersistentSecretStore.KEY_ASSRT)
     }
 
     /** 供应用内使用；严禁打印到日志 */
-    fun getToken(context: Context): String? {
-        val enc = context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
-            .getString(PREF_TOKEN_ENC, null) ?: return null
-        return runCatching { decrypt(context, enc) }.getOrNull()
-    }
-
-    private fun keystoreKey(): SecretKey {
-        val ks = java.security.KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
-        (ks.getKey(KS_ALIAS, null) as? SecretKey)?.let { return it }
-        val gen = KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, "AndroidKeyStore")
-        gen.init(
-            KeyGenParameterSpec.Builder(KS_ALIAS, KeyProperties.PURPOSE_ENCRYPT or KeyProperties.PURPOSE_DECRYPT)
-                .setBlockModes(KeyProperties.BLOCK_MODE_GCM)
-                .setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE)
-                .setKeySize(256)
-                .build()
-        )
-        return gen.generateKey()
-    }
-
-    private fun encrypt(context: Context, plain: String): String {
-        val key = keystoreKey()
-        val cipher = Cipher.getInstance("AES/GCM/NoPadding")
-        cipher.init(Cipher.ENCRYPT_MODE, key)
-        val iv = cipher.iv
-        val ct = cipher.doFinal(plain.toByteArray(Charsets.UTF_8))
-        val buf = ByteArray(iv.size + ct.size)
-        iv.copyInto(buf); ct.copyInto(buf, iv.size)
-        return Base64.encodeToString(buf, Base64.NO_WRAP)
-    }
-
-    private fun decrypt(context: Context, stored: String): String {
-        val buf = Base64.decode(stored, Base64.NO_WRAP)
-        val iv = buf.copyOfRange(0, 12)
-        val ct = buf.copyOfRange(12, buf.size)
-        val cipher = Cipher.getInstance("AES/GCM/NoPadding")
-        cipher.init(Cipher.DECRYPT_MODE, keystoreKey(), GCMParameterSpec(128, iv))
-        return String(cipher.doFinal(ct), Charsets.UTF_8)
-    }
+    fun getToken(context: Context): String? =
+        PersistentSecretStore.getSecret(
+            context = context,
+            key = PersistentSecretStore.KEY_ASSRT,
+            legacyKeystoreAlias = PersistentSecretStore.LEGACY_KS_ASSRT
+        )?.takeIf { it.isNotBlank() }
 
     // ==================== 搜索（按影片缓存 + 限速） ====================
 

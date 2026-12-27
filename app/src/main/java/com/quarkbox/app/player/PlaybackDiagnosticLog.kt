@@ -240,8 +240,13 @@ object PlaybackDiagnosticLog {
     }
 
     fun describeDecision(decision: ErrorDecision): String = when (decision) {
+        is ErrorDecision.RollbackPrecheckToNative ->
+            "预判回退(恢复第1级原生硬解)"
         is ErrorDecision.FallbackToHdr10BaseLayer ->
             "第2级HDR10降级(${decision.profile.name})"
+        is ErrorDecision.FallbackToSoftwareDecoder ->
+            if (decision.failedDecoderName.isNotBlank()) "软解兜底(排除 ${decision.failedDecoderName})"
+            else "软解兜底"
         is ErrorDecision.BufferAndWait ->
             if (decision.showStarvationHint) "BufferAndWait(供数提示)" else "BufferAndWait(静默缓冲)"
         is ErrorDecision.RetryOriginalDirect -> "RetryOriginalDirect(#${decision.attempt})"
@@ -278,12 +283,16 @@ object PlaybackDiagnosticLog {
      */
     fun formatMediaInfoRows(
         records: List<PlaybackErrorRecord>,
-        softwareFallbackNote: String? = null
+        softwareFallbackNote: String? = null,
+        fallbackTrail: List<String> = emptyList()
     ): List<Pair<String, String>> {
-        if (records.isEmpty() && softwareFallbackNote.isNullOrBlank()) return emptyList()
+        if (records.isEmpty() && softwareFallbackNote.isNullOrBlank() && fallbackTrail.isEmpty()) return emptyList()
         val rows = ArrayList<Pair<String, String>>()
         if (!softwareFallbackNote.isNullOrBlank()) {
             rows.add("解码回退" to softwareFallbackNote)
+        }
+        if (fallbackTrail.isNotEmpty()) {
+            rows.add("降级轨迹" to PlaybackFallbackEngine.formatFallbackTrail(fallbackTrail))
         }
         val latest = records.lastOrNull()
         if (latest != null) {

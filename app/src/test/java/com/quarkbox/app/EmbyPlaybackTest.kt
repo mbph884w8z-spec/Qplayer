@@ -68,10 +68,10 @@ class EmbyPlaybackTest {
         val plan = EmbyPlaybackPlanner.buildPlaybackPlan(json, "recA", "m1", ep, "dev-01")
         assertEquals("sess-123", plan.playSessionId)
         assertEquals(2, plan.directPlayCount)
-        assertEquals(2, plan.transcodeCount)
+        assertEquals(3, plan.transcodeCount) // primary HLS (4K HDR) + safe 1080P H.264 8-bit HLS + primary HLS (1080P)
 
         val all = plan.streamInfo.all
-        assertEquals(4, all.size)
+        assertEquals(5, all.size)
 
         // Direct Play versions MUST come first with Static=true, MediaSourceId, DeviceId, and ZERO tokens.
         val d0 = all[0]
@@ -98,7 +98,17 @@ class EmbyPlaybackTest {
         assertFalse(EmbyUrlHelper.containsSensitiveToken(h0.url))
         assertTrue(h0.url.contains("VideoCodec=h264"))
 
-        val h1 = all[3]
+        // Safe 1080P H.264 8-bit HLS fallback is generated for 4K HDR source.
+        val hSafe = all[3]
+        assertTrue(hSafe.isTranscode)
+        assertEquals("hls_safe_1080p", hSafe.resolution)
+        assertTrue(hSafe.url.contains("MaxWidth=1920"))
+        assertTrue(hSafe.url.contains("MaxHeight=1080"))
+        assertTrue(hSafe.url.contains("MaxVideoBitDepth=8"))
+        assertTrue(hSafe.url.contains("VideoCodec=h264"))
+        assertFalse(EmbyUrlHelper.containsSensitiveToken(hSafe.url))
+
+        val h1 = all[4]
         assertTrue(h1.isTranscode)
         assertTrue(h1.url.contains("master.m3u8"))
         assertFalse(EmbyUrlHelper.containsSensitiveToken(h1.url))

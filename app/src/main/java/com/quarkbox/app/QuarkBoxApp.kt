@@ -50,6 +50,9 @@ class QuarkBoxApp : Application(), ImageLoaderFactory {
     override fun onCreate() {
         super.onCreate()
         instance = this
+        // 启动时主动把旧版 AndroidKeyStore 密文（TMDB / OMDb / 射手网 / SMB / WebDAV / Emby）
+        // 迁移到内部持久化 SharedPreferences，确保后续应用内更新绝不丢 Key
+        runCatching { com.quarkbox.app.data.PersistentSecretStore.migrateAllLegacySecrets(this) }
         store = AppStore(this)
         LocalStreamProxy.initCacheDir(cacheDir)
         quarkClient = QuarkClient(store)

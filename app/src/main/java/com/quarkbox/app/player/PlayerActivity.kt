@@ -500,7 +500,9 @@ private fun createCinemaExoPlayer(
         .build()
     val renderersFactory = QplayerRenderersFactory(
         context = activity,
-        hdr10FallbackActive = { fallbackState.hdr10FallbackActiveRef.get() }
+        hdr10FallbackActive = { fallbackState.hdr10FallbackActiveRef.get() },
+        excludedVideoDecoders = { fallbackState.excludedVideoDecodersRef.get() },
+        forceSoftwareOnlyVideo = { fallbackState.forceSoftwareOnlyVideoRef.get() }
     )
     return ExoPlayer.Builder(activity)
         .setRenderersFactory(renderersFactory)
@@ -797,6 +799,7 @@ private fun CinemaPlayerRoot(
         panelMessage = ""
         panelShowTranscodeBtn = false
         panelIsDecodeFailure = false
+        fallbackState.panelAllowManualSoftware = false
     }
 
     fun resetPullRateMeters() {
@@ -842,8 +845,8 @@ private fun CinemaPlayerRoot(
 
     fun buildExoMediaItem(variant: VideoVariant, resolvedUrl: String = variant.url): Media3Item {
         val builder = Media3Item.Builder().setUri(resolvedUrl)
-        if (variant.isTranscode || variant.url.contains(".m3u8", ignoreCase = true)) {
-            builder.setMimeType(MimeTypes.APPLICATION_M3U8)
+        PlaybackFallbackEngine.resolveExplicitMimeType(variant, resolvedUrl)?.let {
+            builder.setMimeType(it)
         }
         return builder.build()
     }
@@ -944,19 +947,15 @@ private fun CinemaPlayerRoot(
         return videoDecoderName.orEmpty()
     }
 
-    /** 仅挑选真正可做解码兜底的转码流（优先 isTranscode=true，避免 Emby 误切到另一条同编码直链）。 */
-    fun pickDecodeTranscodeFallback(variants: List<VideoVariant>): VideoVariant? {
-        val untried = variants.filter { it.url !in triedFallbackUrls }
-        val explicitTranscodes = untried.filter { it.isTranscode }
-        if (explicitTranscodes.isNotEmpty()) {
-            return QuarkStreamSelector.pickTranscodeFallback(explicitTranscodes, store.prefs.preferredResolution)
-        }
-        return if (isQuarkProvider) {
-            QuarkStreamSelector.pickTranscodeFallback(untried, store.prefs.preferredResolution)
-        } else {
-            null
-        }
-    }
+    /** 逐档挑选下一条未尝试过的解码兜底流（夸克 4K→2K→1080P→720P 逐档降阶；Emby 低规格直连→主 HLS→安全 1080P HLS）。 */
+    fun pickDecodeTranscodeFallback(variants: List<VideoVariant>): VideoVariant? =
+        PlaybackFallbackEngine.pickNextDecodeFallback(
+            variants = variants,
+            triedUrls = triedFallbackUrls,
+            currentVariant = activeVariant,
+            isQuarkProvider = isQuarkProvider,
+            isEmbyProvider = isEmby
+        )
 
     /** 每个降级档位仅 toast 一次，不刷屏。 */
     fun showFallbackToastOnce(stage: PlaybackFallbackStage, message: String) {
@@ -1155,15 +1154,678 @@ private fun CinemaPlayerRoot(
         }
     }
 
+    fun switchToVariantInPlace(
+        target: VideoVariant,
+        toast: String,
+        markDegraded: Boolean,
+        resumeAtMs: Long
+    ) {
+        activeVariant = target
+        degradedFromOriginalNotice = markDegraded
+        keepOriginalRetryAttempt = 0
+        keepOriginalToastShown = false
+        bufferWaitRetryAttempt = 0
+        otherRetryCount = 0
+        clearNonFatalPanel()
+        resetPullRateMeters()
+        embeddedCaptionText = ""
+        embeddedCaptionLines = emptyList()
+        embeddedCaptionBitmaps = emptyList()
+        fallbackState.markNewAttempt()
+        val resolved = resolvePlayableUrlAndHeaders(target, currentProvider, currentFile)
+        exoPlayer.setMediaItem(buildExoMediaItem(target, resolved))
+        exoPlayer.playbackParameters = PlaybackParameters(playbackSpeed)
+        exoPlayer.prepare()
+        if (resumeAtMs > 1000L) exoPlayer.seekTo(resumeAtMs)
+        exoPlayer.playWhenReady = true
+        if (toast.isNotBlank()) subStatusToast = toast
+    }
+
+    fun processPlaybackFailure(
+        error: PlaybackException?,
+        isTimeout: Boolean,
+        timeoutDetail: String = ""
+    ) {
+        readyResetJob?.cancel()
+        readyResetJob = null
+        val curr = activeVariant
+        val resumeAt = exoPlayer.currentPosition.coerceAtLeast(0L)
+        val quarkMode = QuarkOriginalMode.normalize(store.config.quarkOriginalMode)
+        val exoErr = error as? ExoPlaybackException
+        val rendererFmtSupport = exoErr?.takeIf { it.type == ExoPlaybackException.TYPE_RENDERER }?.rendererFormatSupport
+        val fullErrText = if (error != null) {
+            buildString {
+                append(error.message.orEmpty())
+                error.cause?.message?.let { append(' ').append(it) }
+            }
+        } else {
+            timeoutDetail
+        }
+        val formatSupport = if (isTimeout) {
+            FormatSupportKind.SUPPORTED
+        } else {
+            PlaybackErrorClassifier.detectFormatSupport(rendererFmtSupport, fullErrText)
+        }
+        val allowStarvation = !isTimeout && error != null && PlaybackErrorClassifier.isStarvationEligible(
+            errorCode = error.errorCode,
+            formatSupport = formatSupport,
+            decodingFailedErrorCode = PlaybackException.ERROR_CODE_DECODING_FAILED
+        )
+        val kind = if (isTimeout) {
+            PlaybackErrorKind.STAGE_TIMEOUT
+        } else {
+            classifyPlaybackError(error!!, formatSupport)
+        }
+        val failedFmt = exoErr?.rendererFormat ?: runCatching { exoPlayer.videoFormat }.getOrNull()
+        val trackVideoFmts = runCatching {
+            exoPlayer.currentTracks.groups
+                .filter { it.type == C.TRACK_TYPE_VIDEO }
+                .flatMap { g -> (0 until g.length).map { g.getTrackFormat(it) } }
+        }.getOrDefault(emptyList())
+        val detectedDvProfile = listOfNotNull(
+            DolbyVisionProfileDetector.detect(failedFmt?.codecs, failedFmt?.sampleMimeType)
+                .takeIf { it != DolbyVisionProfile.NONE },
+            trackVideoFmts.firstNotNullOfOrNull { f ->
+                DolbyVisionProfileDetector.detect(f.codecs, f.sampleMimeType)
+                    .takeIf { it != DolbyVisionProfile.NONE }
+            },
+            fallbackState.activeDolbyVisionProfile.takeIf { it != DolbyVisionProfile.NONE },
+            DolbyVisionProfileDetector.detect(fallbackState.lastSourceVideoCodecs, fallbackState.lastSourceVideoMime)
+                .takeIf { it != DolbyVisionProfile.NONE }
+        ).firstOrNull() ?: DolbyVisionProfile.NONE
+        if (detectedDvProfile != DolbyVisionProfile.NONE && fallbackState.activeDolbyVisionProfile == DolbyVisionProfile.NONE) {
+            fallbackState.activeDolbyVisionProfile = detectedDvProfile
+        }
+        val effWidth = failedFmt?.width?.takeIf { it > 0 }
+            ?: fallbackState.lastSourceVideoWidth.takeIf { it > 0 }
+            ?: curr?.width ?: 0
+        val effHeight = failedFmt?.height?.takeIf { it > 0 }
+            ?: fallbackState.lastSourceVideoHeight.takeIf { it > 0 }
+            ?: curr?.height ?: 0
+        val formatSpec = failedFmt?.let {
+            PlaybackDiagnosticLog.formatVideoSpec(
+                it.codecs ?: fallbackState.lastSourceVideoCodecs,
+                it.sampleMimeType ?: fallbackState.lastSourceVideoMime,
+                effWidth,
+                effHeight
+            )
+        }.orEmpty().ifBlank {
+            PlaybackDiagnosticLog.formatVideoSpec(
+                fallbackState.lastSourceVideoCodecs,
+                fallbackState.lastSourceVideoMime,
+                effWidth,
+                effHeight
+            )
+        }
+        val failedDecoder = error?.let { extractFailedDecoderName(it) } ?: videoDecoderName.orEmpty()
+        val failedOnHevcForDv = fallbackState.fallbackStage == PlaybackFallbackStage.DV_NATIVE &&
+            DolbyVisionProfileDetector.supportsHdr10BaseLayer(detectedDvProfile) &&
+            (
+                DolbyVisionProfileDetector.isHevcDecoderName(failedDecoder) ||
+                    (fallbackState.videoCodecErrorOccurred && !DolbyVisionProfileDetector.isDolbyVisionDecoderName(failedDecoder))
+            )
+
+        if (fallbackState.lastBufferWaitPosMs >= 0L && abs(resumeAt - fallbackState.lastBufferWaitPosMs) > 1_000L) {
+            fallbackState.consecutiveBufferWaitCount = 0
+        }
+
+        val isQuarkOrig = isQuarkProvider && curr != null && QuarkStreamSelector.isOriginalVariant(curr)
+        val isDecodeOrFormatError = kind == PlaybackErrorKind.UNSUPPORTED_FORMAT ||
+            kind == PlaybackErrorKind.DECODE ||
+            kind == PlaybackErrorKind.CONTAINER_PARSE ||
+            kind == PlaybackErrorKind.STAGE_TIMEOUT
+        val decodeTranscodeCandidate = pickDecodeTranscodeFallback(streamInfo?.all.orEmpty())
+        val networkTranscodeCandidate = streamInfo?.all.orEmpty()
+            .filter { it.url !in triedFallbackUrls }
+            .let { list -> QuarkStreamSelector.pickTranscodeFallback(list, store.prefs.preferredResolution) }
+        val effectiveTranscodeCandidate = if (isDecodeOrFormatError) {
+            decodeTranscodeCandidate
+        } else {
+            networkTranscodeCandidate
+        }
+        val aheadMs = (exoPlayer.bufferedPosition - exoPlayer.currentPosition).coerceAtLeast(0L)
+        val pullMeasurable = isMeasurableHttpPullSource()
+        val pullBps = if (pullMeasurable) {
+            (currentPullSpeedMbpsOrNull() ?: 0.0).let { (it * 1_000_000.0).toLong() }
+        } else {
+            0L
+        }
+        val mediaBps = estimateMediaAverageBps(exoPlayer.duration.coerceAtLeast(0L))
+        val causeTag = error?.cause?.let { PlaybackDiagnosticLog.conciseCauseClass(it) }.orEmpty()
+        val errorCodeName = if (isTimeout) "STAGE_TIMEOUT" else (error?.errorCodeName ?: "UNKNOWN")
+        val reasonSummary = when {
+            isTimeout -> timeoutDetail.ifBlank { "起播超时未出画面" }
+            causeTag.isNotBlank() && !errorCodeName.contains(causeTag, ignoreCase = true) ->
+                "$errorCodeName · $causeTag"
+            else -> errorCodeName
+        }
+        val devCaps = AndroidDeviceVideoCapabilityProbe.probe()
+        val effMime = (failedFmt?.sampleMimeType ?: fallbackState.lastSourceVideoMime).orEmpty().lowercase()
+        val hasSwDecoder = when {
+            effMime == MimeTypes.VIDEO_H264 -> devCaps.hasSoftwareAvcDecoder || !devCaps.probeSucceeded
+            else -> devCaps.hasSoftwareHevcDecoder || !devCaps.probeSucceeded
+        }
+        val canTryAutoSw = !fallbackState.softwareFallbackAttempted &&
+            hasSwDecoder &&
+            PlaybackFallbackEngine.isEligibleForAutoSoftwareDecode(effWidth, effHeight)
+        val trailSummary = PlaybackFallbackEngine.formatFallbackTrail(fallbackState.fallbackTrail)
+
+        val decision = PlaybackErrorClassifier.decide(
+            ErrorDecisionInput(
+                kind = kind,
+                isQuarkOriginal = isQuarkOrig,
+                quarkOriginalMode = quarkMode,
+                originalDirectRetryCount = originalDirectRetryCount,
+                decodeRetryCount = decodeRetryCount,
+                containerRebuildRetried = containerRebuildRetried,
+                hasTranscodeFallback = effectiveTranscodeCandidate != null,
+                streamListForceRefreshed = streamListForceRefreshedOnError || (!isQuarkProvider && !isEmby),
+                bufferedAheadMs = aheadMs,
+                pullBps = pullBps,
+                mediaBps = mediaBps,
+                pullRateMeasurable = pullMeasurable,
+                usingProxy = usingProxyForActive,
+                reasonDetail = reasonSummary,
+                keepOriginalRetryAttempt = keepOriginalRetryAttempt,
+                bufferWaitRetryAttempt = bufferWaitRetryAttempt,
+                otherRetryCount = otherRetryCount,
+                formatSupport = formatSupport,
+                allowStarvationBufferWait = allowStarvation,
+                consecutiveBufferWaitCount = fallbackState.consecutiveBufferWaitCount,
+                failedDecoderName = failedDecoder,
+                formatSpecSummary = formatSpec,
+                fallbackStage = fallbackState.fallbackStage,
+                dolbyVisionProfile = detectedDvProfile,
+                failedOnHevcFallbackForDv = failedOnHevcForDv,
+                precheckApplied = fallbackState.precheckApplied,
+                nativeLevel1Tried = fallbackState.nativeLevel1Tried,
+                canTryAutoSoftwareFallback = canTryAutoSw,
+                softwareFallbackAttempted = fallbackState.softwareFallbackAttempted,
+                fallbackTrailSummary = trailSummary
+            )
+        )
+
+        recordDiagnosticEvent(
+            PlaybackErrorRecord(
+                timestampMs = System.currentTimeMillis(),
+                sourceType = PlaybackDiagnosticLog.sourceTypeLabel(currentProvider, usingProxyForActive),
+                usingProxy = usingProxyForActive,
+                errorCode = error?.errorCode ?: -408,
+                errorCodeName = errorCodeName,
+                errorKind = "${kind.name}${if (formatSupport != FormatSupportKind.SUPPORTED) "/${formatSupport.name}" else ""}",
+                exceptionChain = if (isTimeout) timeoutDetail else PlaybackDiagnosticLog.extractExceptionChain(error),
+                decisionName = PlaybackDiagnosticLog.describeDecision(decision),
+                retrySummary = "${currentRetrySummary()} samePosBuf=${fallbackState.consecutiveBufferWaitCount}",
+                bufferedAheadMs = aheadMs,
+                positionMs = resumeAt,
+                mediaName = currentFile?.name ?: displayTitle
+            )
+        )
+
+        fun closeOverlaysForError() {
+            mediaInfoOpen = false
+            if (activeDrawer != DrawerType.NONE) activeDrawer = DrawerType.NONE
+        }
+
+        fun scheduleKeepOriginalRetry(targetPosMs: Long) {
+            buffering = true
+            if (!keepOriginalToastShown) {
+                keepOriginalToastShown = true
+                subStatusToast = "原画直链暂时受阻且无可用转码流，保留原画继续缓冲…"
+            }
+            val nextAttempt = ++keepOriginalRetryAttempt
+            val waitMs = PlaybackErrorClassifier.keepOriginalRetryDelayMs(nextAttempt)
+            val gen = ++loadGeneration
+            val proxyUrlSnap = activeProxyUrlRef.get()
+            scope.launch {
+                delay(waitMs)
+                if (gen != loadGeneration || curr == null) return@launch
+                if (usingProxyForActive && !proxyUrlSnap.isNullOrBlank()) {
+                    runCatching {
+                        withContext(Dispatchers.IO) {
+                            LocalStreamProxy.refreshStreamAuth(proxyUrlSnap)
+                        }
+                    }
+                }
+                if (gen != loadGeneration) return@launch
+                fallbackState.markNewAttempt()
+                exoPlayer.prepare()
+                if (targetPosMs > 1000L) exoPlayer.seekTo(targetPosMs)
+                exoPlayer.playWhenReady = true
+            }
+        }
+
+        when (decision) {
+            is ErrorDecision.RollbackPrecheckToNative -> {
+                buffering = true
+                fallbackState.recordTrailStep("预判档失败($reasonSummary) → 回退原画硬解")
+                fallbackState.precheckRolledBack = true
+                fallbackState.precheckApplied = false
+                fallbackState.nativeLevel1Tried = true
+                fallbackState.hdr10FallbackActiveRef.set(false)
+                fallbackState.resetDecoderOverrides()
+                fallbackState.fallbackStage = PlaybackFallbackStage.DV_NATIVE
+                decodeRetryCount = 0
+                bufferWaitRetryAttempt = 0
+                fallbackState.resetBufferWait()
+                fallbackState.fallbackStatusNote = "预判回退：恢复第 1 级原画硬解"
+                fallbackState.pendingSuccessToast = "预判回退，已恢复原画硬解播放"
+                val origVariant = streamInfo?.all?.firstOrNull { !it.isTranscode }
+                if (curr != null && curr.isTranscode && origVariant != null) {
+                    triedFallbackUrls.add(curr.url)
+                    switchToVariantInPlace(
+                        target = origVariant,
+                        toast = "正在尝试原画硬解…",
+                        markDegraded = false,
+                        resumeAtMs = resumeAt
+                    )
+                } else {
+                    fallbackState.markNewAttempt()
+                    subStatusToast = "正在尝试原画硬解…"
+                    val gen = ++loadGeneration
+                    scope.launch {
+                        delay(decision.delayMs)
+                        if (gen != loadGeneration || curr == null) return@launch
+                        exoPlayer.stop()
+                        exoPlayer.prepare()
+                        if (resumeAt > 1000L) exoPlayer.seekTo(resumeAt)
+                        exoPlayer.playWhenReady = true
+                    }
+                }
+            }
+
+            is ErrorDecision.FallbackToHdr10BaseLayer -> {
+                buffering = true
+                fallbackState.recordTrailStep("第1级失败($reasonSummary) → 第2级 HDR10")
+                fallbackState.hdr10FallbackActiveRef.set(true)
+                fallbackState.fallbackStage = PlaybackFallbackStage.HDR10_BASE_LAYER
+                decodeRetryCount = 0
+                bufferWaitRetryAttempt = 0
+                fallbackState.resetBufferWait()
+                fallbackState.fallbackStatusNote = "第 2 级：HDR10 基础层（HEVC + RPU 过滤）"
+                fallbackState.pendingSuccessToast = "杜比视界不兼容，已降级 HDR10 播放"
+                fallbackState.markNewAttempt()
+                subStatusToast = "正在尝试兼容播放…"
+                val gen = ++loadGeneration
+                scope.launch {
+                    delay(decision.delayMs)
+                    if (gen != loadGeneration || curr == null) return@launch
+                    exoPlayer.stop()
+                    exoPlayer.prepare()
+                    if (resumeAt > 1000L) exoPlayer.seekTo(resumeAt)
+                    exoPlayer.playWhenReady = true
+                }
+            }
+
+            is ErrorDecision.FallbackToSoftwareDecoder -> {
+                buffering = true
+                fallbackState.recordTrailStep("硬解失败($reasonSummary) → 软解兜底")
+                fallbackState.hdr10FallbackActiveRef.set(false)
+                fallbackState.softwareFallbackAttempted = true
+                if (decision.failedDecoderName.isNotBlank()) {
+                    fallbackState.excludedVideoDecodersRef.set(
+                        fallbackState.excludedVideoDecodersRef.get() + decision.failedDecoderName
+                    )
+                }
+                fallbackState.forceSoftwareOnlyVideoRef.set(true)
+                fallbackState.fallbackStage = PlaybackFallbackStage.SOFTWARE_DECODE
+                decodeRetryCount = 0
+                bufferWaitRetryAttempt = 0
+                fallbackState.resetBufferWait()
+                fallbackState.fallbackStatusNote = "软解兜底（≤1080P）"
+                fallbackState.pendingSuccessToast = "已切换至软件解码播放"
+                fallbackState.markNewAttempt()
+                subStatusToast = "正在尝试软件解码…"
+                val gen = ++loadGeneration
+                scope.launch {
+                    delay(decision.delayMs)
+                    if (gen != loadGeneration || curr == null) return@launch
+                    exoPlayer.stop()
+                    exoPlayer.prepare()
+                    if (resumeAt > 1000L) exoPlayer.seekTo(resumeAt)
+                    exoPlayer.playWhenReady = true
+                }
+            }
+
+            is ErrorDecision.BufferAndWait -> {
+                buffering = true
+                bufferWaitRetryAttempt++
+                fallbackState.consecutiveBufferWaitCount++
+                fallbackState.lastBufferWaitPosMs = resumeAt
+                if (decision.showStarvationHint) {
+                    subStatusToast = "供数不足，正在缓冲等待数据…"
+                }
+                val gen = ++loadGeneration
+                val proxyUrlSnap = activeProxyUrlRef.get()
+                scope.launch {
+                    delay(decision.delayMs)
+                    if (gen != loadGeneration || curr == null) return@launch
+                    if (decision.refreshAuthFirst && usingProxyForActive && !proxyUrlSnap.isNullOrBlank()) {
+                        runCatching {
+                            withContext(Dispatchers.IO) {
+                                LocalStreamProxy.refreshStreamAuth(proxyUrlSnap)
+                            }
+                        }
+                    }
+                    if (gen != loadGeneration) return@launch
+                    exoPlayer.prepare()
+                    if (resumeAt > 1000L) exoPlayer.seekTo(resumeAt)
+                    exoPlayer.playWhenReady = true
+                }
+            }
+
+            is ErrorDecision.RetryOriginalDirect -> {
+                val gen = ++loadGeneration
+                scope.launch {
+                    var attempt = decision.attempt
+                    while (attempt <= PlaybackErrorClassifier.MAX_ORIGINAL_DIRECT_RETRIES) {
+                        originalDirectRetryCount = attempt
+                        subStatusToast = "原画直链异常，原地刷新重试中（$attempt/${PlaybackErrorClassifier.MAX_ORIGINAL_DIRECT_RETRIES}）…"
+                        delay(PlaybackErrorClassifier.originalDirectRetryDelayMs(attempt))
+                        if (gen != loadGeneration) return@launch
+                        val fresh = runCatching {
+                            fetchStreamForCurrent(
+                                prefer = store.prefs.preferredResolution,
+                                forceRefresh = true,
+                                explicitManualResolution = "original"
+                            )
+                        }.getOrNull()
+                        if (gen != loadGeneration) return@launch
+                        val freshOrig = fresh?.all?.firstOrNull { QuarkStreamSelector.isOriginalVariant(it) }
+                        if (fresh != null && freshOrig != null) {
+                            streamInfo = fresh
+                            switchToVariantInPlace(
+                                target = freshOrig,
+                                toast = "原画直链已刷新，正在恢复播放（$attempt/${PlaybackErrorClassifier.MAX_ORIGINAL_DIRECT_RETRIES}）",
+                                markDegraded = false,
+                                resumeAtMs = resumeAt
+                            )
+                            return@launch
+                        }
+                        attempt++
+                    }
+                    if (gen != loadGeneration) return@launch
+                    if (quarkMode == QuarkOriginalMode.ONLY) {
+                        closeOverlaysForError()
+                        panelTitle = "直链不可用"
+                        panelMessage = "原画直链重试失败（$errorCodeName）。当前为「仅原画直连」模式，未自动降级转码"
+                        panelPrimaryLabel = "重试"
+                        panelShowTranscodeBtn = false
+                        panelIsDecodeFailure = false
+                        panelResumePosMs = resumeAt
+                        return@launch
+                    }
+                    val freshAll = if (!streamListForceRefreshedOnError && currentFid.isNotBlank()) {
+                        streamListForceRefreshedOnError = true
+                        runCatching { fetchStreamForCurrent(store.prefs.preferredResolution, forceRefresh = true) }
+                            .getOrNull()?.also { streamInfo = it }?.all.orEmpty()
+                    } else streamInfo?.all.orEmpty()
+                    if (gen != loadGeneration) return@launch
+                    val fb = QuarkStreamSelector.pickTranscodeFallback(
+                        variants = freshAll.filter { it.url !in triedFallbackUrls },
+                        preferredResolution = store.prefs.preferredResolution
+                    )
+                    if (fb != null) {
+                        switchToVariantInPlace(
+                            target = fb,
+                            toast = "原画直链不可用，已降级为转码流（${fb.label}）",
+                            markDegraded = true,
+                            resumeAtMs = resumeAt
+                        )
+                    } else if (curr != null) {
+                        scheduleKeepOriginalRetry(resumeAt)
+                    }
+                }
+            }
+
+            is ErrorDecision.DegradeToTranscode -> {
+                if (curr != null) triedFallbackUrls.add(curr.url)
+                val fb = if (decision.fromDecodeFailure) {
+                    decodeTranscodeCandidate
+                } else {
+                    networkTranscodeCandidate
+                }
+                if (fb != null) {
+                    if (decision.fromDecodeFailure) {
+                        val fromTag = when (fallbackState.fallbackStage) {
+                            PlaybackFallbackStage.HDR10_BASE_LAYER -> "第2级 HDR10"
+                            PlaybackFallbackStage.TRANSCODE -> curr?.label ?: "转码档"
+                            else -> "第1级原画"
+                        }
+                        fallbackState.recordTrailStep("${fromTag}失败($reasonSummary) → ${fb.label}")
+                        fallbackState.hdr10FallbackActiveRef.set(false)
+                        fallbackState.resetDecoderOverrides()
+                        fallbackState.fallbackStage = PlaybackFallbackStage.TRANSCODE
+                        decodeRetryCount = 0
+                        bufferWaitRetryAttempt = 0
+                        fallbackState.resetBufferWait()
+                        fallbackState.fallbackStatusNote = "第 3 级：转码流（${fb.label}）"
+                        val baseMsg = decision.toastMessage.ifBlank { "硬件解码不兼容，已降级转码播放" }
+                        fallbackState.pendingSuccessToast = "$baseMsg（${fb.label}）"
+                        switchToVariantInPlace(
+                            target = fb,
+                            toast = "正在尝试 ${fb.label} 兼容播放…",
+                            markDegraded = isQuarkOrig,
+                            resumeAtMs = resumeAt
+                        )
+                    } else {
+                        val toastMsg = if (isQuarkOrig) {
+                            "原画直链不可用，已降级为转码流（${fb.label}）"
+                        } else {
+                            "播放链接不可用，已切换备用流"
+                        }
+                        switchToVariantInPlace(
+                            target = fb,
+                            toast = toastMsg,
+                            markDegraded = isQuarkOrig,
+                            resumeAtMs = resumeAt
+                        )
+                    }
+                }
+            }
+
+            is ErrorDecision.RefreshStreamListForFallback -> {
+                streamListForceRefreshedOnError = true
+                val gen = ++loadGeneration
+                scope.launch {
+                    if (webDavRecordId != null) webDavHttpClients.remove(webDavRecordId)
+                    if (embyRecordId != null) embyHttpClients.remove(embyRecordId)
+                    val fresh = runCatching {
+                        fetchStreamForCurrent(store.prefs.preferredResolution, forceRefresh = true)
+                    }.getOrNull()
+                    if (gen != loadGeneration) return@launch
+                    if (decision.fromDecodeFailure) {
+                        if (fresh != null) streamInfo = fresh
+                        val fb = pickDecodeTranscodeFallback(fresh?.all ?: streamInfo?.all.orEmpty())
+                        if (fb != null && fb.url != curr?.url) {
+                            if (curr != null) triedFallbackUrls.add(curr.url)
+                            fallbackState.recordTrailStep("刷新流列表 → ${fb.label}")
+                            fallbackState.hdr10FallbackActiveRef.set(false)
+                            fallbackState.resetDecoderOverrides()
+                            fallbackState.fallbackStage = PlaybackFallbackStage.TRANSCODE
+                            decodeRetryCount = 0
+                            bufferWaitRetryAttempt = 0
+                            fallbackState.resetBufferWait()
+                            fallbackState.fallbackStatusNote = "第 3 级：转码流（${fb.label}）"
+                            fallbackState.pendingSuccessToast = "硬件解码不兼容，已降级转码播放（${fb.label}）"
+                            switchToVariantInPlace(
+                                target = fb,
+                                toast = "正在尝试 ${fb.label} 兼容播放…",
+                                markDegraded = isQuarkOrig,
+                                resumeAtMs = resumeAt
+                            )
+                        } else if (canTryAutoSw) {
+                            fallbackState.recordTrailStep("无转码流(≤1080P) → 软解兜底")
+                            fallbackState.hdr10FallbackActiveRef.set(false)
+                            fallbackState.softwareFallbackAttempted = true
+                            fallbackState.forceSoftwareOnlyVideoRef.set(true)
+                            fallbackState.fallbackStage = PlaybackFallbackStage.SOFTWARE_DECODE
+                            fallbackState.fallbackStatusNote = "软解兜底（≤1080P）"
+                            fallbackState.pendingSuccessToast = "已切换至软件解码播放"
+                            fallbackState.markNewAttempt()
+                            subStatusToast = "正在尝试软件解码…"
+                            exoPlayer.stop()
+                            exoPlayer.prepare()
+                            if (resumeAt > 1000L) exoPlayer.seekTo(resumeAt)
+                            exoPlayer.playWhenReady = true
+                        } else {
+                            closeOverlaysForError()
+                            fallbackState.fallbackStage = PlaybackFallbackStage.DIAGNOSTIC_PANEL
+                            val stageLabel = decision.stuckStageHint.ifBlank { "第 1 级（硬解失败）" }
+                            fallbackState.recordTrailStep("停在$stageLabel")
+                            val detail = formatSpec.ifBlank { reasonSummary }
+                            val trailLine = PlaybackFallbackEngine.formatFallbackTrail(fallbackState.fallbackTrail)
+                                .takeIf { it.isNotBlank() }?.let { "\n轨迹：$it" }.orEmpty()
+                            panelTitle = "解码失败"
+                            panelMessage = "卡在$stageLabel（$detail），无可用转码流$trailLine"
+                            panelPrimaryLabel = "重试原画"
+                            panelShowTranscodeBtn = false
+                            fallbackState.panelAllowManualSoftware = !fallbackState.softwareFallbackAttempted
+                            panelIsDecodeFailure = true
+                            panelResumePosMs = resumeAt
+                        }
+                        return@launch
+                    }
+                    if (fresh != null) {
+                        streamInfo = fresh
+                        val fb = if (isQuarkOrig) {
+                            QuarkStreamSelector.pickTranscodeFallback(
+                                fresh.all.filter { it.url !in triedFallbackUrls },
+                                store.prefs.preferredResolution
+                            )
+                        } else fresh.selected
+                        if (fb != null && (fb.url != curr?.url || !isQuarkOrig)) {
+                            val toastMsg = when {
+                                fb.isTranscode && isQuarkOrig -> "原画直链不可用，已降级为转码流（${fb.label}）"
+                                !isQuarkOrig -> "播放链接不可用，已切换备用流"
+                                else -> "播放链接已自动刷新"
+                            }
+                            switchToVariantInPlace(
+                                target = fb,
+                                toast = toastMsg,
+                                markDegraded = isQuarkOrig && fb.isTranscode,
+                                resumeAtMs = resumeAt
+                            )
+                            return@launch
+                        }
+                    }
+                    scheduleKeepOriginalRetry(resumeAt)
+                }
+            }
+
+            is ErrorDecision.KeepOriginalAndBuffer -> {
+                scheduleKeepOriginalRetry(resumeAt)
+            }
+
+            is ErrorDecision.RebuildProxyAndRetry -> {
+                containerRebuildRetried = true
+                val gen = ++loadGeneration
+                subStatusToast = "容器解析异常，重建会话重试中…"
+                scope.launch {
+                    delay(decision.delayMs)
+                    if (gen != loadGeneration || curr == null) return@launch
+                    fallbackState.markNewAttempt()
+                    val resolved = resolvePlayableUrlAndHeaders(curr, currentProvider, currentFile)
+                    exoPlayer.setMediaItem(buildExoMediaItem(curr, resolved))
+                    exoPlayer.playbackParameters = PlaybackParameters(playbackSpeed)
+                    exoPlayer.prepare()
+                    if (resumeAt > 1000L) exoPlayer.seekTo(resumeAt)
+                    exoPlayer.playWhenReady = true
+                }
+            }
+
+            is ErrorDecision.RetryDecodeInPlace -> {
+                decodeRetryCount = decision.attempt
+                val gen = ++loadGeneration
+                subStatusToast = "解码异常，原地重新缓冲（${decision.attempt}/${PlaybackErrorClassifier.MAX_DECODE_FAILURES_BEFORE_PANEL}）…"
+                scope.launch {
+                    delay(decision.delayMs)
+                    if (gen != loadGeneration) return@launch
+                    fallbackState.markNewAttempt()
+                    exoPlayer.prepare()
+                    if (resumeAt > 1000L) exoPlayer.seekTo(resumeAt)
+                    exoPlayer.playWhenReady = true
+                }
+            }
+
+            is ErrorDecision.RetryOtherInPlace -> {
+                otherRetryCount = decision.attempt
+                val gen = ++loadGeneration
+                subStatusToast = "播放异常，原地重试中（${decision.attempt}/${PlaybackErrorClassifier.MAX_OTHER_RETRIES}）…"
+                scope.launch {
+                    delay(decision.delayMs)
+                    if (gen != loadGeneration) return@launch
+                    fallbackState.markNewAttempt()
+                    exoPlayer.prepare()
+                    if (resumeAt > 1000L) exoPlayer.seekTo(resumeAt)
+                    exoPlayer.playWhenReady = true
+                }
+            }
+
+            is ErrorDecision.ShowLinkUnavailablePanel -> {
+                closeOverlaysForError()
+                panelTitle = decision.title
+                panelMessage = decision.message
+                panelPrimaryLabel = "重试"
+                panelShowTranscodeBtn = false
+                fallbackState.panelAllowManualSoftware = false
+                panelIsDecodeFailure = false
+                panelResumePosMs = resumeAt
+            }
+
+            is ErrorDecision.ShowDecodeFailurePanel -> {
+                closeOverlaysForError()
+                fallbackState.fallbackStage = PlaybackFallbackStage.DIAGNOSTIC_PANEL
+                if (decision.stuckStage.isNotBlank()) {
+                    fallbackState.recordTrailStep("停在${decision.stuckStage}")
+                }
+                panelTitle = decision.title
+                panelMessage = decision.message
+                panelPrimaryLabel = if (decision.allowSwitchTranscode) "重试" else "重试原画"
+                panelShowTranscodeBtn = decision.allowSwitchTranscode
+                fallbackState.panelAllowManualSoftware = decision.allowManualSoftwareFallback
+                panelIsDecodeFailure = true
+                panelResumePosMs = resumeAt
+                if (decision.needForceRefreshTranscodes && currentFid.isNotBlank()) {
+                    streamListForceRefreshedOnError = true
+                    val gen = loadGeneration
+                    scope.launch {
+                        val fresh = runCatching {
+                            fetchStreamForCurrent(store.prefs.preferredResolution, forceRefresh = true)
+                        }.getOrNull()
+                        if (gen != loadGeneration || panelTitle.isBlank()) return@launch
+                        if (fresh != null) streamInfo = fresh
+                        val fb = pickDecodeTranscodeFallback(fresh?.all ?: streamInfo?.all.orEmpty())
+                        if (fb != null) {
+                            panelShowTranscodeBtn = true
+                            panelPrimaryLabel = "重试"
+                            if (!panelMessage.contains("切换转码")) {
+                                panelMessage = "${panelMessage.trimEnd('。')}，可点击「切换转码播放」手动切换"
+                            }
+                        } else {
+                            panelShowTranscodeBtn = false
+                            panelPrimaryLabel = "重试原画"
+                            if (!panelMessage.contains("无可用转码流")) {
+                                panelMessage = "${panelMessage.trimEnd('。')}，无可用转码流"
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     DisposableEffect(exoPlayer) {
         onBindPlayer(exoPlayer) { persistProgressNow(isStop = true) }
-        // 3.6 媒体信息：捕获实际使用的音视频解码器名与原始视频格式（用于四级降级与高级信息展示）
+        // 3.6 媒体信息：捕获实际使用的音视频解码器名、原始视频格式、首帧渲染确认与能力预判
         val analytics = object : AnalyticsListener {
             override fun onVideoInputFormatChanged(
                 eventTime: AnalyticsListener.EventTime,
                 format: androidx.media3.common.Format,
                 decoderReuseEvaluation: androidx.media3.exoplayer.DecoderReuseEvaluation?
             ) {
+                if (format.width > 0) fallbackState.lastSourceVideoWidth = format.width
+                if (format.height > 0) fallbackState.lastSourceVideoHeight = format.height
                 if (fallbackState.fallbackStage == PlaybackFallbackStage.DV_NATIVE) {
                     val detected = DolbyVisionProfileDetector.detect(format.codecs, format.sampleMimeType)
                     if (detected != DolbyVisionProfile.NONE) {
@@ -1171,6 +1833,108 @@ private fun CinemaPlayerRoot(
                     }
                     if (!format.codecs.isNullOrBlank()) fallbackState.lastSourceVideoCodecs = format.codecs
                     if (!format.sampleMimeType.isNullOrBlank()) fallbackState.lastSourceVideoMime = format.sampleMimeType
+
+                    // 混合预判：仅当 MediaCodecList 明确确认设备不支持该 DV Profile 时跳过必败第 1 级；
+                    // 若预判档随后失败，状态机会自动预判回退回第 1 级原生硬解一次。
+                    if (detected != DolbyVisionProfile.NONE &&
+                        !fallbackState.precheckApplied &&
+                        !fallbackState.precheckRolledBack &&
+                        !fallbackState.firstFrameRenderedForAttempt
+                    ) {
+                        val curr = activeVariant
+                        val isQuarkOrig = isQuarkProvider && curr != null && QuarkStreamSelector.isOriginalVariant(curr)
+                        val quarkMode = QuarkOriginalMode.normalize(store.config.quarkOriginalMode)
+                        val nextTranscode = pickDecodeTranscodeFallback(streamInfo?.all.orEmpty())
+                        val pre = PlaybackFallbackEngine.evaluatePrecheck(
+                            profile = detected,
+                            capabilities = AndroidDeviceVideoCapabilityProbe.probe(),
+                            isQuarkOriginal = isQuarkOrig,
+                            quarkOriginalMode = quarkMode,
+                            hasTranscodeFallback = nextTranscode != null,
+                            precheckDisabledForSession = fallbackState.precheckRolledBack
+                        )
+                        val posNow = exoPlayer.currentPosition.coerceAtLeast(0L)
+                        when (pre) {
+                            is PrecheckDecision.StartHdr10BaseLayer -> {
+                                fallbackState.precheckApplied = true
+                                fallbackState.nativeLevel1Tried = false
+                                fallbackState.hdr10FallbackActiveRef.set(true)
+                                fallbackState.fallbackStage = PlaybackFallbackStage.HDR10_BASE_LAYER
+                                fallbackState.fallbackStatusNote = "第 2 级：HDR10 基础层（能力预判直达）"
+                                fallbackState.pendingSuccessToast =
+                                    "设备不支持${DolbyVisionProfileDetector.profileDisplayLabel(pre.profile)}，已降级 HDR10 播放"
+                                fallbackState.recordTrailStep(pre.reason)
+                                fallbackState.markNewAttempt()
+                                subStatusToast = "正在尝试兼容播放…"
+                                val gen = ++loadGeneration
+                                scope.launch {
+                                    delay(80L)
+                                    if (gen != loadGeneration) return@launch
+                                    exoPlayer.stop()
+                                    exoPlayer.prepare()
+                                    if (posNow > 1000L) exoPlayer.seekTo(posNow)
+                                    exoPlayer.playWhenReady = true
+                                }
+                            }
+                            is PrecheckDecision.StartTranscode -> {
+                                if (nextTranscode != null) {
+                                    if (curr != null) triedFallbackUrls.add(curr.url)
+                                    fallbackState.precheckApplied = true
+                                    fallbackState.nativeLevel1Tried = false
+                                    fallbackState.fallbackStage = PlaybackFallbackStage.TRANSCODE
+                                    fallbackState.fallbackStatusNote = "第 3 级：转码流（预判直达 · ${nextTranscode.label}）"
+                                    fallbackState.pendingSuccessToast =
+                                        "杜比视界 Profile 5 无基础层，已降级转码播放（${nextTranscode.label}）"
+                                    fallbackState.recordTrailStep("${pre.reason} → ${nextTranscode.label}")
+                                    val gen = ++loadGeneration
+                                    scope.launch {
+                                        delay(80L)
+                                        if (gen != loadGeneration) return@launch
+                                        switchToVariantInPlace(
+                                            target = nextTranscode,
+                                            toast = "正在尝试 ${nextTranscode.label} 兼容播放…",
+                                            markDegraded = isQuarkOrig,
+                                            resumeAtMs = posNow
+                                        )
+                                    }
+                                }
+                            }
+                            PrecheckDecision.None -> Unit
+                        }
+                    }
+                }
+            }
+
+            override fun onRenderedFirstFrame(
+                eventTime: AnalyticsListener.EventTime,
+                output: Any,
+                renderTimeMs: Long
+            ) {
+                if (!fallbackState.firstFrameRenderedForAttempt) {
+                    fallbackState.firstFrameRenderedForAttempt = true
+                    fallbackState.pendingSuccessToast?.takeIf { it.isNotBlank() }?.let { msg ->
+                        subStatusToast = msg
+                        fallbackState.pendingSuccessToast = null
+                    }
+                    if (fallbackState.fallbackStage != PlaybackFallbackStage.DV_NATIVE || fallbackState.precheckRolledBack) {
+                        val landedLabel = when (fallbackState.fallbackStage) {
+                            PlaybackFallbackStage.HDR10_BASE_LAYER -> "HDR10 基础层"
+                            PlaybackFallbackStage.TRANSCODE -> activeVariant?.label ?: "转码流"
+                            PlaybackFallbackStage.SOFTWARE_DECODE -> "软解"
+                            else -> "原画硬解"
+                        }
+                        fallbackState.recordTrailStep("首帧成功（$landedLabel）")
+                        val item = mediaItem
+                        if (item?.isTv == true) {
+                            fallbackState.seriesSessionHint = SeriesSessionFallbackHint(
+                                seriesKey = item.id,
+                                preferredStage = fallbackState.fallbackStage,
+                                transcodeResolution = activeVariant?.resolution
+                                    ?.takeIf { fallbackState.fallbackStage == PlaybackFallbackStage.TRANSCODE },
+                                disablePrecheck = fallbackState.precheckRolledBack
+                            )
+                        }
+                    }
                 }
             }
 
@@ -1464,504 +2228,7 @@ private fun CinemaPlayerRoot(
             }
 
             override fun onPlayerError(error: PlaybackException) {
-                readyResetJob?.cancel()
-                readyResetJob = null
-                val curr = activeVariant
-                val resumeAt = exoPlayer.currentPosition.coerceAtLeast(0L)
-                val quarkMode = QuarkOriginalMode.normalize(store.config.quarkOriginalMode)
-                val exoErr = error as? ExoPlaybackException
-                val rendererFmtSupport = exoErr?.takeIf { it.type == ExoPlaybackException.TYPE_RENDERER }?.rendererFormatSupport
-                val fullErrText = buildString {
-                    append(error.message.orEmpty())
-                    error.cause?.message?.let { append(' ').append(it) }
-                }
-                val formatSupport = PlaybackErrorClassifier.detectFormatSupport(rendererFmtSupport, fullErrText)
-                val allowStarvation = PlaybackErrorClassifier.isStarvationEligible(
-                    errorCode = error.errorCode,
-                    formatSupport = formatSupport,
-                    decodingFailedErrorCode = PlaybackException.ERROR_CODE_DECODING_FAILED
-                )
-                val kind = classifyPlaybackError(error, formatSupport)
-                val failedFmt = exoErr?.rendererFormat ?: runCatching { exoPlayer.videoFormat }.getOrNull()
-                // Detect Dolby Vision profile from rendererFormat, live videoFormat, track table, or cached Level 1 source format.
-                val trackVideoFmts = runCatching {
-                    exoPlayer.currentTracks.groups
-                        .filter { it.type == C.TRACK_TYPE_VIDEO }
-                        .flatMap { g -> (0 until g.length).map { g.getTrackFormat(it) } }
-                }.getOrDefault(emptyList())
-                val detectedDvProfile = listOfNotNull(
-                    DolbyVisionProfileDetector.detect(failedFmt?.codecs, failedFmt?.sampleMimeType)
-                        .takeIf { it != DolbyVisionProfile.NONE },
-                    trackVideoFmts.firstNotNullOfOrNull { f ->
-                        DolbyVisionProfileDetector.detect(f.codecs, f.sampleMimeType)
-                            .takeIf { it != DolbyVisionProfile.NONE }
-                    },
-                    fallbackState.activeDolbyVisionProfile.takeIf { it != DolbyVisionProfile.NONE },
-                    DolbyVisionProfileDetector.detect(fallbackState.lastSourceVideoCodecs, fallbackState.lastSourceVideoMime)
-                        .takeIf { it != DolbyVisionProfile.NONE }
-                ).firstOrNull() ?: DolbyVisionProfile.NONE
-                if (detectedDvProfile != DolbyVisionProfile.NONE && fallbackState.activeDolbyVisionProfile == DolbyVisionProfile.NONE) {
-                    fallbackState.activeDolbyVisionProfile = detectedDvProfile
-                }
-                val formatSpec = failedFmt?.let {
-                    PlaybackDiagnosticLog.formatVideoSpec(
-                        it.codecs ?: fallbackState.lastSourceVideoCodecs,
-                        it.sampleMimeType ?: fallbackState.lastSourceVideoMime,
-                        it.width,
-                        it.height
-                    )
-                }.orEmpty().ifBlank {
-                    PlaybackDiagnosticLog.formatVideoSpec(fallbackState.lastSourceVideoCodecs, fallbackState.lastSourceVideoMime, 0, 0)
-                }
-                val failedDecoder = extractFailedDecoderName(error)
-                val failedOnHevcForDv = fallbackState.fallbackStage == PlaybackFallbackStage.DV_NATIVE &&
-                    DolbyVisionProfileDetector.supportsHdr10BaseLayer(detectedDvProfile) &&
-                    (
-                        DolbyVisionProfileDetector.isHevcDecoderName(failedDecoder) ||
-                        (fallbackState.videoCodecErrorOccurred && !DolbyVisionProfileDetector.isDolbyVisionDecoderName(failedDecoder))
-                    )
-
-                // Track consecutive BufferAndWait count at the same playback position (<= 1s delta).
-                if (fallbackState.lastBufferWaitPosMs >= 0L && abs(resumeAt - fallbackState.lastBufferWaitPosMs) > 1_000L) {
-                    fallbackState.consecutiveBufferWaitCount = 0
-                }
-
-                val isQuarkOrig = isQuarkProvider && curr != null && QuarkStreamSelector.isOriginalVariant(curr)
-                val isDecodeOrFormatError = kind == PlaybackErrorKind.UNSUPPORTED_FORMAT ||
-                    kind == PlaybackErrorKind.DECODE ||
-                    kind == PlaybackErrorKind.CONTAINER_PARSE
-                val decodeTranscodeCandidate = pickDecodeTranscodeFallback(streamInfo?.all.orEmpty())
-                val networkTranscodeCandidate = streamInfo?.all.orEmpty()
-                    .filter { it.url !in triedFallbackUrls }
-                    .let { list -> QuarkStreamSelector.pickTranscodeFallback(list, store.prefs.preferredResolution) }
-                val effectiveTranscodeCandidate = if (isDecodeOrFormatError) {
-                    decodeTranscodeCandidate
-                } else {
-                    networkTranscodeCandidate
-                }
-                val aheadMs = (exoPlayer.bufferedPosition - exoPlayer.currentPosition).coerceAtLeast(0L)
-                val pullMeasurable = isMeasurableHttpPullSource()
-                val pullBps = if (pullMeasurable) {
-                    (currentPullSpeedMbpsOrNull() ?: 0.0).let { (it * 1_000_000.0).toLong() }
-                } else {
-                    0L
-                }
-                val mediaBps = estimateMediaAverageBps(exoPlayer.duration.coerceAtLeast(0L))
-                val causeTag = PlaybackDiagnosticLog.conciseCauseClass(error.cause)
-                val reasonSummary = if (causeTag.isNotBlank() && !error.errorCodeName.contains(causeTag, ignoreCase = true)) {
-                    "${error.errorCodeName} · $causeTag"
-                } else {
-                    error.errorCodeName
-                }
-
-                val decision = PlaybackErrorClassifier.decide(
-                    ErrorDecisionInput(
-                        kind = kind,
-                        isQuarkOriginal = isQuarkOrig,
-                        quarkOriginalMode = quarkMode,
-                        originalDirectRetryCount = originalDirectRetryCount,
-                        decodeRetryCount = decodeRetryCount,
-                        containerRebuildRetried = containerRebuildRetried,
-                        hasTranscodeFallback = effectiveTranscodeCandidate != null,
-                        streamListForceRefreshed = streamListForceRefreshedOnError || (!isQuarkProvider && !isEmby),
-                        bufferedAheadMs = aheadMs,
-                        pullBps = pullBps,
-                        mediaBps = mediaBps,
-                        pullRateMeasurable = pullMeasurable,
-                        usingProxy = usingProxyForActive,
-                        reasonDetail = reasonSummary,
-                        keepOriginalRetryAttempt = keepOriginalRetryAttempt,
-                        bufferWaitRetryAttempt = bufferWaitRetryAttempt,
-                        otherRetryCount = otherRetryCount,
-                        formatSupport = formatSupport,
-                        allowStarvationBufferWait = allowStarvation,
-                        consecutiveBufferWaitCount = fallbackState.consecutiveBufferWaitCount,
-                        failedDecoderName = failedDecoder,
-                        formatSpecSummary = formatSpec,
-                        fallbackStage = fallbackState.fallbackStage,
-                        dolbyVisionProfile = detectedDvProfile,
-                        failedOnHevcFallbackForDv = failedOnHevcForDv
-                    )
-                )
-
-                recordDiagnosticEvent(
-                    PlaybackErrorRecord(
-                        timestampMs = System.currentTimeMillis(),
-                        sourceType = PlaybackDiagnosticLog.sourceTypeLabel(currentProvider, usingProxyForActive),
-                        usingProxy = usingProxyForActive,
-                        errorCode = error.errorCode,
-                        errorCodeName = error.errorCodeName,
-                        errorKind = "${kind.name}${if (formatSupport != FormatSupportKind.SUPPORTED) "/${formatSupport.name}" else ""}",
-                        exceptionChain = PlaybackDiagnosticLog.extractExceptionChain(error),
-                        decisionName = PlaybackDiagnosticLog.describeDecision(decision),
-                        retrySummary = "${currentRetrySummary()} samePosBuf=${fallbackState.consecutiveBufferWaitCount}",
-                        bufferedAheadMs = aheadMs,
-                        positionMs = resumeAt,
-                        mediaName = currentFile?.name ?: displayTitle
-                    )
-                )
-
-                fun closeOverlaysForError() {
-                    mediaInfoOpen = false
-                    if (activeDrawer != DrawerType.NONE) activeDrawer = DrawerType.NONE
-                }
-
-                fun scheduleKeepOriginalRetry(targetPosMs: Long) {
-                    buffering = true
-                    if (!keepOriginalToastShown) {
-                        keepOriginalToastShown = true
-                        subStatusToast = "原画直链暂时受阻且无可用转码流，保留原画继续缓冲…"
-                    }
-                    val nextAttempt = ++keepOriginalRetryAttempt
-                    val waitMs = PlaybackErrorClassifier.keepOriginalRetryDelayMs(nextAttempt)
-                    val gen = ++loadGeneration
-                    val proxyUrlSnap = activeProxyUrlRef.get()
-                    scope.launch {
-                        delay(waitMs)
-                        if (gen != loadGeneration || curr == null) return@launch
-                        // 保留代理会话与磁盘缓存，仅在代理活跃时就地刷新直链/鉴权再 prepare
-                        if (usingProxyForActive && !proxyUrlSnap.isNullOrBlank()) {
-                            runCatching {
-                                withContext(Dispatchers.IO) {
-                                    LocalStreamProxy.refreshStreamAuth(proxyUrlSnap)
-                                }
-                            }
-                        }
-                        if (gen != loadGeneration) return@launch
-                        exoPlayer.prepare()
-                        if (targetPosMs > 1000L) exoPlayer.seekTo(targetPosMs)
-                        exoPlayer.playWhenReady = true
-                    }
-                }
-
-                fun switchToVariantInPlace(target: VideoVariant, toast: String, markDegraded: Boolean) {
-                    activeVariant = target
-                    degradedFromOriginalNotice = markDegraded
-                    keepOriginalRetryAttempt = 0
-                    keepOriginalToastShown = false
-                    bufferWaitRetryAttempt = 0
-                    otherRetryCount = 0
-                    clearNonFatalPanel()
-                    resetPullRateMeters()
-                    embeddedCaptionText = ""
-                    embeddedCaptionLines = emptyList()
-                    embeddedCaptionBitmaps = emptyList()
-                    val resolved = resolvePlayableUrlAndHeaders(target, currentProvider, currentFile)
-                    exoPlayer.setMediaItem(buildExoMediaItem(target, resolved))
-                    exoPlayer.playbackParameters = PlaybackParameters(playbackSpeed)
-                    exoPlayer.prepare()
-                    if (resumeAt > 1000L) exoPlayer.seekTo(resumeAt)
-                    exoPlayer.playWhenReady = true
-                    subStatusToast = toast
-                }
-
-                when (decision) {
-                    is ErrorDecision.FallbackToHdr10BaseLayer -> {
-                        buffering = true
-                        fallbackState.hdr10FallbackActiveRef.set(true)
-                        fallbackState.fallbackStage = PlaybackFallbackStage.HDR10_BASE_LAYER
-                        decodeRetryCount = 0
-                        bufferWaitRetryAttempt = 0
-                        fallbackState.resetBufferWait()
-                        fallbackState.fallbackStatusNote = "第 2 级：HDR10 基础层（HEVC + RPU 过滤）"
-                        showFallbackToastOnce(
-                            PlaybackFallbackStage.HDR10_BASE_LAYER,
-                            "杜比视界不兼容，已降级 HDR10 播放"
-                        )
-                        val gen = ++loadGeneration
-                        scope.launch {
-                            delay(decision.delayMs)
-                            if (gen != loadGeneration || curr == null) return@launch
-                            // Stop & re-prepare so DolbyVisionFallbackVideoRenderer rewrites DV Profile 8/7
-                            // to plain HEVC and strips RPU NALs while preserving playback position.
-                            exoPlayer.stop()
-                            exoPlayer.prepare()
-                            if (resumeAt > 1000L) exoPlayer.seekTo(resumeAt)
-                            exoPlayer.playWhenReady = true
-                        }
-                    }
-
-                    is ErrorDecision.BufferAndWait -> {
-                        buffering = true
-                        bufferWaitRetryAttempt++
-                        fallbackState.consecutiveBufferWaitCount++
-                        fallbackState.lastBufferWaitPosMs = resumeAt
-                        if (decision.showStarvationHint) {
-                            subStatusToast = "供数不足，正在缓冲等待数据…"
-                        }
-                        val gen = ++loadGeneration
-                        val proxyUrlSnap = activeProxyUrlRef.get()
-                        scope.launch {
-                            delay(decision.delayMs)
-                            if (gen != loadGeneration || curr == null) return@launch
-                            // 绝不注销重注册代理会话（避免清空磁盘分片缓存）；需要时仅就地刷新鉴权再 prepare
-                            if (decision.refreshAuthFirst && usingProxyForActive && !proxyUrlSnap.isNullOrBlank()) {
-                                runCatching {
-                                    withContext(Dispatchers.IO) {
-                                        LocalStreamProxy.refreshStreamAuth(proxyUrlSnap)
-                                    }
-                                }
-                            }
-                            if (gen != loadGeneration) return@launch
-                            exoPlayer.prepare()
-                            if (resumeAt > 1000L) exoPlayer.seekTo(resumeAt)
-                            exoPlayer.playWhenReady = true
-                        }
-                    }
-
-                    is ErrorDecision.RetryOriginalDirect -> {
-                        val gen = ++loadGeneration
-                        scope.launch {
-                            var attempt = decision.attempt
-                            while (attempt <= PlaybackErrorClassifier.MAX_ORIGINAL_DIRECT_RETRIES) {
-                                originalDirectRetryCount = attempt
-                                subStatusToast = "原画直链异常，原地刷新重试中（$attempt/${PlaybackErrorClassifier.MAX_ORIGINAL_DIRECT_RETRIES}）…"
-                                delay(PlaybackErrorClassifier.originalDirectRetryDelayMs(attempt))
-                                if (gen != loadGeneration) return@launch
-                                val fresh = runCatching {
-                                    fetchStreamForCurrent(
-                                        prefer = store.prefs.preferredResolution,
-                                        forceRefresh = true,
-                                        explicitManualResolution = "original"
-                                    )
-                                }.getOrNull()
-                                if (gen != loadGeneration) return@launch
-                                val freshOrig = fresh?.all?.firstOrNull { QuarkStreamSelector.isOriginalVariant(it) }
-                                if (fresh != null && freshOrig != null) {
-                                    streamInfo = fresh
-                                    switchToVariantInPlace(
-                                        freshOrig,
-                                        "原画直链已刷新，正在恢复播放（$attempt/${PlaybackErrorClassifier.MAX_ORIGINAL_DIRECT_RETRIES}）",
-                                        markDegraded = false
-                                    )
-                                    return@launch
-                                }
-                                attempt++
-                            }
-                            if (gen != loadGeneration) return@launch
-                            // 直链重试耗尽：ONLY 模式不降级；其余模式检查转码兜底（空则先强刷流列表，仍空则退避原地重试）
-                            if (quarkMode == QuarkOriginalMode.ONLY) {
-                                closeOverlaysForError()
-                                panelTitle = "直链不可用"
-                                panelMessage = "原画直链重试失败（${error.errorCodeName}）。当前为「仅原画直连」模式，未自动降级转码"
-                                panelPrimaryLabel = "重试"
-                                panelShowTranscodeBtn = false
-                                panelIsDecodeFailure = false
-                                panelResumePosMs = resumeAt
-                                return@launch
-                            }
-                            val freshAll = if (!streamListForceRefreshedOnError && currentFid.isNotBlank()) {
-                                streamListForceRefreshedOnError = true
-                                runCatching { fetchStreamForCurrent(store.prefs.preferredResolution, forceRefresh = true) }
-                                    .getOrNull()?.also { streamInfo = it }?.all.orEmpty()
-                            } else streamInfo?.all.orEmpty()
-                            if (gen != loadGeneration) return@launch
-                            val fb = QuarkStreamSelector.pickTranscodeFallback(
-                                variants = freshAll.filter { it.url !in triedFallbackUrls },
-                                preferredResolution = store.prefs.preferredResolution
-                            )
-                            if (fb != null) {
-                                switchToVariantInPlace(fb, "原画直链不可用，已降级为转码流（${fb.label}）", markDegraded = true)
-                            } else if (curr != null) {
-                                scheduleKeepOriginalRetry(resumeAt)
-                            }
-                        }
-                    }
-
-                    is ErrorDecision.DegradeToTranscode -> {
-                        if (curr != null) triedFallbackUrls.add(curr.url)
-                        val fb = if (decision.fromDecodeFailure) {
-                            decodeTranscodeCandidate
-                        } else {
-                            networkTranscodeCandidate
-                        }
-                        if (fb != null) {
-                            if (decision.fromDecodeFailure) {
-                                fallbackState.hdr10FallbackActiveRef.set(false)
-                                fallbackState.fallbackStage = PlaybackFallbackStage.TRANSCODE
-                                decodeRetryCount = 0
-                                bufferWaitRetryAttempt = 0
-                                fallbackState.resetBufferWait()
-                                fallbackState.fallbackStatusNote = "第 3 级：转码流（${fb.label}）"
-                                val baseMsg = decision.toastMessage.ifBlank { "硬件解码不兼容，已降级转码播放" }
-                                val toastMsg = "$baseMsg（${fb.label}）"
-                                val shouldToast = fallbackState.lastFallbackToastStage != PlaybackFallbackStage.TRANSCODE
-                                if (shouldToast) fallbackState.lastFallbackToastStage = PlaybackFallbackStage.TRANSCODE
-                                switchToVariantInPlace(
-                                    target = fb,
-                                    toast = if (shouldToast) toastMsg else "",
-                                    markDegraded = isQuarkOrig
-                                )
-                            } else {
-                                val toastMsg = if (isQuarkOrig) {
-                                    "原画直链不可用，已降级为转码流（${fb.label}）"
-                                } else {
-                                    "播放链接不可用，已切换备用流"
-                                }
-                                switchToVariantInPlace(fb, toastMsg, markDegraded = isQuarkOrig)
-                            }
-                        }
-                    }
-
-                    is ErrorDecision.RefreshStreamListForFallback -> {
-                        streamListForceRefreshedOnError = true
-                        val gen = ++loadGeneration
-                        scope.launch {
-                            if (webDavRecordId != null) webDavHttpClients.remove(webDavRecordId)
-                            if (embyRecordId != null) embyHttpClients.remove(embyRecordId)
-                            val fresh = runCatching {
-                                fetchStreamForCurrent(store.prefs.preferredResolution, forceRefresh = true)
-                            }.getOrNull()
-                            if (gen != loadGeneration) return@launch
-                            if (decision.fromDecodeFailure) {
-                                if (fresh != null) streamInfo = fresh
-                                val fb = pickDecodeTranscodeFallback(fresh?.all ?: streamInfo?.all.orEmpty())
-                                if (fb != null && fb.url != curr?.url) {
-                                    if (curr != null) triedFallbackUrls.add(curr.url)
-                                    fallbackState.hdr10FallbackActiveRef.set(false)
-                                    fallbackState.fallbackStage = PlaybackFallbackStage.TRANSCODE
-                                    decodeRetryCount = 0
-                                    bufferWaitRetryAttempt = 0
-                                    fallbackState.resetBufferWait()
-                                    fallbackState.fallbackStatusNote = "第 3 级：转码流（${fb.label}）"
-                                    val toastMsg = "硬件解码不兼容，已降级转码播放（${fb.label}）"
-                                    val shouldToast = fallbackState.lastFallbackToastStage != PlaybackFallbackStage.TRANSCODE
-                                    if (shouldToast) fallbackState.lastFallbackToastStage = PlaybackFallbackStage.TRANSCODE
-                                    switchToVariantInPlace(
-                                        target = fb,
-                                        toast = if (shouldToast) toastMsg else "",
-                                        markDegraded = isQuarkOrig
-                                    )
-                                } else {
-                                    // 解码降级刷新后仍无转码流：直接弹第 4 级诊断面板，不进入无限缓冲
-                                    closeOverlaysForError()
-                                    fallbackState.fallbackStage = PlaybackFallbackStage.DIAGNOSTIC_PANEL
-                                    val stageLabel = decision.stuckStageHint.ifBlank { "第 1 级（硬解失败）" }
-                                    val detail = formatSpec.ifBlank { reasonSummary }
-                                    panelTitle = "解码失败"
-                                    panelMessage = "卡在$stageLabel（$detail），无可用转码流"
-                                    panelPrimaryLabel = "重试原画"
-                                    panelShowTranscodeBtn = false
-                                    panelIsDecodeFailure = true
-                                    panelResumePosMs = resumeAt
-                                }
-                                return@launch
-                            }
-                            if (fresh != null) {
-                                streamInfo = fresh
-                                val fb = if (isQuarkOrig) {
-                                    QuarkStreamSelector.pickTranscodeFallback(
-                                        fresh.all.filter { it.url !in triedFallbackUrls },
-                                        store.prefs.preferredResolution
-                                    )
-                                } else fresh.selected
-                                if (fb != null && (fb.url != curr?.url || !isQuarkOrig)) {
-                                    val toastMsg = when {
-                                        fb.isTranscode && isQuarkOrig -> "原画直链不可用，已降级为转码流（${fb.label}）"
-                                        !isQuarkOrig -> "播放链接不可用，已切换备用流"
-                                        else -> "播放链接已自动刷新"
-                                    }
-                                    switchToVariantInPlace(fb, toastMsg, markDegraded = isQuarkOrig && fb.isTranscode)
-                                    return@launch
-                                }
-                            }
-                            // 强制刷新后仍为空：退避原地重新 prepare 保持进度，绝不弹致命错误终止播放
-                            scheduleKeepOriginalRetry(resumeAt)
-                        }
-                    }
-
-                    is ErrorDecision.KeepOriginalAndBuffer -> {
-                        scheduleKeepOriginalRetry(resumeAt)
-                    }
-
-                    is ErrorDecision.RebuildProxyAndRetry -> {
-                        containerRebuildRetried = true
-                        val gen = ++loadGeneration
-                        subStatusToast = "容器解析异常，重建会话重试中…"
-                        scope.launch {
-                            delay(decision.delayMs)
-                            if (gen != loadGeneration || curr == null) return@launch
-                            val resolved = resolvePlayableUrlAndHeaders(curr, currentProvider, currentFile)
-                            exoPlayer.setMediaItem(buildExoMediaItem(curr, resolved))
-                            exoPlayer.playbackParameters = PlaybackParameters(playbackSpeed)
-                            exoPlayer.prepare()
-                            if (resumeAt > 1000L) exoPlayer.seekTo(resumeAt)
-                            exoPlayer.playWhenReady = true
-                        }
-                    }
-
-                    is ErrorDecision.RetryDecodeInPlace -> {
-                        decodeRetryCount = decision.attempt
-                        val gen = ++loadGeneration
-                        subStatusToast = "解码异常，原地重新缓冲（${decision.attempt}/${PlaybackErrorClassifier.MAX_DECODE_FAILURES_BEFORE_PANEL}）…"
-                        scope.launch {
-                            delay(decision.delayMs)
-                            if (gen != loadGeneration) return@launch
-                            exoPlayer.prepare()
-                            if (resumeAt > 1000L) exoPlayer.seekTo(resumeAt)
-                            exoPlayer.playWhenReady = true
-                        }
-                    }
-
-                    is ErrorDecision.RetryOtherInPlace -> {
-                        otherRetryCount = decision.attempt
-                        val gen = ++loadGeneration
-                        subStatusToast = "播放异常，原地重试中（${decision.attempt}/${PlaybackErrorClassifier.MAX_OTHER_RETRIES}）…"
-                        scope.launch {
-                            delay(decision.delayMs)
-                            if (gen != loadGeneration) return@launch
-                            exoPlayer.prepare()
-                            if (resumeAt > 1000L) exoPlayer.seekTo(resumeAt)
-                            exoPlayer.playWhenReady = true
-                        }
-                    }
-
-                    is ErrorDecision.ShowLinkUnavailablePanel -> {
-                        closeOverlaysForError()
-                        panelTitle = decision.title
-                        panelMessage = decision.message
-                        panelPrimaryLabel = "重试"
-                        panelShowTranscodeBtn = false
-                        panelIsDecodeFailure = false
-                        panelResumePosMs = resumeAt
-                    }
-
-                    is ErrorDecision.ShowDecodeFailurePanel -> {
-                        closeOverlaysForError()
-                        fallbackState.fallbackStage = PlaybackFallbackStage.DIAGNOSTIC_PANEL
-                        panelTitle = decision.title
-                        panelMessage = decision.message
-                        panelPrimaryLabel = if (decision.allowSwitchTranscode) "重试" else "重试原画"
-                        panelShowTranscodeBtn = decision.allowSwitchTranscode
-                        panelIsDecodeFailure = true
-                        panelResumePosMs = resumeAt
-                        if (decision.needForceRefreshTranscodes && currentFid.isNotBlank()) {
-                            streamListForceRefreshedOnError = true
-                            val gen = loadGeneration
-                            scope.launch {
-                                val fresh = runCatching {
-                                    fetchStreamForCurrent(store.prefs.preferredResolution, forceRefresh = true)
-                                }.getOrNull()
-                                if (gen != loadGeneration || panelTitle.isBlank()) return@launch
-                                if (fresh != null) streamInfo = fresh
-                                val fb = pickDecodeTranscodeFallback(fresh?.all ?: streamInfo?.all.orEmpty())
-                                if (fb != null) {
-                                    panelShowTranscodeBtn = true
-                                    panelPrimaryLabel = "重试"
-                                    if (!panelMessage.contains("切换转码")) {
-                                        panelMessage = "${panelMessage.trimEnd('。')}，可点击「切换转码播放」手动切换"
-                                    }
-                                } else {
-                                    panelShowTranscodeBtn = false
-                                    panelPrimaryLabel = "重试原画"
-                                    if (!panelMessage.contains("无可用转码流")) {
-                                        panelMessage = "${panelMessage.trimEnd('。')}，无可用转码流"
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
+                processPlaybackFailure(error = error, isTimeout = false)
             }
         }
         exoPlayer.addListener(listener)
@@ -2064,7 +2331,11 @@ private fun CinemaPlayerRoot(
         sessionErrorRecords = emptyList()
         mediaInfoOpenedFromError = false
         advancedInfoExpanded = false
+        val preservedHint = fallbackState.seriesSessionHint?.takeIf {
+            mediaItem?.isTv == true && it.seriesKey == mediaItem.id && retryToken == 0
+        }
         fallbackState.resetSession()
+        fallbackState.seriesSessionHint = preservedHint
         clearNonFatalPanel()
         resetPullRateMeters()
         unregisterActiveProxy()
@@ -2078,12 +2349,45 @@ private fun CinemaPlayerRoot(
             )
             if (gen != loadGeneration) return@LaunchedEffect
             streamInfo = info
-            activeVariant = info.selected
-            degradedFromOriginalNotice = info.degradedFromOriginal
-            if (info.degradedFromOriginal) {
-                subStatusToast = "原画直链不可用，已降级为转码流（${info.selected.label}）"
+            var initialVariant = info.selected
+            if (preservedHint != null) {
+                fallbackState.precheckRolledBack = preservedHint.disablePrecheck
+                when (preservedHint.preferredStage) {
+                    PlaybackFallbackStage.HDR10_BASE_LAYER -> {
+                        fallbackState.hdr10FallbackActiveRef.set(true)
+                        fallbackState.fallbackStage = PlaybackFallbackStage.HDR10_BASE_LAYER
+                        fallbackState.fallbackStatusNote = "第 2 级：HDR10 基础层（同剧集沿用）"
+                        fallbackState.recordTrailStep("同剧集沿用 → 第2级 HDR10")
+                    }
+                    PlaybackFallbackStage.TRANSCODE -> {
+                        val matched = preservedHint.transcodeResolution?.let { res ->
+                            info.all.firstOrNull { it.resolution.equals(res, ignoreCase = true) }
+                        }
+                        if (matched != null) {
+                            initialVariant = matched
+                            fallbackState.fallbackStage = PlaybackFallbackStage.TRANSCODE
+                            fallbackState.fallbackStatusNote = "第 3 级：转码流（同剧集沿用 · ${matched.label}）"
+                            fallbackState.recordTrailStep("同剧集沿用 → ${matched.label}")
+                        }
+                    }
+                    PlaybackFallbackStage.SOFTWARE_DECODE -> {
+                        fallbackState.forceSoftwareOnlyVideoRef.set(true)
+                        fallbackState.softwareFallbackAttempted = true
+                        fallbackState.fallbackStage = PlaybackFallbackStage.SOFTWARE_DECODE
+                        fallbackState.fallbackStatusNote = "软解兜底（同剧集沿用）"
+                        fallbackState.recordTrailStep("同剧集沿用 → 软解")
+                    }
+                    else -> Unit
+                }
             }
-            val resolvedUrl = resolvePlayableUrlAndHeaders(info.selected, currentProvider, currentFile)
+            activeVariant = initialVariant
+            degradedFromOriginalNotice = info.degradedFromOriginal ||
+                (initialVariant.isTranscode && !info.selected.isTranscode)
+            if (info.degradedFromOriginal) {
+                subStatusToast = "原画直链不可用，已降级为转码流（${initialVariant.label}）"
+            }
+            val resolvedUrl = resolvePlayableUrlAndHeaders(initialVariant, currentProvider, currentFile)
+            fallbackState.markNewAttempt()
 
             exoPlayer.trackSelectionParameters = exoPlayer.trackSelectionParameters
                 .buildUpon()
@@ -2092,7 +2396,7 @@ private fun CinemaPlayerRoot(
                 .setSelectUndeterminedTextLanguage(true)
                 .clearOverridesOfType(C.TRACK_TYPE_TEXT)
                 .build()
-            exoPlayer.setMediaItem(buildExoMediaItem(info.selected, resolvedUrl))
+            exoPlayer.setMediaItem(buildExoMediaItem(initialVariant, resolvedUrl))
             exoPlayer.playbackParameters = PlaybackParameters(playbackSpeed)
             exoPlayer.prepare()
 
@@ -2145,6 +2449,56 @@ private fun CinemaPlayerRoot(
         }
 
         // v73：字幕加载统一交由下方四级单字幕仲裁 LaunchedEffect（内封 > 外挂同名 > 在线射手网 > 无字幕，尊重手动记忆）
+    }
+
+    // 失败超时看门狗：避免硬解黑屏卡死在 STATE_BUFFERING / STATE_READY 不出首帧且不抛 onPlayerError
+    LaunchedEffect(
+        fallbackState.attemptGeneration,
+        fallbackState.firstFrameRenderedForAttempt,
+        fallbackState.fallbackStage,
+        buffering,
+        loadingStream,
+        panelVisible,
+        errorMsg
+    ) {
+        if (loadingStream || panelVisible || errorMsg.isNotBlank()) return@LaunchedEffect
+        if (fallbackState.firstFrameRenderedForAttempt) return@LaunchedEffect
+        val stage = fallbackState.fallbackStage
+        if (stage == PlaybackFallbackStage.DIAGNOSTIC_PANEL) return@LaunchedEffect
+        if (!exoPlayer.playWhenReady) return@LaunchedEffect
+
+        val isReadyWithoutFrame = exoPlayer.playbackState == Player.STATE_READY
+        val timeoutMs = PlaybackFallbackEngine.firstFrameTimeoutMs(
+            stage = stage,
+            isReadyWithoutFrame = isReadyWithoutFrame
+        )
+        if (timeoutMs <= 0L) return@LaunchedEffect
+
+        val genSnap = fallbackState.attemptGeneration
+        delay(timeoutMs)
+        if (genSnap != fallbackState.attemptGeneration) return@LaunchedEffect
+        if (fallbackState.firstFrameRenderedForAttempt || panelVisible || errorMsg.isNotBlank()) return@LaunchedEffect
+        if (!exoPlayer.playWhenReady) return@LaunchedEffect
+
+        val readyNow = exoPlayer.playbackState == Player.STATE_READY
+        val aheadNow = (exoPlayer.bufferedPosition - exoPlayer.currentPosition).coerceAtLeast(0L)
+        val pullMeasurable = isMeasurableHttpPullSource()
+        val pullBpsNow = if (pullMeasurable) {
+            (currentPullSpeedMbpsOrNull() ?: 0.0).let { (it * 1_000_000.0).toLong() }
+        } else 0L
+        if (PlaybackFallbackEngine.shouldEscalateFirstFrameTimeout(
+                stage = stage,
+                isReadyWithoutFrame = readyNow,
+                bufferedAheadMs = aheadNow,
+                pullRateMeasurable = pullMeasurable,
+                pullBps = pullBpsNow,
+                hadVideoCodecError = fallbackState.videoCodecErrorOccurred
+            )
+        ) {
+            val sec = timeoutMs / 1000L
+            val detail = if (readyNow) "出帧超时(${sec}s · READY无画面)" else "缓冲起播超时(${sec}s)"
+            processPlaybackFailure(error = null, isTimeout = true, timeoutDetail = detail)
+        }
     }
 
     // Poll playback position smoothly every 250ms (keeps subtitle overlay & progress bar silky smooth)
@@ -2708,7 +3062,8 @@ private fun CinemaPlayerRoot(
         run {
             val diagRows = PlaybackDiagnosticLog.formatMediaInfoRows(
                 records = sessionErrorRecords,
-                softwareFallbackNote = fallbackState.fallbackStatusNote
+                softwareFallbackNote = fallbackState.fallbackStatusNote,
+                fallbackTrail = fallbackState.fallbackTrail
             )
             if (diagRows.isNotEmpty()) advancedGroups.add(MediaInfoGroup("诊断记录", diagRows))
         }
@@ -3200,7 +3555,7 @@ private fun CinemaPlayerRoot(
         }
     }
 
-    fun switchResolution(variant: VideoVariant) {
+    fun switchResolution(variant: VideoVariant, persistPreference: Boolean = true) {
         if (variant.resolution == activeVariant?.resolution && variant.url == activeVariant?.url) {
             activeDrawer = DrawerType.NONE
             return
@@ -3208,8 +3563,9 @@ private fun CinemaPlayerRoot(
         val savedPos = exoPlayer.currentPosition.coerceAtLeast(0L)
         val shouldPlay = exoPlayer.playWhenReady
         activeDrawer = DrawerType.NONE
-        if (!isEmby) {
+        if (persistPreference && !isEmby) {
             store.updatePrefs { it.copy(preferredResolution = variant.resolution) }
+            fallbackState.seriesSessionHint = null
         }
 
         val gen = ++loadGeneration
@@ -3245,7 +3601,9 @@ private fun CinemaPlayerRoot(
             resetFallbackLadderState()
             if (targetVariant.isTranscode) {
                 fallbackState.fallbackStage = PlaybackFallbackStage.TRANSCODE
+                fallbackState.fallbackStatusNote = "手动切换：${targetVariant.label}"
             }
+            fallbackState.markNewAttempt()
             containerRebuildRetried = false
             streamListForceRefreshedOnError = false
             clearNonFatalPanel()
@@ -3622,6 +3980,7 @@ private fun CinemaPlayerRoot(
                                 decodeRetryCount = 0
                                 bufferWaitRetryAttempt = 0
                                 if (curr != null) {
+                                    fallbackState.markNewAttempt()
                                     resetPullRateMeters()
                                     val resolved = resolvePlayableUrlAndHeaders(curr, currentProvider, currentFile)
                                     exoPlayer.setMediaItem(buildExoMediaItem(curr, resolved))
@@ -3646,10 +4005,34 @@ private fun CinemaPlayerRoot(
                                         )
                                     clearNonFatalPanel()
                                     if (fb != null) {
-                                        switchResolution(fb)
+                                        switchResolution(fb, persistPreference = false)
                                     } else {
                                         subStatusToast = "无可用转码流"
                                     }
+                                }
+                            )
+                        }
+                        if (fallbackState.panelAllowManualSoftware) {
+                            PlayerActionPill(
+                                label = "尝试软解",
+                                emphasized = false,
+                                onClick = {
+                                    val resume = panelResumePosMs
+                                    clearNonFatalPanel()
+                                    buffering = true
+                                    fallbackState.hdr10FallbackActiveRef.set(false)
+                                    fallbackState.forceSoftwareOnlyVideoRef.set(true)
+                                    fallbackState.softwareFallbackAttempted = true
+                                    fallbackState.fallbackStage = PlaybackFallbackStage.SOFTWARE_DECODE
+                                    fallbackState.fallbackStatusNote = "手动软解尝试"
+                                    fallbackState.pendingSuccessToast = "已切换至软件解码播放"
+                                    fallbackState.recordTrailStep("手动触发软解")
+                                    fallbackState.markNewAttempt()
+                                    subStatusToast = "正在尝试软件解码…"
+                                    exoPlayer.stop()
+                                    exoPlayer.prepare()
+                                    if (resume > 1000L) exoPlayer.seekTo(resume)
+                                    exoPlayer.playWhenReady = true
                                 }
                             )
                         }

@@ -1,9 +1,6 @@
 package com.quarkbox.app.data
 
 import android.content.Context
-import android.security.keystore.KeyGenParameterSpec
-import android.security.keystore.KeyProperties
-import android.util.Base64
 import android.util.Log
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
@@ -12,27 +9,19 @@ import okhttp3.Request
 import org.json.JSONObject
 import java.net.URLEncoder
 import java.util.concurrent.TimeUnit
-import javax.crypto.Cipher
-import javax.crypto.KeyGenerator
-import javax.crypto.SecretKey
-import javax.crypto.spec.GCMParameterSpec
 
 /**
  * H21：OMDb 外部评分服务（IMDb / 烂番茄 / Metacritic）。
  *
- * 安全约定：
- *  - API Key 由用户在设置页「OMDb API Key」输入，经 Android Keystore AES/GCM 加密后存本地
- *    SharedPreferences；绝不硬编码进源码、绝不提交 Git、绝不写入日志、绝不出现在界面明文（仅显示末 4 位）。
+ * 安全与升级持久化约定：
+ *  - API Key 经 [PersistentSecretStore] 加密存于内部存储 SharedPreferences（MODE_PRIVATE + 同步 commit），
+ *    自动兼容并迁移旧版 `qplayer_secure_prefs` + AndroidKeyStore 密文，覆盖安装更新绝不丢失；
+ *  - 绝不硬编码进源码、绝不提交 Git、绝不写入日志、绝不出现在界面明文（仅显示末 4 位）；
  *  - 请求 URL 含 key，任何日志/异常信息都不打印 URL 或 key。
- *  - 免费额度每天 1000 次：只在刮削/识别时或详情页本地无评分且已有 IMDb ID 时查一次，
- *    查过（含 OMDb 明确返回找不到/无评分）写 omdbChecked=true 存本地，之后不再重查。
  */
 object OmdbService {
 
     private const val TAG = "Omdb"
-    private const val PREF_NAME = "qplayer_secure_prefs"
-    private const val PREF_KEY_ENC = "omdb_api_key_enc"
-    private const val KS_ALIAS = "qplayer_omdb_key"
     private const val BASE = "https://www.omdbapi.com/"
 
     data class OmdbRatings(
@@ -48,7 +37,7 @@ object OmdbService {
         .readTimeout(15, TimeUnit.SECONDS)
         .build()
 
-    // ==================== API Key 管理（Keystore 加密） ====================
+    // ==================== API Key 管理（内部 SharedPreferences 持久化加密 + 旧版迁移） ====================
 
     fun maskKey(context: Context): String? {
         val k = getKey(context) ?: return null
@@ -59,62 +48,20 @@ object OmdbService {
         val trimmed = raw.trim()
         // OMDb key 通常为 8 位字母数字；宽容校验 8..64 位且不含空白
         if (trimmed.length !in 8..64 || trimmed.any { it.isWhitespace() }) return false
-        val enc = runCatching { encrypt(context, trimmed) }
-            .onFailure { Log.w(TAG, "OMDb key encrypt failed: ${it.javaClass.simpleName}") }
-            .getOrNull() ?: return false
-        context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
-            .edit().putString(PREF_KEY_ENC, enc).apply()
-        return true
+        return PersistentSecretStore.saveSecret(context, PersistentSecretStore.KEY_OMDB, trimmed)
     }
 
     fun clearKey(context: Context) {
-        context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
-            .edit().remove(PREF_KEY_ENC).apply()
+        PersistentSecretStore.clearSecret(context, PersistentSecretStore.KEY_OMDB)
     }
 
     /** 仅供应用内查询使用；严禁打印到日志或展示到界面 */
-    fun getKey(context: Context): String? {
-        val enc = context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
-            .getString(PREF_KEY_ENC, null) ?: return null
-        return runCatching { decrypt(context, enc) }
-            .onFailure { Log.w(TAG, "OMDb key decrypt failed: ${it.javaClass.simpleName}") }
-            .getOrNull()?.takeIf { it.isNotBlank() }
-    }
-
-    private fun keystoreKey(): SecretKey {
-        val ks = java.security.KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
-        (ks.getKey(KS_ALIAS, null) as? SecretKey)?.let { return it }
-        val gen = KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, "AndroidKeyStore")
-        gen.init(
-            KeyGenParameterSpec.Builder(KS_ALIAS, KeyProperties.PURPOSE_ENCRYPT or KeyProperties.PURPOSE_DECRYPT)
-                .setBlockModes(KeyProperties.BLOCK_MODE_GCM)
-                .setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE)
-                .setKeySize(256)
-                .build()
-        )
-        return gen.generateKey()
-    }
-
-    private fun encrypt(context: Context, plain: String): String {
-        val key = keystoreKey()
-        val cipher = Cipher.getInstance("AES/GCM/NoPadding")
-        cipher.init(Cipher.ENCRYPT_MODE, key)
-        val iv = cipher.iv
-        val ct = cipher.doFinal(plain.toByteArray(Charsets.UTF_8))
-        val buf = ByteArray(iv.size + ct.size)
-        iv.copyInto(buf); ct.copyInto(buf, iv.size)
-        return Base64.encodeToString(buf, Base64.NO_WRAP)
-    }
-
-    private fun decrypt(context: Context, stored: String): String {
-        val buf = Base64.decode(stored, Base64.NO_WRAP)
-        val iv = buf.copyOfRange(0, 12)
-        val ct = buf.copyOfRange(12, buf.size)
-        val key = keystoreKey()
-        val cipher = Cipher.getInstance("AES/GCM/NoPadding")
-        cipher.init(Cipher.DECRYPT_MODE, key, GCMParameterSpec(128, iv))
-        return String(cipher.doFinal(ct), Charsets.UTF_8)
-    }
+    fun getKey(context: Context): String? =
+        PersistentSecretStore.getSecret(
+            context = context,
+            key = PersistentSecretStore.KEY_OMDB,
+            legacyKeystoreAlias = PersistentSecretStore.LEGACY_KS_OMDB
+        )?.takeIf { it.isNotBlank() }
 
     // ==================== 评分查询 ====================
 
