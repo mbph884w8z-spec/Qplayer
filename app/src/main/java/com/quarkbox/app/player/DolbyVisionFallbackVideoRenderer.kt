@@ -22,6 +22,7 @@ import androidx.media3.exoplayer.mediacodec.MediaCodecInfo
 import androidx.media3.exoplayer.mediacodec.MediaCodecSelector
 import androidx.media3.exoplayer.video.MediaCodecVideoRenderer
 import androidx.media3.exoplayer.video.VideoRendererEventListener
+import com.quarkbox.app.data.EmbyChapterInfo
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicReference
 
@@ -65,6 +66,9 @@ internal class PlaybackFallbackState {
 
     // In-session series fallback memory (cleared on exit or title switch; never persisted globally)
     var seriesSessionHint by mutableStateOf<SeriesSessionFallbackHint?>(null)
+
+    // Real container chapters parsed on-demand from MKV/WebM (Quark / SMB / WebDAV / 115)
+    var containerChapters by mutableStateOf<List<EmbyChapterInfo>>(emptyList())
 
     fun recordTrailStep(step: String) {
         val clean = step.trim()
@@ -112,6 +116,7 @@ internal class PlaybackFallbackState {
     fun resetSession() {
         videoCodecErrorOccurred = false
         videoDecoderInitCount = 0
+        containerChapters = emptyList()
         resetLadder()
         resetBufferWait()
     }

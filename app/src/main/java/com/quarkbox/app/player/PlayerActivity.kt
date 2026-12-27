@@ -2400,6 +2400,83 @@ private fun CinemaPlayerRoot(
             exoPlayer.playbackParameters = PlaybackParameters(playbackSpeed)
             exoPlayer.prepare()
 
+            // Async lightweight MKV chapter probe for Quark / SMB / WebDAV / 115 (never blocks playback startup)
+            if (!isEmby) {
+                val chapterVariant = info.all.firstOrNull { !it.isTranscode } ?: initialVariant
+                val chapterCacheKey = "$currentProvider|$currentFid"
+                val cachedChapters = MkvChapterCache.get(chapterCacheKey)
+                if (cachedChapters != null) {
+                    fallbackState.containerChapters = cachedChapters
+                    android.util.Log.i(
+                        "MkvChapter",
+                        "cache hit provider=${PlaybackDiagnosticLog.sourceTypeLabel(currentProvider, false)} count=${cachedChapters.size}"
+                    )
+                } else if (!chapterVariant.isTranscode) {
+                    val fileNameSnap = currentFile?.name
+                    val extSnap = currentFile?.ext
+                    val formatSnap = chapterVariant.format
+                    val smbIdSnap = smbRecordId
+                    val davIdSnap = webDavRecordId
+                    val is115Snap = is115
+                    val fidSnap = currentFid
+                    val providerSnap = currentProvider
+                    scope.launch(Dispatchers.IO) {
+                        val startedAt = android.os.SystemClock.elapsedRealtime()
+                        val res = runCatching {
+                            kotlinx.coroutines.withTimeoutOrNull(8_000L) {
+                                when {
+                                    smbIdSnap != null -> MkvChapterLoader.probeSmb(
+                                        smbClient = smb,
+                                        recordId = smbIdSnap,
+                                        relativePath = fidSnap,
+                                        fileName = fileNameSnap,
+                                        ext = extSnap
+                                    )
+                                    davIdSnap != null -> MkvChapterLoader.probeHttpRange(
+                                        url = chapterVariant.url,
+                                        headers = emptyMap(),
+                                        customClient = webDavHttpClients.getOrPut(davIdSnap) {
+                                            webDav.buildStreamingOkHttpClient(davIdSnap)
+                                        },
+                                        fileName = fileNameSnap,
+                                        ext = extSnap,
+                                        format = formatSnap
+                                    )
+                                    is115Snap -> MkvChapterLoader.probeHttpRange(
+                                        url = chapterVariant.url,
+                                        headers = net115.playerHeaders(chapterVariant),
+                                        fileName = fileNameSnap,
+                                        ext = extSnap,
+                                        format = formatSnap
+                                    )
+                                    else -> MkvChapterLoader.probeHttpRange(
+                                        url = chapterVariant.url,
+                                        headers = quark.playerHeaders(chapterVariant),
+                                        fileName = fileNameSnap,
+                                        ext = extSnap,
+                                        format = formatSnap
+                                    )
+                                }
+                            }
+                        }.getOrNull()
+                        val elapsed = android.os.SystemClock.elapsedRealtime() - startedAt
+                        val parsedChapters = res?.chapters.orEmpty()
+                        MkvChapterCache.put(chapterCacheKey, parsedChapters)
+                        android.util.Log.i(
+                            "MkvChapter",
+                            "probe done provider=${PlaybackDiagnosticLog.sourceTypeLabel(providerSnap, false)} " +
+                                "source=${res?.source ?: "timeout_or_error"} reads=${res?.readCount ?: 0} " +
+                                "count=${parsedChapters.size} elapsedMs=$elapsed"
+                        )
+                        withContext(Dispatchers.Main) {
+                            if (gen == loadGeneration) {
+                                fallbackState.containerChapters = parsedChapters
+                            }
+                        }
+                    }
+                }
+            }
+
             // Restore watch progress (for Emby, reconcile local progress.json vs server UserData.PlaybackPositionTicks)
             val saved = mediaItem?.let { store.getProgress(it.id) }
             val localMatch = saved?.takeIf { it.fid == currentFid }
@@ -4512,12 +4589,13 @@ private fun CinemaPlayerRoot(
                     Spacer(Modifier.height(10.dp))
 
                     // 层2：全宽细进度条（默认焦点在此；左右快进/快退，UP 进上方菜单按钮排）
-                    // 仅当 Emby 存在真实章节数据时启用章节分段与章节名预览；夸克/115/SMB/WebDAV 等保持完整整条
-                    val activeEmbyChapters = remember(isEmby, currentFile, mediaItem?.embyDetail) {
-                        PlayerChapterScrubberHelper.resolveEmbyChapters(
+                    // Emby 使用服务端章节；夸克/SMB/WebDAV/115 使用按需解析的 MKV 真实章节；无章节时保持完整整条
+                    val activeChapters = remember(isEmby, currentFile, mediaItem?.embyDetail, fallbackState.containerChapters) {
+                        PlayerChapterScrubberHelper.resolveActiveChapters(
                             isEmby = isEmby,
                             fileChapters = currentFile?.embyChapters,
-                            detailChapters = mediaItem?.embyDetail?.chapters
+                            detailChapters = mediaItem?.embyDetail?.chapters,
+                            containerChapters = fallbackState.containerChapters
                         )
                     }
                     CinemaScrubberBar(
@@ -4526,7 +4604,7 @@ private fun CinemaPlayerRoot(
                         isScrubbing = isScrubbing,
                         previewMs = if (isScrubbing) scrubTargetMs.takeIf { it > 0L } else null,
                         previewOffsetMs = if (isScrubbing) scrubTargetMs - scrubAnchorMs else null,
-                        chapters = activeEmbyChapters,
+                        chapters = activeChapters,
                         durationMs = durationMs,
                         currentPositionMs = positionMs,
                         focusRequester = scrubberFocus,
@@ -5557,6 +5635,29 @@ internal object PlayerChapterScrubberHelper {
         return raw
             .filter { it.startPositionMs >= 0L }
             .sortedBy { it.startPositionMs }
+    }
+
+    /**
+     * 统一解析播放页当前生效的真实章节列表：
+     * - Emby 优先使用服务端章节；
+     * - 夸克 / SMB / WebDAV / 115 使用后台按需解析出的 MKV 容器真实章节；
+     * - 无真实章节（或不足 2 段）一律返回空，绝不造假分段。
+     */
+    fun resolveActiveChapters(
+        isEmby: Boolean,
+        fileChapters: List<EmbyChapterInfo>?,
+        detailChapters: List<EmbyChapterInfo>?,
+        containerChapters: List<EmbyChapterInfo>?
+    ): List<EmbyChapterInfo> {
+        val raw = if (isEmby) {
+            fileChapters?.takeIf { it.isNotEmpty() } ?: detailChapters.orEmpty()
+        } else {
+            containerChapters.orEmpty()
+        }
+        val cleaned = raw
+            .filter { it.startPositionMs >= 0L }
+            .sortedBy { it.startPositionMs }
+        return if (cleaned.size >= 2) cleaned else emptyList()
     }
 
     /** 返回 (0, 1) 区间内的章节切分点（不含 0 起点与结尾边界）；不足 2 段或无有效时长返回空。 */
