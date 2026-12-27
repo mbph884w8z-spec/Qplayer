@@ -234,4 +234,73 @@ class EmbyPlaybackTest {
         assertFalse(ScrapingGuard.canRunLocalScraping(detail.provider))
         assertTrue(detail.manualLocked)
     }
+
+    @Test
+    fun deviceProfileRequestBody_declaresExplicitDirectPlayAndEmbedSubtitles() {
+        val body = EmbyPlaybackPlanner.buildPlaybackInfoRequestBody("user-42")
+        val root = org.json.JSONObject(body)
+        assertEquals("user-42", root.getString("UserId"))
+        assertTrue(root.getBoolean("EnableDirectPlay"))
+        assertTrue(root.getBoolean("EnableDirectStream"))
+        assertTrue(root.getBoolean("IsPlayback"))
+        assertTrue(root.getBoolean("AutoOpenLiveStream"))
+
+        val dp = root.getJSONObject("DeviceProfile")
+        assertEquals(200_000_000, dp.getInt("MaxStaticBitrate"))
+        assertEquals(200_000_000, dp.getInt("MaxStreamingBitrate"))
+
+        val videoProfile = dp.getJSONArray("DirectPlayProfiles").getJSONObject(0)
+        assertEquals("Video", videoProfile.getString("Type"))
+        assertTrue(videoProfile.getString("Container").contains("mkv"))
+        assertTrue(videoProfile.getString("Container").contains("mp4"))
+        assertTrue(videoProfile.getString("VideoCodec").contains("hevc"))
+        assertTrue(videoProfile.getString("VideoCodec").contains("h264"))
+        assertTrue(videoProfile.getString("AudioCodec").contains("eac3"))
+        assertTrue(videoProfile.getString("AudioCodec").contains("truehd"))
+        assertTrue(videoProfile.getString("AudioCodec").contains("dts"))
+
+        val subProfiles = dp.getJSONArray("SubtitleProfiles")
+        val pairs = (0 until subProfiles.length()).map { i ->
+            val o = subProfiles.getJSONObject(i)
+            o.getString("Format") to o.getString("Method")
+        }.toSet()
+        assertTrue(("pgssub" to "Embed") in pairs)
+        assertTrue(("ass" to "Embed") in pairs)
+        assertTrue(("srt" to "Embed") in pairs)
+        assertTrue(("srt" to "External") in pairs)
+    }
+
+    @Test
+    fun playbackPlanner_prefersServerDirectStreamUrlAndSanitizesDiagnostics() {
+        val ep = EmbyUrlHelper.parseEndpoint("https://emby.example.com:8096")
+        val json = """
+            {
+              "PlaySessionId": "sess-direct",
+              "MediaSources": [
+                {
+                  "Id": "ms-1",
+                  "Container": "mkv",
+                  "SupportsDirectPlay": false,
+                  "SupportsDirectStream": true,
+                  "SupportsTranscoding": true,
+                  "DirectStreamUrl": "/Videos/99/original.mkv?MediaSourceId=ms-1&api_key=SECRET123&PlaySessionId=sess-direct",
+                  "TranscodingUrl": "/Videos/99/master.m3u8?MediaSourceId=ms-1&api_key=SECRET123&TranscodeReasons=SubtitleCodecNotSupported",
+                  "MediaStreams": [
+                    {"Type": "Video", "Width": 3840, "Height": 1920, "Codec": "hevc", "VideoRangeType": "HDR10"},
+                    {"Type": "Audio", "Codec": "eac3"}
+                  ]
+                }
+              ]
+            }
+        """.trimIndent()
+
+        val plan = EmbyPlaybackPlanner.buildPlaybackPlan(json, "rec1", "99", ep, "dev-tv")
+        assertEquals(1, plan.directPlayCount)
+        assertEquals("original", plan.streamInfo.selected.resolution)
+        assertFalse(plan.streamInfo.selected.isTranscode)
+        assertTrue(plan.streamInfo.selected.url.contains("/Videos/99/original.mkv"))
+        assertFalse(EmbyUrlHelper.containsSensitiveToken(plan.streamInfo.selected.url))
+        assertTrue(plan.diagnosticSummary.contains("tcReason=SubtitleCodecNotSupported"))
+        assertFalse(plan.diagnosticSummary.contains("SECRET123"))
+    }
 }

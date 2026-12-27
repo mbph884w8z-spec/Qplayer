@@ -81,7 +81,8 @@ data class EmbyPlaybackPlan(
     val streamInfo: PlayStreamInfo,
     val serverSubtitles: List<SubtitleTrack>,
     val directPlayCount: Int,
-    val transcodeCount: Int
+    val transcodeCount: Int,
+    val diagnosticSummary: String = ""
 )
 
 /**
@@ -286,6 +287,88 @@ object EmbyUrlHelper {
  */
 object EmbyPlaybackPlanner {
 
+    private const val MAX_DIRECT_BITRATE = 200_000_000
+    private const val DIRECT_VIDEO_CONTAINERS =
+        "mkv,mp4,m4v,mov,ts,m2ts,mts,webm,avi,flv,wmv,asf,mpg,mpeg,vob,ogv,3gp"
+    private const val DIRECT_VIDEO_CODECS =
+        "h264,hevc,h265,vp9,vp8,av1,mpeg4,mpeg2video,vc1,mjpeg,dvhe,dvh1"
+    private const val DIRECT_AUDIO_CODECS =
+        "aac,mp3,ac3,eac3,dts,dca,truehd,flac,opus,vorbis,pcm,pcm_s16le,pcm_s24le,pcm_s32le,alac,mlp,mp2"
+    private const val DIRECT_AUDIO_CONTAINERS =
+        "mp3,aac,m4a,flac,opus,ogg,wav,alac,ac3,eac3,dts"
+
+    private val EMBED_SUBTITLE_FORMATS = listOf(
+        "srt", "subrip", "ass", "ssa", "vtt", "webvtt",
+        "pgssub", "dvdsub", "dvbsub", "mov_text", "tx3g", "sup", "eia_608", "eia_708"
+    )
+    private val EXTERNAL_SUBTITLE_FORMATS = listOf(
+        "srt", "subrip", "vtt", "webvtt", "ass", "ssa"
+    )
+
+    /**
+     * Builds a complete Emby `PlaybackInfo` POST body with explicit Direct Play containers/codecs
+     * and embedded+external subtitle capabilities so Emby 4.7/4.8+ servers and reverse proxies
+     * prefer Direct Play instead of forcing unnecessary HLS transcoding.
+     */
+    fun buildPlaybackInfoRequestBody(userId: String): String {
+        val subtitleProfiles = JSONArray().apply {
+            for (fmt in EMBED_SUBTITLE_FORMATS) {
+                put(JSONObject().put("Format", fmt).put("Method", "Embed"))
+            }
+            for (fmt in EXTERNAL_SUBTITLE_FORMATS) {
+                put(JSONObject().put("Format", fmt).put("Method", "External"))
+            }
+        }
+        val deviceProfile = JSONObject().apply {
+            put("Name", "Qplayer Android TV")
+            put("MaxStreamingBitrate", MAX_DIRECT_BITRATE)
+            put("MaxStaticBitrate", MAX_DIRECT_BITRATE)
+            put("MusicStreamingTranscodingBitrate", 384_000)
+            put(
+                "DirectPlayProfiles",
+                JSONArray()
+                    .put(
+                        JSONObject()
+                            .put("Container", DIRECT_VIDEO_CONTAINERS)
+                            .put("Type", "Video")
+                            .put("VideoCodec", DIRECT_VIDEO_CODECS)
+                            .put("AudioCodec", DIRECT_AUDIO_CODECS)
+                    )
+                    .put(
+                        JSONObject()
+                            .put("Container", DIRECT_AUDIO_CONTAINERS)
+                            .put("Type", "Audio")
+                    )
+            )
+            put(
+                "TranscodingProfiles",
+                JSONArray().put(
+                    JSONObject()
+                        .put("Container", "ts")
+                        .put("Type", "Video")
+                        .put("VideoCodec", "h264")
+                        .put("AudioCodec", "aac")
+                        .put("Protocol", "hls")
+                        .put("MaxAudioChannels", "2")
+                        .put("CopyTimestamps", true)
+                )
+            )
+            put("SubtitleProfiles", subtitleProfiles)
+        }
+        return JSONObject().apply {
+            if (userId.isNotBlank()) put("UserId", userId)
+            put("MaxStreamingBitrate", MAX_DIRECT_BITRATE)
+            put("EnableDirectPlay", true)
+            put("EnableDirectStream", true)
+            put("EnableTranscoding", true)
+            put("AllowVideoStreamCopy", true)
+            put("AllowAudioStreamCopy", true)
+            put("AutoOpenLiveStream", true)
+            put("IsPlayback", true)
+            put("DeviceProfile", deviceProfile)
+        }.toString()
+    }
+
     fun buildPlaybackPlan(
         jsonStr: String,
         recordId: String,
@@ -302,6 +385,7 @@ object EmbyPlaybackPlanner {
         val transcodeVariants = ArrayList<VideoVariant>()
         val subtitles = ArrayList<SubtitleTrack>()
         val seenSubUrls = HashSet<String>()
+        val diagItems = ArrayList<String>()
 
         for (idx in 0 until sources.length()) {
             val ms = sources.optJSONObject(idx) ?: continue
@@ -393,16 +477,31 @@ object EmbyPlaybackPlanner {
 
             val supportsDirectPlay = ms.optBoolean("SupportsDirectPlay", true)
             val supportsDirectStream = ms.optBoolean("SupportsDirectStream", true)
-            if (supportsDirectPlay || supportsDirectStream) {
-                val directUrl = EmbyUrlHelper.buildApiUrl(
-                    endpoint = endpoint,
-                    apiPath = "Videos/$embyItemId/stream",
-                    query = linkedMapOf(
-                        "Static" to "true",
-                        "MediaSourceId" to msId,
-                        "DeviceId" to deviceId
+            val directStreamRaw = ms.optString("DirectStreamUrl", "").trim()
+            val transcodeRaw = ms.optString("TranscodingUrl", "").trim()
+            val supportsTranscode = ms.optBoolean("SupportsTranscoding", true)
+            val tcReason = extractQueryParam(transcodeRaw, "TranscodeReasons")
+            diagItems.add(
+                "ms#$idx(c=$container,v=$vCodec,a=$aCodec,${width}x${height},hdr=$isHdr," +
+                    "dp=$supportsDirectPlay,ds=$supportsDirectStream,tc=$supportsTranscode," +
+                    "hasDirectUrl=${directStreamRaw.isNotBlank()},hasTcUrl=${transcodeRaw.isNotBlank()}" +
+                    "${if (tcReason.isNotBlank()) ",tcReason=$tcReason" else ""})"
+            )
+
+            if (supportsDirectPlay || supportsDirectStream || directStreamRaw.isNotBlank()) {
+                val directUrl = if (directStreamRaw.isNotBlank()) {
+                    EmbyUrlHelper.resolveRelativeOrAbsoluteUrl(endpoint, directStreamRaw)
+                } else {
+                    EmbyUrlHelper.buildApiUrl(
+                        endpoint = endpoint,
+                        apiPath = "Videos/$embyItemId/stream",
+                        query = linkedMapOf(
+                            "Static" to "true",
+                            "MediaSourceId" to msId,
+                            "DeviceId" to deviceId
+                        )
                     )
-                )
+                }
                 directVariants.add(
                     VideoVariant(
                         resolution = if (idx == 0) "original" else "emby_v$idx",
@@ -422,8 +521,6 @@ object EmbyPlaybackPlanner {
                 )
             }
 
-            val transcodeRaw = ms.optString("TranscodingUrl", "").trim()
-            val supportsTranscode = ms.optBoolean("SupportsTranscoding", true)
             if (transcodeRaw.isNotBlank() || supportsTranscode) {
                 val hlsUrl = if (transcodeRaw.isNotBlank()) {
                     EmbyUrlHelper.resolveRelativeOrAbsoluteUrl(endpoint, transcodeRaw)
@@ -506,6 +603,10 @@ object EmbyPlaybackPlanner {
         val allVariants = (directVariants + transcodeVariants).distinctBy { it.url }
         require(allVariants.isNotEmpty()) { "Emby 服务器未返回可用的播放地址" }
 
+        val diagSummary = "sources=${sources.length()} direct=${directVariants.size} " +
+            "transcode=${transcodeVariants.size} selected=${allVariants.first().resolution} " +
+            "[${diagItems.joinToString("; ")}]"
+
         return EmbyPlaybackPlan(
             playSessionId = playSessionId,
             streamInfo = PlayStreamInfo(
@@ -517,8 +618,25 @@ object EmbyPlaybackPlanner {
             ),
             serverSubtitles = subtitles,
             directPlayCount = directVariants.size,
-            transcodeCount = transcodeVariants.size
+            transcodeCount = transcodeVariants.size,
+            diagnosticSummary = diagSummary
         )
+    }
+
+    private fun extractQueryParam(rawUrl: String, paramName: String): String {
+        val qIdx = rawUrl.indexOf('?')
+        if (qIdx < 0) return ""
+        val query = rawUrl.substring(qIdx + 1).substringBefore('#')
+        for (pair in query.split('&')) {
+            val eq = pair.indexOf('=')
+            if (eq <= 0) continue
+            if (pair.substring(0, eq).equals(paramName, ignoreCase = true)) {
+                return runCatching { java.net.URLDecoder.decode(pair.substring(eq + 1), "UTF-8") }
+                    .getOrDefault(pair.substring(eq + 1))
+                    .take(120)
+            }
+        }
+        return ""
     }
 }
 
@@ -1202,45 +1320,16 @@ class EmbyClient(private val store: AppStore) {
         val client = buildPinnedClient(resolveFingerprint(record, null))
         val devId = deviceId()
 
-        val profileJson = JSONObject().apply {
-            put(
-                "DeviceProfile",
-                JSONObject().apply {
-                    put("MaxStreamingBitrate", 120_000_000)
-                    put(
-                        "DirectPlayProfiles",
-                        JSONArray()
-                            .put(JSONObject().put("Type", "Video"))
-                            .put(JSONObject().put("Type", "Audio"))
-                    )
-                    put(
-                        "TranscodingProfiles",
-                        JSONArray().put(
-                            JSONObject()
-                                .put("Container", "ts")
-                                .put("Type", "Video")
-                                .put("VideoCodec", "h264")
-                                .put("AudioCodec", "aac")
-                                .put("Protocol", "hls")
-                                .put("MaxAudioChannels", "2")
-                        )
-                    )
-                    put(
-                        "SubtitleProfiles",
-                        JSONArray()
-                            .put(JSONObject().put("Format", "srt").put("Method", "External"))
-                            .put(JSONObject().put("Format", "vtt").put("Method", "External"))
-                            .put(JSONObject().put("Format", "ass").put("Method", "External"))
-                            .put(JSONObject().put("Format", "ssa").put("Method", "External"))
-                    )
-                }
-            )
-        }.toString()
+        val profileJson = EmbyPlaybackPlanner.buildPlaybackInfoRequestBody(record.embyUserId)
 
         val url = EmbyUrlHelper.buildApiUrl(
             endpoint = endpoint,
             apiPath = "Items/$embyItemId/PlaybackInfo",
-            query = linkedMapOf("UserId" to record.embyUserId)
+            query = linkedMapOf(
+                "UserId" to record.embyUserId,
+                "IsPlayback" to "true",
+                "AutoOpenLiveStream" to "true"
+            )
         )
         val req = Request.Builder()
             .url(url)
@@ -1252,7 +1341,11 @@ class EmbyClient(private val store: AppStore) {
 
         val (code, body) = executeRequest(client, req)
         when (code) {
-            in 200..299 -> EmbyPlaybackPlanner.buildPlaybackPlan(body, record.id, embyItemId, endpoint, devId)
+            in 200..299 -> EmbyPlaybackPlanner.buildPlaybackPlan(body, record.id, embyItemId, endpoint, devId).also { plan ->
+                runCatching {
+                    android.util.Log.w("EmbyPlayback", "PlaybackInfo item=$embyItemId ${plan.diagnosticSummary}")
+                }
+            }
             401, 403 -> throw EmbyAuthException("Emby 登录已失效（HTTP $code），请重新登录", tokenExpired = true)
             else -> throw Exception("获取 Emby 播放信息失败（HTTP $code）")
         }
