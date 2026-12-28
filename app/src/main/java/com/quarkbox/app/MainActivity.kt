@@ -1068,7 +1068,6 @@ private fun QuarkBoxRootApp(debugUpdateApiUrl: String? = null) {
                                 rlNavDownAction?.invoke()
                                 true
                             }
-                            else -> false
                         }
                     },
                     navFocusRequester = navFocusRequester,

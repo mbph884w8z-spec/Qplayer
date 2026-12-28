@@ -627,7 +627,7 @@ fun ResourceLibraryScreen(
                             }
                         )
                         isEmbyCard -> {
-                            val recId = src.recordId!!
+                            val recId = src.recordId
                             listOf(
                                 ContextMenuItem("emby_manage", "管理分区与连接", Icons.Rounded.FolderOpen) {
                                     activeMenu = null
@@ -646,7 +646,7 @@ fun ResourceLibraryScreen(
                             )
                         }
                         isWebDavCard || isSmbCard -> {
-                            val recId = src.recordId!!
+                            val recId = src.recordId
                             val provKey = if (isSmbCard) smbProviderKey(recId) else webDavProviderKey(recId)
                             val presetType = if (isSmbCard) RlSourceKey.SMB else RlSourceKey.WEBDAV
                             listOf(

@@ -6976,35 +6976,6 @@ private fun GlassEpisodeChip(
     }
 }
 
-@Composable
-private fun SmallOffsetChip(label: String, onClick: () -> Unit) {
-    Text(
-        text = label,
-        color = ObsidianColors.TextPrimary,
-        fontSize = 11.sp,
-        fontWeight = FontWeight.Medium,
-        modifier = Modifier
-            .clip(RoundedCornerShape(6.dp))
-            .background(ObsidianColors.SurfaceElevated)
-            .clickable(onClick = onClick)
-            .tvFocusHighlight(scaleWhenFocused = 1.08f, cornerRadius = 6.dp)
-            .padding(horizontal = 7.dp, vertical = 4.dp)
-    )
-}
-
-private fun pickBestSubtitleForFile(subs: List<SubtitleTrack>, file: MediaFile?): SubtitleTrack? {
-    if (subs.isEmpty()) return null
-    if (file == null) return subs.firstOrNull { it.isDefault } ?: subs.first()
-    val ep = file.episode
-    if (ep != null) {
-        val epToken = Regex("""(?:[Ee][Pp]?0?$ep\b|第\s*0?$ep\s*[集话話])""")
-        subs.firstOrNull { epToken.containsMatchIn(it.name) }?.let { return it }
-    }
-    val base = file.name.substringBeforeLast('.').lowercase()
-    subs.firstOrNull { it.name.lowercase().startsWith(base.take(18)) }?.let { return it }
-    return subs.firstOrNull { it.isDefault } ?: subs.first()
-}
-
 // ==================== 3.6 媒体信息解析辅助（真实数据优先，拿不到不显示） ====================
 
 /** 媒体信息分组：组名 + 标签-值行 */
@@ -7032,8 +7003,7 @@ private fun parseBitDepth(codecs: String?): String? {
     return null
 }
 
-/** HDR 类型：区分 杜比视界 / HDR10 / HLG / SDR，识别不出不显示 */
-/** HDR 类型：只依据真实元数据判定，并标注依据——
+/** HDR 类型：只依据真实元数据判定——
  *  杜比视界 = 编码串带 dvh/dvhe/dva1；HDR10 = 传递函数 PQ(ST2084)；HLG = ARIB STD-B67。
  *  传递函数拿不到就返回 null（不显示），绝不按 BT.2020 色域反推 HDR10。 */
 private fun parseBasicDynamicRangeLabel(
@@ -7193,38 +7163,38 @@ private fun containerFromName(name: String?): String? {
 private fun decodeKind(decoderName: String): String =
     if (PlaybackDiagnosticLog.isSoftwareDecoderName(decoderName)) "软解" else "硬解"
 
-/** v73：在线字幕时间轴偏差浮层内的 tvOS 胶囊动作键（聚焦纯白底深色字）。 */
+/** 播放页浮层内共用的 tvOS 胶囊动作键（时间轴偏差 / 弱网等待提示共用，聚焦纯白底深色字）。 */
 @Composable
 private fun SubtitleActionChip(
     label: String,
     emphasized: Boolean,
-    onClick: () -> Unit
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+    focusEnabled: Boolean = true
 ) {
     val interaction = remember { MutableInteractionSource() }
     val focused by interaction.collectIsFocusedAsState()
     val shape = RoundedCornerShape(50)
     val bg = when {
         focused -> Color.White
-        emphasized -> Color.White.copy(alpha = 0.18f)
-        else -> Color.White.copy(alpha = 0.08f)
+        emphasized -> Color.White.copy(alpha = 0.20f)
+        else -> Color.White.copy(alpha = 0.09f)
     }
-    val fg = when {
-        focused -> Color(0xFF12151C)
-        else -> Color.White
-    }
+    val fg = if (focused) Color(0xFF12151C) else Color.White
     Box(
         contentAlignment = Alignment.Center,
-        modifier = Modifier
+        modifier = modifier
             .clip(shape)
             .background(bg)
             .border(
                 1.dp,
-                if (focused) Color.White else Color.White.copy(alpha = if (emphasized) 0.30f else 0.14f),
+                if (focused) Color.White else Color.White.copy(alpha = if (emphasized) 0.34f else 0.16f),
                 shape
             )
-            .focusable(interactionSource = interaction)
+            .focusProperties { canFocus = focusEnabled }
+            .focusable(enabled = focusEnabled, interactionSource = interaction)
             .onPreviewKeyEvent { ev ->
-                if (ev.type == KeyEventType.KeyDown &&
+                if (focusEnabled && ev.type == KeyEventType.KeyDown &&
                     (ev.key == Key.DirectionCenter || ev.key == Key.Enter || ev.key == Key.NumPadEnter)
                 ) {
                     onClick()
@@ -7234,7 +7204,7 @@ private fun SubtitleActionChip(
                 }
             }
             .clickable(interactionSource = interaction, indication = null, onClick = onClick)
-            .padding(horizontal = 12.dp, vertical = 6.dp)
+            .padding(horizontal = 13.dp, vertical = 7.dp)
     ) {
         Text(
             text = label,
@@ -7292,7 +7262,7 @@ private fun SlowNetworkWaitBanner(
                     overflow = TextOverflow.Ellipsis
                 )
             }
-            SlowNetworkActionChip(
+            SubtitleActionChip(
                 label = "继续等待",
                 emphasized = true,
                 focusEnabled = focusEnabled,
@@ -7300,7 +7270,7 @@ private fun SlowNetworkWaitBanner(
                 modifier = Modifier.focusRequester(waitFocusRequester)
             )
             if (canManualDegrade) {
-                SlowNetworkActionChip(
+                SubtitleActionChip(
                     label = "手动降级",
                     emphasized = false,
                     focusEnabled = focusEnabled,
@@ -7308,57 +7278,5 @@ private fun SlowNetworkWaitBanner(
                 )
             }
         }
-    }
-}
-
-@Composable
-private fun SlowNetworkActionChip(
-    label: String,
-    emphasized: Boolean,
-    focusEnabled: Boolean,
-    onClick: () -> Unit,
-    modifier: Modifier = Modifier
-) {
-    val interaction = remember { MutableInteractionSource() }
-    val focused by interaction.collectIsFocusedAsState()
-    val shape = RoundedCornerShape(50)
-    val bg = when {
-        focused -> Color.White
-        emphasized -> Color.White.copy(alpha = 0.20f)
-        else -> Color.White.copy(alpha = 0.09f)
-    }
-    val fg = if (focused) Color(0xFF12151C) else Color.White
-    Box(
-        contentAlignment = Alignment.Center,
-        modifier = modifier
-            .clip(shape)
-            .background(bg)
-            .border(
-                1.dp,
-                if (focused) Color.White else Color.White.copy(alpha = if (emphasized) 0.34f else 0.16f),
-                shape
-            )
-            .focusProperties { canFocus = focusEnabled }
-            .focusable(enabled = focusEnabled, interactionSource = interaction)
-            .onPreviewKeyEvent { ev ->
-                if (focusEnabled && ev.type == KeyEventType.KeyDown &&
-                    (ev.key == Key.DirectionCenter || ev.key == Key.Enter || ev.key == Key.NumPadEnter)
-                ) {
-                    onClick()
-                    true
-                } else {
-                    false
-                }
-            }
-            .clickable(interactionSource = interaction, indication = null, onClick = onClick)
-            .padding(horizontal = 13.dp, vertical = 7.dp)
-    ) {
-        Text(
-            text = label,
-            color = fg,
-            style = MaterialTheme.typography.labelMedium,
-            fontWeight = if (focused || emphasized) FontWeight.SemiBold else FontWeight.Medium,
-            maxLines = 1
-        )
     }
 }

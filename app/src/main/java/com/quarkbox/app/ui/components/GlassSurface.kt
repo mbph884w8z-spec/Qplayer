@@ -118,7 +118,7 @@ fun GlassSurface(
                 // 增强档（API 31+）：Kyant backdrop 真采样。
                 // 31/32 = vibrancy + 系统模糊；33+ 追加 AGSL lens 折射 + 色散。
                 useEnhanced -> Modifier.drawBackdrop(
-                    backdrop = effectiveBackdrop!!,
+                    backdrop = effectiveBackdrop,
                     shape = { shape },
                     effects = {
                         vibrancy()
