@@ -17,8 +17,11 @@ data class DeviceVideoCapabilities(
     val hasDolbyVisionDecoder: Boolean = false,
     val supportedDvProfiles: Set<DolbyVisionProfile> = emptySet(),
     val hasHevcMain10HardwareDecoder: Boolean = true,
+    val hasAv1HardwareDecoder: Boolean = true,
+    val hasVp9HardwareDecoder: Boolean = true,
     val hasSoftwareHevcDecoder: Boolean = false,
-    val hasSoftwareAvcDecoder: Boolean = false
+    val hasSoftwareAvcDecoder: Boolean = false,
+    val hasSoftwareAv1Decoder: Boolean = false
 ) {
     /**
      * Returns true ONLY when the probe explicitly confirms the given DV [profile] is unsupported.
@@ -40,6 +43,18 @@ sealed interface PrecheckDecision {
     data object None : PrecheckDecision
     data class StartHdr10BaseLayer(val profile: DolbyVisionProfile, val reason: String) : PrecheckDecision
     data class StartTranscode(val profile: DolbyVisionProfile, val reason: String) : PrecheckDecision
+    data class StartSoftwareDecode(val reason: String) : PrecheckDecision
+}
+
+/**
+ * Outcome of first-frame stall watchdog evaluation: strictly separates decode/render failure
+ * (auto-degrade) from slow network buffering (never auto-degrade; prompt user to keep waiting
+ * or downgrade manually).
+ */
+enum class FirstFrameTimeoutAction {
+    AUTO_DEGRADE,
+    SLOW_NETWORK_WAIT_PROMPT,
+    IGNORE
 }
 
 /**
@@ -137,6 +152,107 @@ object PlaybackFallbackEngine {
             }
             else -> PrecheckDecision.None
         }
+    }
+
+    /**
+     * Extended pre-check covering Dolby Vision AND other provably unsupported formats (e.g. AV1
+     * without HW decoder, 10-bit HEVC without Main10 HW decoder, or Media3 track-level
+     * FORMAT_EXCEEDS_CAPABILITIES / FORMAT_UNSUPPORTED_SUBTYPE) so known-unsupported tracks skip
+     * immediately at track discovery instead of waiting for first-frame timeout.
+     */
+    fun evaluateTrackPrecheck(
+        mimeType: String?,
+        codecs: String?,
+        width: Int,
+        height: Int,
+        trackSupportUnsupported: Boolean,
+        capabilities: DeviceVideoCapabilities,
+        isQuarkOriginal: Boolean,
+        quarkOriginalMode: String,
+        hasTranscodeFallback: Boolean,
+        precheckDisabledForSession: Boolean = false
+    ): PrecheckDecision {
+        if (precheckDisabledForSession) return PrecheckDecision.None
+
+        val dvProfile = DolbyVisionProfileDetector.detect(codecs, mimeType)
+        if (dvProfile != DolbyVisionProfile.NONE) {
+            val dvDecision = evaluatePrecheck(
+                profile = dvProfile,
+                capabilities = capabilities,
+                isQuarkOriginal = isQuarkOriginal,
+                quarkOriginalMode = quarkOriginalMode,
+                hasTranscodeFallback = hasTranscodeFallback,
+                precheckDisabledForSession = false
+            )
+            if (dvDecision != PrecheckDecision.None) return dvDecision
+            // If Media3 already marked the DV track unsupported even when MediaCodecList was ambiguous:
+            if (trackSupportUnsupported) {
+                val profLabel = DolbyVisionProfileDetector.profileDisplayLabel(dvProfile).ifBlank { "杜比视界" }
+                if (DolbyVisionProfileDetector.supportsHdr10BaseLayer(dvProfile)) {
+                    return PrecheckDecision.StartHdr10BaseLayer(
+                        profile = dvProfile,
+                        reason = "轨道预检确认设备不支持 $profLabel，直切 HDR10 基础层"
+                    )
+                }
+                val mode = QuarkOriginalMode.normalize(quarkOriginalMode)
+                if (!(isQuarkOriginal && mode == QuarkOriginalMode.ONLY) && hasTranscodeFallback) {
+                    return PrecheckDecision.StartTranscode(
+                        profile = dvProfile,
+                        reason = "轨道预检确认设备不支持 $profLabel 且无基础层，直切转码播放"
+                    )
+                }
+            }
+            return PrecheckDecision.None
+        }
+
+        val mime = mimeType.orEmpty().trim().lowercase(Locale.US)
+        val codecLower = codecs.orEmpty().trim().lowercase(Locale.US)
+        val mode = QuarkOriginalMode.normalize(quarkOriginalMode)
+        val isHighRes = width > AUTO_SW_MAX_WIDTH || height > AUTO_SW_MAX_HEIGHT
+
+        val unsupportedLabel: String? = when {
+            (mime == MimeTypes.VIDEO_AV1 || codecLower.startsWith("av01")) &&
+                ((capabilities.probeSucceeded && !capabilities.hasAv1HardwareDecoder &&
+                    (isHighRes || !capabilities.hasSoftwareAv1Decoder)) || trackSupportUnsupported) ->
+                "AV1"
+            (mime == MimeTypes.VIDEO_H265 || codecLower.startsWith("hvc1") || codecLower.startsWith("hev1")) &&
+                isHevc10BitCodec(codecLower) &&
+                ((capabilities.probeSucceeded && !capabilities.hasHevcMain10HardwareDecoder) || trackSupportUnsupported) ->
+                "HEVC 10-bit"
+            (mime == MimeTypes.VIDEO_VP9 || codecLower.startsWith("vp09")) &&
+                ((capabilities.probeSucceeded && !capabilities.hasVp9HardwareDecoder && isHighRes) || trackSupportUnsupported) ->
+                "VP9"
+            trackSupportUnsupported && mime.startsWith("video/") ->
+                mime.removePrefix("video/").uppercase(Locale.US)
+            else -> null
+        }
+
+        if (unsupportedLabel == null) return PrecheckDecision.None
+        if (isQuarkOriginal && mode == QuarkOriginalMode.ONLY) return PrecheckDecision.None
+        if (hasTranscodeFallback) {
+            return PrecheckDecision.StartTranscode(
+                profile = DolbyVisionProfile.NONE,
+                reason = "预检确认设备不支持 $unsupportedLabel 硬解，直切转码播放"
+            )
+        }
+        val canSw = isEligibleForAutoSoftwareDecode(width, height) && when {
+            mime == MimeTypes.VIDEO_H264 -> capabilities.hasSoftwareAvcDecoder
+            mime == MimeTypes.VIDEO_AV1 -> capabilities.hasSoftwareAv1Decoder
+            else -> capabilities.hasSoftwareHevcDecoder
+        }
+        if (canSw) {
+            return PrecheckDecision.StartSoftwareDecode(
+                reason = "预检确认设备不支持 $unsupportedLabel 硬解（≤1080p），直切软解"
+            )
+        }
+        return PrecheckDecision.None
+    }
+
+    private fun isHevc10BitCodec(codecLower: String): Boolean {
+        if (codecLower.isBlank()) return false
+        return codecLower.startsWith("hvc1.2.") ||
+            codecLower.startsWith("hev1.2.") ||
+            codecLower.contains("main10")
     }
 
     /**
@@ -240,15 +356,32 @@ object PlaybackFallbackEngine {
     }
 
     /**
-     * Decides whether a Level 1 buffering timeout should trigger decode escalation or is merely
-     * slow network loading.
-     *
-     * Escalates when:
-     *  - Already in Level 2 / Level 3 / SW fallback (always time-bounded), OR
-     *  - Player reached STATE_READY without rendering a video frame (decoder hung), OR
-     *  - Player has buffered data ahead (>= 500ms) or already observed a video codec error, OR
-     *  - Non-measurable source (SMB/local) failed to produce any frame within timeout, OR
-     *  - Measurable source stalled with 0 pull throughput for the full timeout window while no frame appeared.
+     * Classifies a first-frame stall timeout into either:
+     *  - [FirstFrameTimeoutAction.AUTO_DEGRADE]: decoder/render failure (STATE_READY without frame,
+     *    observed video codec error, or enough buffered data >= 500ms without rendering a frame).
+     *  - [FirstFrameTimeoutAction.SLOW_NETWORK_WAIT_PROMPT]: buffering startup timeout because not
+     *    enough stream data has arrived yet (< 500ms buffered and no codec error) — NEVER
+     *    auto-degrade; extend wait and let the user choose "继续等待 / 手动降级".
+     *  - [FirstFrameTimeoutAction.IGNORE]: terminal diagnostic panel state.
+     */
+    fun classifyFirstFrameTimeout(
+        stage: PlaybackFallbackStage,
+        isReadyWithoutFrame: Boolean,
+        bufferedAheadMs: Long,
+        hadVideoCodecError: Boolean
+    ): FirstFrameTimeoutAction {
+        if (stage == PlaybackFallbackStage.DIAGNOSTIC_PANEL) return FirstFrameTimeoutAction.IGNORE
+        if (isReadyWithoutFrame || hadVideoCodecError) return FirstFrameTimeoutAction.AUTO_DEGRADE
+        if (bufferedAheadMs >= PlaybackErrorClassifier.EMPTY_BUFFER_THRESHOLD_MS) {
+            return FirstFrameTimeoutAction.AUTO_DEGRADE
+        }
+        // Data has not reached startup buffer threshold and no decode error occurred -> slow network.
+        return FirstFrameTimeoutAction.SLOW_NETWORK_WAIT_PROMPT
+    }
+
+    /**
+     * Legacy boolean wrapper kept for callers/tests: returns true ONLY when the timeout is a
+     * confirmed decode/render failure that should auto-degrade, never for slow-network buffering.
      */
     fun shouldEscalateFirstFrameTimeout(
         stage: PlaybackFallbackStage,
@@ -258,13 +391,16 @@ object PlaybackFallbackEngine {
         pullBps: Long,
         hadVideoCodecError: Boolean
     ): Boolean {
-        if (stage == PlaybackFallbackStage.DIAGNOSTIC_PANEL) return false
-        if (stage != PlaybackFallbackStage.DV_NATIVE) return true
-        if (isReadyWithoutFrame || hadVideoCodecError) return true
-        if (bufferedAheadMs >= PlaybackErrorClassifier.EMPTY_BUFFER_THRESHOLD_MS) return true
-        if (!pullRateMeasurable) return true
-        // Actively pulling network bytes with empty buffer -> genuine slow network download, don't mis-downgrade.
-        return pullBps <= 0L
+        @Suppress("UNUSED_VARIABLE")
+        val unusedMeasurable = pullRateMeasurable
+        @Suppress("UNUSED_VARIABLE")
+        val unusedPull = pullBps
+        return classifyFirstFrameTimeout(
+            stage = stage,
+            isReadyWithoutFrame = isReadyWithoutFrame,
+            bufferedAheadMs = bufferedAheadMs,
+            hadVideoCodecError = hadVideoCodecError
+        ) == FirstFrameTimeoutAction.AUTO_DEGRADE
     }
 
     /**
@@ -316,8 +452,11 @@ object AndroidDeviceVideoCapabilityProbe {
             var hasDv = false
             val dvProfiles = HashSet<DolbyVisionProfile>()
             var hasHevcMain10Hw = false
+            var hasAv1Hw = false
+            var hasVp9Hw = false
             var hasSwHevc = false
             var hasSwAvc = false
+            var hasSwAv1 = false
 
             for (info in list.codecInfos) {
                 if (info.isEncoder) continue
@@ -358,6 +497,10 @@ object AndroidDeviceVideoCapabilityProbe {
                         }
                     } else if (mime == MimeTypes.VIDEO_H264 && isSw) {
                         hasSwAvc = true
+                    } else if (mime == MimeTypes.VIDEO_AV1) {
+                        if (isSw) hasSwAv1 = true else hasAv1Hw = true
+                    } else if (mime == MimeTypes.VIDEO_VP9 && !isSw) {
+                        hasVp9Hw = true
                     }
                 }
             }
@@ -367,8 +510,11 @@ object AndroidDeviceVideoCapabilityProbe {
                 hasDolbyVisionDecoder = hasDv,
                 supportedDvProfiles = dvProfiles,
                 hasHevcMain10HardwareDecoder = hasHevcMain10Hw,
+                hasAv1HardwareDecoder = hasAv1Hw,
+                hasVp9HardwareDecoder = hasVp9Hw,
                 hasSoftwareHevcDecoder = hasSwHevc,
-                hasSoftwareAvcDecoder = hasSwAvc
+                hasSoftwareAvcDecoder = hasSwAvc,
+                hasSoftwareAv1Decoder = hasSwAv1
             )
         }.getOrElse {
             DeviceVideoCapabilities(probeSucceeded = false)

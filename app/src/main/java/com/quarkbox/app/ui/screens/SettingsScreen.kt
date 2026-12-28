@@ -53,6 +53,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -101,6 +102,7 @@ import com.quarkbox.app.ui.library.SourceBrandLogo
 import com.quarkbox.app.ui.theme.AdaptiveLayout
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 /**
  * 设置页（tvOS 液态玻璃统一风格）：
@@ -550,6 +552,128 @@ private fun SettingsPlayCategory(
 
     Spacer(Modifier.height(18.dp))
 
+    SettingsGroupSection(title = "缓冲与磁盘预缓存") {
+        val bufCtx = LocalContext.current
+        val bufScope = rememberCoroutineScope()
+        val curTierId = com.quarkbox.app.player.BufferTier.normalizeId(prefs.bufferTier)
+        val resolvedPlan = remember(curTierId) {
+            com.quarkbox.app.player.PlayerBufferConfig.resolvePlanForCacheDir(
+                requestedTierId = curTierId,
+                cacheDir = bufCtx.cacheDir
+            )
+        }
+        var precacheBytes by remember { mutableLongStateOf(com.quarkbox.app.data.LocalStreamProxy.currentDiskCacheUsageBytes()) }
+        var clearingPrecache by remember { mutableStateOf(false) }
+
+        Column(modifier = Modifier.padding(horizontal = 16.dp, vertical = 14.dp)) {
+            Text(
+                text = "播放缓冲档位",
+                color = LibraryColors.TextPrimary,
+                fontSize = 14.sp,
+                fontWeight = FontWeight.Medium
+            )
+            Spacer(Modifier.height(4.dp))
+            Text(
+                text = "磁盘预缓存仅覆盖夸克原画与 115 原画（Emby / WebDAV / SMB 保持直连）；起播 500ms / 恢复 3s / 回退 15s 不变；暂停时自动预载到窗口满即停",
+                color = LibraryColors.TextSecondary,
+                fontSize = 12.sp
+            )
+            if (!resolvedPlan.downgradeNotice.isNullOrBlank()) {
+                Spacer(Modifier.height(6.dp))
+                Text(
+                    text = "当前自动降档提示：${resolvedPlan.downgradeNotice}",
+                    color = Color(0xFFFFC857),
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.Medium
+                )
+            } else {
+                Spacer(Modifier.height(6.dp))
+                Text(
+                    text = "当前生效：${resolvedPlan.formatSummaryLabel()}",
+                    color = LibraryColors.TextSecondary,
+                    fontSize = 12.sp
+                )
+            }
+            Spacer(Modifier.height(10.dp))
+            val tierOptions = listOf(
+                com.quarkbox.app.player.BufferTier.STANDARD to "标准（内存 128MB）",
+                com.quarkbox.app.player.BufferTier.ENHANCED to "增强（内存 256MB · 默认）",
+                com.quarkbox.app.player.BufferTier.LARGE to "大缓冲（内存 256MB + 磁盘 1GB）",
+                com.quarkbox.app.player.BufferTier.EXTREME to "极致（内存 256MB + 磁盘 2GB）"
+            )
+            LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                items(tierOptions.size) { idx ->
+                    val (tier, label) = tierOptions[idx]
+                    SettingsGlassChoicePill(
+                        label = label,
+                        selected = curTierId == tier.id,
+                        onClick = {
+                            val planCheck = com.quarkbox.app.player.PlayerBufferConfig.resolvePlanForCacheDir(
+                                requestedTierId = tier.id,
+                                cacheDir = bufCtx.cacheDir
+                            )
+                            onUpdatePrefs { it.copy(bufferTier = tier.id) }
+                            val toastText = planCheck.downgradeNotice
+                                ?: "已切换为「${tier.label}（${tier.shortSummary}）」，下次播放生效"
+                            android.widget.Toast.makeText(
+                                bufCtx,
+                                toastText,
+                                android.widget.Toast.LENGTH_LONG
+                            ).show()
+                        }
+                    )
+                }
+            }
+        }
+        SettingsHairlineDivider()
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween,
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 16.dp, vertical = 14.dp)
+        ) {
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    text = "磁盘预缓存占用",
+                    color = LibraryColors.TextPrimary,
+                    fontSize = 14.sp,
+                    fontWeight = FontWeight.Medium
+                )
+                Spacer(Modifier.height(2.dp))
+                val usageText = if (precacheBytes <= 0L) "0 MB" else com.quarkbox.app.player.PlayerBufferConfig.formatSizeGb(precacheBytes)
+                Text(
+                    text = "当前占用：$usageText · 退出、播完、切集及下次启动均会自动清理",
+                    color = LibraryColors.TextSecondary,
+                    fontSize = 12.sp
+                )
+            }
+            Spacer(Modifier.width(12.dp))
+            SettingsActionPill(
+                label = if (clearingPrecache) "清理中…" else "清除预缓存（${if (precacheBytes <= 0L) "0 MB" else com.quarkbox.app.player.PlayerBufferConfig.formatSizeGb(precacheBytes)}）",
+                enabled = !clearingPrecache,
+                onClick = {
+                    clearingPrecache = true
+                    bufScope.launch {
+                        val freed = withContext(kotlinx.coroutines.Dispatchers.IO) {
+                            com.quarkbox.app.data.LocalStreamProxy.clearAllDiskCache()
+                        }
+                        precacheBytes = com.quarkbox.app.data.LocalStreamProxy.currentDiskCacheUsageBytes()
+                        clearingPrecache = false
+                        val freedTxt = if (freed <= 0L) "0 MB" else com.quarkbox.app.player.PlayerBufferConfig.formatSizeGb(freed)
+                        android.widget.Toast.makeText(
+                            bufCtx,
+                            "已清除预缓存（释放 $freedTxt）",
+                            android.widget.Toast.LENGTH_SHORT
+                        ).show()
+                    }
+                }
+            )
+        }
+    }
+
+    Spacer(Modifier.height(18.dp))
+
     SettingsGroupSection(title = "音频输出") {
         val audioCtx = LocalContext.current
         Column(modifier = Modifier.padding(horizontal = 16.dp, vertical = 14.dp)) {
@@ -888,8 +1012,8 @@ private fun SettingsLibraryCategory(
         )
         SettingsHairlineDivider()
         SettingsGlassToggleRow(
-            title = "同步时自动匹配豆瓣 / 猫眼高清海报",
-            subtitle = "包含豆瓣评分、剧情简介、演职员与高清竖版封面（TMDB 中文海报优先）",
+            title = "同步时自动匹配五源高清海报",
+            subtitle = "豆瓣 / TMDB / iTunes / Bangumi / TVmaze 五源协同（后三者免 Key），含简介与高清竖版封面",
             checked = config.autoMatch,
             onCheckedChange = onUpdateAutoMatch
         )

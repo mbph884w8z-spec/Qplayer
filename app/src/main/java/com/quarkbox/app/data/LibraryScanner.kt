@@ -553,7 +553,8 @@ class LibraryScanner(
                     (m.imdbId.isNotBlank() || (hasTmdbKey && m.tmdbId > 0))
             }
             val meta = it.meta
-            if (meta == null || !store.hasLocalCover(it)) return@filter hasTmdbKey
+            if (meta == null) return@filter hasTmdbKey
+            val missingCover = !store.hasLocalCover(it)
             val doubanId = meta.doubanId.orEmpty()
             val hasDouban = doubanId.isNotBlank() && !doubanId.startsWith("my_")
             val noBackdrop = if (hasTmdbKey) {
@@ -562,14 +563,23 @@ class LibraryScanner(
                 meta.backdropLocal.isNullOrBlank()
             }
             val notTmdbRating = hasTmdbKey && meta.source != "tmdb"
-            val notV2Poster = hasTmdbKey && !metadata.isPosterFresh(meta.coverLocal)
+            val notV2Poster = !metadata.isPosterFresh(meta.coverLocal) && (hasTmdbKey || missingCover ||
+                PosterSourceRouter.classifyContent(
+                    category = it.category,
+                    isTv = it.isTv,
+                    genres = meta.genres,
+                    countries = meta.countries,
+                    title = meta.title.ifBlank { it.title },
+                    originalTitle = meta.originalTitle,
+                    altTitle = it.altTitle
+                ) != PosterContentKind.CJK_OR_OTHER)
             // H19/v3：无 logo 或旧缓存（v2 及以前，可能含实心黑底）都按 v3 重拉（仅在已配 TMDB Key 时）
             val noLogo = hasTmdbKey && !metadata.isLogoFresh(meta.clearLogoLocal)
             val noIntro = hasTmdbKey && meta.intro.isBlank() && meta.introLang != "none"
             val needOmdb = omdbKey.isNotBlank() && !meta.omdbChecked &&
                 meta.imdbRating.isBlank() && meta.rottenTomatoes.isBlank() && meta.metacritic.isBlank() &&
                 (meta.imdbId.isNotBlank() || (hasTmdbKey && meta.tmdbId > 0))
-            ((hasDouban || (hasTmdbKey && meta.tmdbId > 0)) && noBackdrop) || notTmdbRating || notV2Poster || noLogo || noIntro || needOmdb
+            missingCover || ((hasDouban || (hasTmdbKey && meta.tmdbId > 0)) && noBackdrop) || notTmdbRating || notV2Poster || noLogo || noIntro || needOmdb
         }
         if (needs.isEmpty()) return
         scope.launch {
@@ -586,9 +596,19 @@ class LibraryScanner(
                                 var newMeta = baseMeta
 
                                 if (!item.manualLocked) {
-                                    // 1) 用 TMDB 合并请求补齐：v2 审美海报 + 横版背景 + v3 透明 Logo + 简介 + IMDb ID
+                                    // 1) 用 TMDB 合并请求补齐：审美海报 + 横版背景 + v3 透明 Logo + 简介 + IMDb ID
                                     val enriched = metadata.enrichWithTmdb(item, newMeta)
                                     if (enriched != null) newMeta = enriched
+
+                                    // 1.5) 五源海报路由（Bangumi / TMDB / iTunes / TVmaze / 豆瓣，后三者免 Key）
+                                    val fiveSrcItem = metadata.enrichPosterWithFiveSources(
+                                        item.copy(
+                                            meta = newMeta,
+                                            coverLocal = newMeta.coverLocal.ifBlank { item.coverLocal },
+                                            coverRemote = newMeta.coverUrl.ifBlank { item.coverRemote }
+                                        )
+                                    )
+                                    fiveSrcItem.meta?.let { newMeta = it }
 
                                     // 2) 若 TMDB 无背景图且有豆瓣 ID，回退豆瓣横版剧照
                                     val doubanId = newMeta.doubanId.orEmpty()

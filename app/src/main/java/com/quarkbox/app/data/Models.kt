@@ -636,7 +636,8 @@ data class PlayerPrefs(
     val bilingualZhColor: String = SUBTITLE_COLOR_ORIGINAL, // 双语中文独立颜色（独立于英中开关）
     val bilingualEnColor: String = SUBTITLE_COLOR_ORIGINAL, // 双语英文独立颜色（独立于英中开关）
     val quarkProxyEnabled: Boolean = true, // 夸克原画分段加速（本地多连接 Range 代理），默认开，老配置迁移默认开
-    val audioPassthroughMode: String = AUDIO_PASSTHROUGH_AUTO // HDMI/HAL 标准音频直通：auto | force_eac3 | off
+    val audioPassthroughMode: String = AUDIO_PASSTHROUGH_AUTO, // HDMI/HAL 标准音频直通：auto | force_eac3 | off
+    val bufferTier: String = com.quarkbox.app.player.BufferTier.DEFAULT.id // 四档缓冲：standard | enhanced | large | extreme
 ) {
     fun toJson(): JSONObject = JSONObject().apply {
         put("preferredResolution", preferredResolution)
@@ -654,6 +655,7 @@ data class PlayerPrefs(
         put("bilingualEnColor", bilingualEnColor)
         put("quarkProxyEnabled", quarkProxyEnabled)
         put("audioPassthroughMode", normalizeAudioPassthroughMode(audioPassthroughMode))
+        put("bufferTier", com.quarkbox.app.player.BufferTier.normalizeId(bufferTier))
     }
 
     companion object {
@@ -707,6 +709,9 @@ data class PlayerPrefs(
                 quarkProxyEnabled = o.optBoolean("quarkProxyEnabled", true),
                 audioPassthroughMode = normalizeAudioPassthroughMode(
                     o.optString("audioPassthroughMode", AUDIO_PASSTHROUGH_AUTO)
+                ),
+                bufferTier = com.quarkbox.app.player.BufferTier.normalizeId(
+                    o.optString("bufferTier", com.quarkbox.app.player.BufferTier.DEFAULT.id)
                 )
             )
         }

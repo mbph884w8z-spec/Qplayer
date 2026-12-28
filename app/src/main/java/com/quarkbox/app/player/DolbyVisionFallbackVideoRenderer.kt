@@ -25,6 +25,7 @@ import androidx.media3.exoplayer.mediacodec.MediaCodecInfo
 import androidx.media3.exoplayer.mediacodec.MediaCodecSelector
 import androidx.media3.exoplayer.video.MediaCodecVideoRenderer
 import androidx.media3.exoplayer.video.VideoRendererEventListener
+import androidx.compose.ui.focus.FocusRequester
 import com.quarkbox.app.data.EmbyChapterInfo
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicReference
@@ -67,11 +68,28 @@ internal class PlaybackFallbackState {
     var fallbackTrail by mutableStateOf<List<String>>(emptyList())
     var panelAllowManualSoftware by mutableStateOf(false)
 
+    // Slow-network buffering prompt (non-focus-stealing banner; never auto-degrades when ignored)
+    var slowNetworkPromptVisible by mutableStateOf(false)
+    var slowNetworkPromptDetail by mutableStateOf("")
+    var slowNetworkWaitExtensionCount by mutableIntStateOf(0)
+    var slowNetworkPromptFocused by mutableStateOf(false)
+    val slowNetworkWaitBtnFocus = FocusRequester()
+
+    // Active resolved buffer tier plan for this playback session
+    var resolvedBufferPlan: PlayerBufferConfig.ResolvedBufferPlan = PlayerBufferConfig.resolvePlan()
+    var bufferDowngradeToastShown by mutableStateOf(false)
+
     // In-session series fallback memory (cleared on exit or title switch; never persisted globally)
     var seriesSessionHint by mutableStateOf<SeriesSessionFallbackHint?>(null)
 
     // Real container chapters parsed on-demand from MKV/WebM (Quark / SMB / WebDAV / 115)
     var containerChapters by mutableStateOf<List<EmbyChapterInfo>>(emptyList())
+
+    fun clearSlowNetworkPrompt() {
+        slowNetworkPromptVisible = false
+        slowNetworkPromptDetail = ""
+        slowNetworkPromptFocused = false
+    }
 
     fun recordTrailStep(step: String) {
         val clean = step.trim()
@@ -82,6 +100,8 @@ internal class PlaybackFallbackState {
 
     fun markNewAttempt() {
         firstFrameRenderedForAttempt = false
+        clearSlowNetworkPrompt()
+        slowNetworkWaitExtensionCount = 0
         attemptGeneration += 1
     }
 
@@ -107,6 +127,8 @@ internal class PlaybackFallbackState {
         precheckRolledBack = false
         nativeLevel1Tried = true
         firstFrameRenderedForAttempt = false
+        clearSlowNetworkPrompt()
+        slowNetworkWaitExtensionCount = 0
         fallbackTrail = emptyList()
         panelAllowManualSoftware = false
     }

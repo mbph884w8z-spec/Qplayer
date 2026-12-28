@@ -30,7 +30,11 @@ class MetadataService(
     private val omdbApiKeyProvider: () -> String? = { OmdbService.getKey(store.appContext) },
     private val tmdbApiBase: String = TMDB_API_BASE,
     private val tmdbImgBase: String = TMDB_IMG_BASE,
-    httpClient: OkHttpClient? = null
+    httpClient: OkHttpClient? = null,
+    itunesApiBase: String = "https://itunes.apple.com",
+    bangumiApiBase: String = "https://api.bgm.tv",
+    tvmazeApiBase: String = "https://api.tvmaze.com",
+    freeApiMinIntervalMs: Long? = null
 ) {
 
     private val http: OkHttpClient = httpClient ?: OkHttpClient.Builder()
@@ -38,6 +42,22 @@ class MetadataService(
         .readTimeout(18, TimeUnit.SECONDS)
         .followRedirects(true)
         .build()
+
+    internal val itunesClient = ItunesPosterClient(
+        http = http,
+        apiBase = itunesApiBase,
+        minIntervalMs = freeApiMinIntervalMs ?: 350L
+    )
+    internal val bangumiClient = BangumiPosterClient(
+        http = http,
+        apiBase = bangumiApiBase,
+        minIntervalMs = freeApiMinIntervalMs ?: 600L
+    )
+    internal val tvmazeClient = TvmazePosterClient(
+        http = http,
+        apiBase = tvmazeApiBase,
+        minIntervalMs = freeApiMinIntervalMs ?: 550L
+    )
 
     /** 当前是否已在本机设置页配置有效 TMDB API Key。 */
     fun hasTmdbApiKey(): Boolean = !resolveTmdbApiKey().isNullOrBlank()
@@ -54,6 +74,8 @@ class MetadataService(
         private const val LOGO_RULE_VERSION = "v3:"
         // 海报规则版本：v3 起严格 TMDB 中文海报优先（zh-CN > 其他中文 > 英文/无字）并静默升级旧缓存
         const val POSTER_FILE_PREFIX = "tmdb_v3_"
+        // 五源海报缓存前缀（Bangumi / iTunes / TVmaze 命中结果同样走现有 coverDir 缓存，不重复请求）
+        const val FIVE_SOURCE_POSTER_PREFIX = "poster_v5_"
         // 横版背景规则版本：v72 起优先 TMDB original 档（失败回退 w1280）并静默升级旧低清剧照
         const val BACKDROP_FILE_PREFIX = "tmdb_hd_"
         // H20：简介语言回退顺序（简体优先，繁体次之，英文兜底）
@@ -71,25 +93,18 @@ class MetadataService(
             }
         }
 
-        /**
-         * 纯 JVM 可测的海报严格中文优先择优逻辑：
-         *  - 过滤竖版比例（0.55..0.78）与分辨率（width >= 400）；
-         *  - Tier 0：简体中文海报（zh-CN），按评分 > 票数 > 宽度排序；
-         *  - Tier 1：其他中文海报（generic zh 优先于 zh-TW/zh-HK），按评分 > 票数 > 宽度排序；
-         *  - Tier 2：英文或无字官方主海报（en / blank / xx / null）；
-         *  - Tier 3：其余任意合格竖版 -> fallbackPosterPath。
-         */
-        fun selectBestPosterPath(posters: JSONArray?, fallbackPosterPath: String = ""): String {
-            if (posters == null || posters.length() == 0) return fallbackPosterPath
-            data class PEntry(
-                val path: String,
-                val lang: String,
-                val country: String,
-                val avg: Double,
-                val votes: Int,
-                val width: Int
-            )
-            val all = ArrayList<PEntry>()
+        private data class TmdbPosterEntry(
+            val path: String,
+            val lang: String,
+            val country: String,
+            val avg: Double,
+            val votes: Int,
+            val width: Int
+        )
+
+        private fun parseValidTmdbPosters(posters: JSONArray?): List<TmdbPosterEntry> {
+            if (posters == null || posters.length() == 0) return emptyList()
+            val all = ArrayList<TmdbPosterEntry>()
             for (i in 0 until posters.length()) {
                 val p = posters.optJSONObject(i) ?: continue
                 val fp = p.optString("file_path").orEmpty()
@@ -101,7 +116,7 @@ class MetadataService(
                     .let { if (it == "null" || it == "xx") "" else it }
                 val country = p.optString("iso_3166_1").trim().uppercase()
                 all.add(
-                    PEntry(
+                    TmdbPosterEntry(
                         path = fp,
                         lang = lang,
                         country = country,
@@ -111,11 +126,17 @@ class MetadataService(
                     )
                 )
             }
-            if (all.isEmpty()) return fallbackPosterPath
+            return all
+        }
+
+        /** 仅挑选 TMDB 中文竖版海报（简体 zh-CN > 其他中文），无中文海报返回空串。 */
+        fun selectBestZhPosterPath(posters: JSONArray?): String {
+            val all = parseValidTmdbPosters(posters)
+            if (all.isEmpty()) return ""
 
             val tier0ZhCn = all.filter { it.lang == "zh" && it.country == "CN" }
                 .sortedWith(
-                    compareByDescending<PEntry> { it.avg }
+                    compareByDescending<TmdbPosterEntry> { it.avg }
                         .thenByDescending { it.votes }
                         .thenByDescending { it.width }
                 )
@@ -123,24 +144,46 @@ class MetadataService(
 
             val tier1OtherZh = all.filter { it.lang == "zh" }
                 .sortedWith(
-                    compareByDescending<PEntry> { it.country != "TW" && it.country != "HK" }
+                    compareByDescending<TmdbPosterEntry> { it.country != "TW" && it.country != "HK" }
                         .thenByDescending { it.avg }
                         .thenByDescending { it.votes }
                         .thenByDescending { it.width }
                 )
             if (tier1OtherZh.isNotEmpty()) return tier1OtherZh.first().path
+            return ""
+        }
+
+        /** 挑选 TMDB 英文/无字/其余合格竖版海报（供欧美片在 iTunes/TVmaze 未命中后回退）。 */
+        fun selectBestEnOrTextlessPosterPath(posters: JSONArray?, fallbackPosterPath: String = ""): String {
+            val all = parseValidTmdbPosters(posters)
+            if (all.isEmpty()) return fallbackPosterPath
 
             val tier2EnOrTextless = all.filter { it.lang == "en" || it.lang.isEmpty() }
                 .sortedWith(
-                    compareByDescending<PEntry> { it.votes >= 5 }
+                    compareByDescending<TmdbPosterEntry> { it.votes >= 5 }
                         .thenByDescending { it.avg }
                         .thenByDescending { it.votes }
                         .thenByDescending { it.width }
                 )
             if (tier2EnOrTextless.isNotEmpty()) return tier2EnOrTextless.first().path
 
-            return all.maxWithOrNull(compareBy<PEntry> { it.avg }.thenBy { it.votes }.thenBy { it.width })?.path
+            return all.filter { it.lang != "zh" }
+                .maxWithOrNull(compareBy<TmdbPosterEntry> { it.avg }.thenBy { it.votes }.thenBy { it.width })?.path
                 ?: fallbackPosterPath
+        }
+
+        /**
+         * 纯 JVM 可测的海报严格中文优先择优逻辑（现行顺序不变）：
+         *  - 过滤竖版比例（0.55..0.78）与分辨率（width >= 400）；
+         *  - Tier 0：简体中文海报（zh-CN），按评分 > 票数 > 宽度排序；
+         *  - Tier 1：其他中文海报（generic zh 优先于 zh-TW/zh-HK），按评分 > 票数 > 宽度排序；
+         *  - Tier 2：英文或无字官方主海报（en / blank / xx / null）；
+         *  - Tier 3：其余任意合格竖版 -> fallbackPosterPath。
+         */
+        fun selectBestPosterPath(posters: JSONArray?, fallbackPosterPath: String = ""): String {
+            val zh = selectBestZhPosterPath(posters)
+            if (zh.isNotBlank()) return zh
+            return selectBestEnOrTextlessPosterPath(posters, fallbackPosterPath)
         }
 
         /**
@@ -863,8 +906,8 @@ class MetadataService(
         }
         Log.i(TAG, "matchAndApply '${item.title}' -> ${results.size} 个候选")
         if (results.isEmpty()) {
-            Log.w(TAG, "matchAndApply '${item.title}' 无任何搜索结果，匹配失败")
-            return null
+            Log.w(TAG, "matchAndApply '${item.title}' 豆瓣/猫眼/WMDB 全未命中，尝试 iTunes 兜底建条目")
+            return fallbackMatchViaItunes(item)
         }
 
         val consensusKeys = findCrossEngineConsensusKeys(results)
@@ -894,8 +937,8 @@ class MetadataService(
         val qualifying = ranked.filter { it.candidate != null && it.score >= 58 && it.sim >= 0.42 }
         if (qualifying.isEmpty()) {
             val top = ranked.firstOrNull()
-            Log.w(TAG, "matchAndApply '${item.title}' 评分不足：score=${top?.score} sim=${top?.sim} 最佳候选=${top?.candidate?.title}(${top?.candidate?.source})")
-            return null
+            Log.w(TAG, "matchAndApply '${item.title}' 评分不足：score=${top?.score} sim=${top?.sim} 最佳候选=${top?.candidate?.title}(${top?.candidate?.source})，尝试 iTunes 兜底建条目")
+            return fallbackMatchViaItunes(item)
         }
 
         val actualDurationMs = resolveActualDurationMs(item)
@@ -923,15 +966,273 @@ class MetadataService(
             }
 
             Log.i(TAG, "matchAndApply '${item.title}' 命中：${enriched.title}(${enriched.source}) score=${candPick.score} sim=${candPick.sim} ${rtCheck.summary} img=${enriched.img.take(60)}")
-            // 优先 TMDB：用 TMDB 覆盖评分 + 海报 + 横版背景图（用户偏好，海报无水印、评分 10 分制）。
-            // 豆瓣/猫眼仍保留中文简介、导演、演员、类型等信息（TMDB 中文信息可能不全）。
+            // 保持现行豆瓣/猫眼/WMDB → TMDB 顺序不变，并接入五源海报路由（Bangumi / TMDB / iTunes / TVmaze / 豆瓣）
             val applied = applySearchResult(item, enriched, fallbackImg)
-            // H21：TMDB 合并 + OMDb 外部评分（自动刮削受片长校验约束）
-            return enrichAppliedWithTmdb(applied, skipRuntimeCheck = false)
+            val tmdbMerged = enrichAppliedWithTmdb(applied, skipRuntimeCheck = false)
+            return enrichPosterWithFiveSources(tmdbMerged)
         }
 
         Log.w(TAG, "matchAndApply '${item.title}' 全部 ${qualifying.size} 个达标候选均未通过片长校验，不自动绑定，留待手动识别")
         return null
+    }
+
+    /**
+     * 豆瓣 / 猫眼 / WMDB 全未命中时，使用公开免 Key 的 iTunes 接口兜底建条目（带 country 换区重试）。
+     */
+    suspend fun fallbackMatchViaItunes(item: MediaItem): MediaItem? {
+        if (!ScrapingGuard.canRunLocalScraping(item.provider)) return null
+        if (item.manualLocked) return null
+        val localTitle = item.rawTitle.ifBlank { item.title }
+        val kind = PosterSourceRouter.classifyContent(
+            category = item.category,
+            isTv = item.isTv,
+            genres = item.meta?.genres.orEmpty(),
+            countries = item.meta?.countries.orEmpty(),
+            title = localTitle,
+            originalTitle = item.meta?.originalTitle.orEmpty(),
+            altTitle = item.altTitle
+        )
+        val queries = pickTmdbQueries(item)
+        val countries = PosterSourceRouter.itunesCountryOrder(
+            kind = kind,
+            countries = item.meta?.countries.orEmpty(),
+            hasCjkQuery = MediaParser.hasCjk(localTitle)
+        )
+        val cand = runCatching {
+            itunesClient.searchWithCountryFallback(
+                queries = queries,
+                isTv = item.isTv,
+                countries = countries,
+                yearHint = item.year
+            ) { cTitle, cOrig ->
+                titleSimilarity(localTitle, item.altTitle, cTitle, cOrig)
+            }
+        }.getOrNull() ?: return null
+
+        Log.i(TAG, "fallbackMatchViaItunes '${item.title}' 命中 '${cand.title}' (country=${cand.country}, square=${cand.isSquare})")
+        val entry = MetaSearchResult(
+            id = "itunes_${cand.trackId}",
+            title = cand.title,
+            originalTitle = cand.title,
+            year = cand.year ?: item.year,
+            img = if (cand.isSquare && item.isTv) "" else cand.posterUrl,
+            isTv = item.isTv,
+            genres = cand.genre.takeIf { it.isNotBlank() }?.let { listOf(it) }.orEmpty(),
+            intro = cand.intro,
+            source = "itunes"
+        )
+        val applied = applySearchResult(item, entry, fallbackImg = "")
+        val tmdbMerged = enrichAppliedWithTmdb(applied, skipRuntimeCheck = false)
+        return enrichPosterWithFiveSources(
+            item = tmdbMerged,
+            preFetchedItunes = cand
+        )
+    }
+
+    /**
+     * 五源海报路由（豆瓣 / TMDB / iTunes / Bangumi / TVmaze）：
+     * - manualLocked 永不覆盖；
+     * - 已有五源终态缓存（tmdb_v3_ 或 poster_v5_）直接复用现有缓存；
+     * - 严格按四类内容优先级执行：
+     *   番剧：Bangumi → TMDB → 豆瓣 → iTunes
+     *   欧美电影：TMDB中文 → iTunes → TMDB英文 → 豆瓣
+     *   欧美剧集：TMDB中文 → iTunes(仅竖版) → TVmaze → TMDB英文 → 豆瓣 → [全无图时 iTunes 1:1 兜底]
+     *   华语/日韩：现行豆瓣/TMDB相对顺序不变，缺图 iTunes 补。
+     */
+    suspend fun enrichPosterWithFiveSources(
+        item: MediaItem,
+        preFetchedItunes: ItunesArtworkCandidate? = null
+    ): MediaItem {
+        if (!ScrapingGuard.canRunLocalScraping(item.provider)) return item
+        if (item.manualLocked) return item
+        val meta = item.meta ?: return item
+        if (isPosterFresh(meta.coverLocal)) return item
+
+        val kind = PosterSourceRouter.classifyContent(
+            category = item.category,
+            isTv = item.isTv,
+            genres = meta.genres,
+            countries = meta.countries,
+            title = meta.title.ifBlank { item.title },
+            originalTitle = meta.originalTitle,
+            altTitle = item.altTitle
+        )
+        val hasTmdbKey = hasTmdbApiKey()
+        val order = PosterSourceRouter.priorityOrder(kind, hasTmdbKey = hasTmdbKey, isTv = item.isTv)
+        val localTitle = item.rawTitle.ifBlank { item.title }
+        val queries = pickTmdbQueries(item)
+        var cachedTmdbBundle: TmdbBundle? = null
+        var tmdbBundleLoaded = false
+        var cachedItunes: ItunesArtworkCandidate? = preFetchedItunes
+        var itunesLoaded = preFetchedItunes != null
+
+        suspend fun loadTmdbBundleOnce(): TmdbBundle? {
+            if (!hasTmdbKey) return null
+            if (!tmdbBundleLoaded) {
+                tmdbBundleLoaded = true
+                val tid = meta.tmdbId.takeIf { it > 0 } ?: 0
+                if (tid > 0) {
+                    cachedTmdbBundle = fetchTmdbBundle(tid, item.isTv)
+                }
+            }
+            return cachedTmdbBundle
+        }
+
+        suspend fun loadItunesOnce(): ItunesArtworkCandidate? {
+            if (!itunesLoaded) {
+                itunesLoaded = true
+                val countries = PosterSourceRouter.itunesCountryOrder(
+                    kind = kind,
+                    countries = meta.countries,
+                    hasCjkQuery = MediaParser.hasCjk(localTitle)
+                )
+                cachedItunes = runCatching {
+                    itunesClient.searchWithCountryFallback(
+                        queries = queries,
+                        isTv = item.isTv,
+                        countries = countries,
+                        yearHint = item.year ?: meta.year
+                    ) { cTitle, cOrig ->
+                        titleSimilarity(localTitle, item.altTitle, cTitle, cOrig)
+                    }
+                }.getOrNull()
+            }
+            return cachedItunes
+        }
+
+        val doubanHasUsableCover = meta.source != "itunes" &&
+            (
+                (meta.coverLocal.isNotBlank() && File(meta.coverLocal).let { it.exists() && it.length() > 2000L }) ||
+                    meta.coverUrl.isNotBlank()
+                )
+
+        var chosenLocal = ""
+        var chosenUrl = ""
+        var chosenSlot: PosterSlot? = null
+
+        for (slot in order) {
+            when (slot) {
+                PosterSlot.BANGUMI -> {
+                    val bgm = runCatching {
+                        bangumiClient.searchBestPoster(queries, item.year ?: meta.year) { cTitle, cOrig ->
+                            titleSimilarity(localTitle, item.altTitle, cTitle, cOrig)
+                        }
+                    }.getOrNull()
+                    if (bgm != null && bgm.posterUrl.isNotBlank()) {
+                        val dl = downloadCover("${FIVE_SOURCE_POSTER_PREFIX}bgm_${bgm.id}", bgm.posterUrl)
+                        if (dl.isNotBlank()) {
+                            chosenLocal = dl
+                            chosenUrl = bgm.posterUrl
+                            chosenSlot = slot
+                            break
+                        }
+                    }
+                }
+                PosterSlot.TMDB_ZH -> {
+                    val bundle = loadTmdbBundleOnce()
+                    val zhPath = selectBestZhPosterPath(bundle?.posters)
+                    if (zhPath.isNotBlank()) {
+                        val url = "$tmdbImgBase/w500$zhPath"
+                        val dl = downloadCover("${POSTER_FILE_PREFIX}${meta.tmdbId}", url)
+                        if (dl.isNotBlank()) {
+                            chosenLocal = dl
+                            chosenUrl = url
+                            chosenSlot = slot
+                            break
+                        }
+                    }
+                }
+                PosterSlot.TMDB_EN -> {
+                    val bundle = loadTmdbBundleOnce()
+                    val enPath = selectBestEnOrTextlessPosterPath(bundle?.posters)
+                    if (enPath.isNotBlank()) {
+                        val url = "$tmdbImgBase/w500$enPath"
+                        val dl = downloadCover("${POSTER_FILE_PREFIX}${meta.tmdbId}", url)
+                        if (dl.isNotBlank()) {
+                            chosenLocal = dl
+                            chosenUrl = url
+                            chosenSlot = slot
+                            break
+                        }
+                    }
+                }
+                PosterSlot.ITUNES_ANY, PosterSlot.ITUNES_PORTRAIT -> {
+                    val itunes = loadItunesOnce()
+                    if (itunes != null && itunes.posterUrl.isNotBlank()) {
+                        if (slot == PosterSlot.ITUNES_PORTRAIT && itunes.isSquare) {
+                            // 欧美剧集 iTunes 1:1 方图不占竖版槽位，跳过继续尝试 TVmaze / TMDB英文 / 豆瓣
+                            continue
+                        }
+                        val dl = downloadCover("${FIVE_SOURCE_POSTER_PREFIX}itunes_${itunes.trackId}", itunes.posterUrl)
+                        if (dl.isNotBlank()) {
+                            chosenLocal = dl
+                            chosenUrl = itunes.posterUrl
+                            chosenSlot = slot
+                            break
+                        }
+                    }
+                }
+                PosterSlot.TVMAZE -> {
+                    val tvQueries = buildList {
+                        if (meta.originalTitle.isNotBlank()) add(meta.originalTitle)
+                        if (item.altTitle.isNotBlank()) add(item.altTitle)
+                        addAll(queries)
+                    }.distinct()
+                    val tvm = runCatching {
+                        tvmazeClient.searchBestPoster(tvQueries, item.year ?: meta.year) { cTitle, cOrig ->
+                            titleSimilarity(localTitle, item.altTitle, cTitle, cOrig)
+                        }
+                    }.getOrNull()
+                    if (tvm != null && tvm.posterUrl.isNotBlank()) {
+                        val dl = downloadCover("${FIVE_SOURCE_POSTER_PREFIX}tvmaze_${tvm.id}", tvm.posterUrl)
+                        if (dl.isNotBlank()) {
+                            chosenLocal = dl
+                            chosenUrl = tvm.posterUrl
+                            chosenSlot = slot
+                            break
+                        }
+                    }
+                }
+                PosterSlot.DOUBAN -> {
+                    if (doubanHasUsableCover) {
+                        val local = meta.coverLocal.takeIf { it.isNotBlank() && File(it).let { f -> f.exists() && f.length() > 2000L } }
+                            ?: downloadCover(meta.doubanId.ifBlank { item.id }, meta.coverUrl)
+                        if (local.isNotBlank()) {
+                            chosenLocal = local
+                            chosenUrl = meta.coverUrl
+                            chosenSlot = slot
+                            break
+                        }
+                    }
+                }
+                PosterSlot.ITUNES_SQUARE_FALLBACK -> {
+                    // 仅当全部常规源完全无图时，才用 iTunes 剧集 1:1 方图兜底
+                    val itunes = loadItunesOnce()
+                    if (itunes != null && itunes.posterUrl.isNotBlank()) {
+                        val dl = downloadCover("${FIVE_SOURCE_POSTER_PREFIX}itunes_sq_${itunes.trackId}", itunes.posterUrl)
+                        if (dl.isNotBlank()) {
+                            chosenLocal = dl
+                            chosenUrl = itunes.posterUrl
+                            chosenSlot = slot
+                            break
+                        }
+                    }
+                }
+            }
+        }
+
+        if (chosenLocal.isBlank() || chosenLocal == meta.coverLocal) return item
+        Log.i(TAG, "五源海报命中 '${item.title}' kind=$kind slot=$chosenSlot cover=${chosenLocal.takeLast(36)}")
+        val updatedMeta = meta.copy(
+            coverLocal = chosenLocal,
+            coverUrl = chosenUrl.ifBlank { meta.coverUrl }
+        )
+        return item.copy(
+            meta = updatedMeta,
+            coverLocal = chosenLocal,
+            coverRemote = chosenUrl.ifBlank { item.coverRemote },
+            updatedAt = System.currentTimeMillis()
+        )
     }
 
     /**
@@ -1227,11 +1528,12 @@ class MetadataService(
         val height: Int
     )
 
-    /** 海报是否已经是 v3 审美规则选出的 TMDB 官方海报 */
+    /** 海报是否已经是 v3 TMDB 审美规则或 v5 五源规则选出的最新缓存 */
     fun isPosterFresh(coverLocal: String?): Boolean {
         if (coverLocal.isNullOrBlank()) return false
         val f = File(coverLocal)
-        return f.exists() && f.length() > 2000L && f.name.startsWith(POSTER_FILE_PREFIX)
+        return f.exists() && f.length() > 2000L &&
+            (f.name.startsWith(POSTER_FILE_PREFIX) || f.name.startsWith(FIVE_SOURCE_POSTER_PREFIX))
     }
 
     /** 横版背景图是否已是 v72 TMDB 高清规则（original/w1280）缓存 */
@@ -1427,8 +1729,26 @@ class MetadataService(
             return@coroutineScope null
         }
 
+        val contentKind = PosterSourceRouter.classifyContent(
+            category = item.category,
+            isTv = item.isTv,
+            genres = meta.genres,
+            countries = meta.countries,
+            title = meta.title.ifBlank { item.title },
+            originalTitle = meta.originalTitle,
+            altTitle = item.altTitle
+        )
         val chosenPosterPath = if (!hasV2Poster) {
-            selectBestPosterPath(bundle?.posters, finalHit.posterPath)
+            when (contentKind) {
+                // 番剧由 Bangumi 优先，先留给五源路由器决定（不提前锁定 TMDB 海报）
+                PosterContentKind.ANIME -> ""
+                // 欧美电影 / 欧美剧集仅 TMDB 中文排最前；无中文时留给五源路由器先试 iTunes / TVmaze 再回退 TMDB 英文
+                PosterContentKind.WESTERN_MOVIE, PosterContentKind.WESTERN_TV ->
+                    selectBestZhPosterPath(bundle?.posters)
+                // 华语 / 日韩保持现行 TMDB（中文 > 英文）覆盖豆瓣顺序不变
+                PosterContentKind.CJK_OR_OTHER ->
+                    selectBestPosterPath(bundle?.posters, finalHit.posterPath)
+            }
         } else ""
 
         // 并行下载：横版背景图（TMDB original 优先，失败回退 w1280）+ TMDB 审美择优海报 + 透明 ClearLogo

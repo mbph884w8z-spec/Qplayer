@@ -49,19 +49,33 @@ import kotlin.random.Random
  * strict 206/Content-Range validation, and expired-URL auto-renewal.
  */
 object LocalStreamProxy {
-    internal const val CHUNK_SIZE = 1 * 1024 * 1024L // 1 MB bounded Range chunks
+    internal const val CHUNK_SIZE = 1 * 1024 * 1024L // 1 MB default bounded Range chunks
+    internal const val LARGE_TIER_CHUNK_SIZE = 2 * 1024 * 1024L // 2 MB chunks for 1GB/2GB disk tiers
     internal const val MIN_CONCURRENCY = 2
     internal const val BASE_CONCURRENCY = 6
     internal const val MAX_CONCURRENCY = 10
     internal const val MAX_RAM_CHUNKS = 32
     internal const val MAX_DISK_CHUNKS = 288
+    internal const val DEFAULT_DISK_BUDGET_BYTES = MAX_DISK_CHUNKS * CHUNK_SIZE
+    internal const val LARGE_JUMP_INVALIDATE_CHUNKS = 16L
     private const val MIN_FREE_BYTES = 256L * 1024 * 1024
+    private const val LARGE_TIER_MIN_FREE_BYTES = 512L * 1024 * 1024
     private const val LARGE_STREAM = 2L * 1024 * 1024 * 1024
     private const val MAX_ACTIVE_STREAMS = 4
     private const val DEFAULT_HEDGE_DELAY_MS = 2200L
     private const val DEFAULT_BACKOFF_HEDGE_DELAY_MS = 6000L
     private const val DEFAULT_BACKOFF_DURATION_MS = 20_000L
     private const val DEFAULT_REFRESH_DEBOUNCE_MS = 15_000L
+
+    data class ActivePrecacheSnapshot(
+        val diskEnabled: Boolean = false,
+        val diskBudgetBytes: Long = 0L,
+        val diskUsedBytes: Long = 0L,
+        val bufferedAheadBytes: Long = 0L,
+        val windowTargetBytes: Long = 0L,
+        val windowFull: Boolean = false,
+        val inFlightCount: Int = 0
+    )
 
     // Internal hooks for deterministic JVM unit tests (null in production).
     @Volatile internal var testHttpClient: OkHttpClient? = null
@@ -76,7 +90,8 @@ object LocalStreamProxy {
     private fun effectiveHedgeDelayMs(): Long = testHedgeDelayMs ?: DEFAULT_HEDGE_DELAY_MS
     private fun effectiveBackoffHedgeDelayMs(): Long = testBackoffHedgeDelayMs ?: DEFAULT_BACKOFF_HEDGE_DELAY_MS
     private fun effectiveRetryDelays(): LongArray = testRetryDelays ?: retryDelays
-    private fun effectiveMinFreeBytes(): Long = testMinFreeBytes ?: MIN_FREE_BYTES
+    private fun effectiveMinFreeBytes(entry: StreamEntry? = null): Long =
+        testMinFreeBytes ?: if ((entry?.diskBudgetBytes ?: 0L) >= 512L * 1024 * 1024) LARGE_TIER_MIN_FREE_BYTES else MIN_FREE_BYTES
     private fun effectiveRefreshDebounceMs(): Long = testRefreshDebounceMs ?: DEFAULT_REFRESH_DEBOUNCE_MS
     private fun effectiveBackoffDurationMs(): Long = testBackoffDurationMs ?: DEFAULT_BACKOFF_DURATION_MS
 
@@ -148,13 +163,18 @@ object LocalStreamProxy {
         val origin: String,
         @Volatile var contentType: String,
         @Volatile var totalSize: Long,
+        val diskBudgetBytes: Long,
+        val chunkSize: Long,
         val refreshUrl: (suspend () -> String?)?,
         val refreshAuth: (suspend () -> Pair<String, String>?)?
     ) {
         val createdAtMs = System.currentTimeMillis()
+        val maxDiskChunks: Int = if (diskBudgetBytes > 0L) {
+            (diskBudgetBytes / chunkSize).coerceAtLeast(1L).coerceAtMost(4096L).toInt()
+        } else 0
         @Volatile var lastReadChunk = -1L
         var readerId = -1L
-        var prefetchAhead = if (totalSize > LARGE_STREAM) 192L else 96L
+        var prefetchAhead = computePrefetchAhead(totalSize, maxDiskChunks)
         var activeConcurrency = if (totalSize > LARGE_STREAM) 8 else BASE_CONCURRENCY
         var fastChunkStreak = 0
         @Volatile var backoffUntilMs = 0L
@@ -167,12 +187,24 @@ object LocalStreamProxy {
         val cancelled = AtomicBoolean(false)
         val lock = Any()
         val chunks = LinkedHashMap<Long, ByteArray>(MAX_RAM_CHUNKS, 0.75f, true)
-        val diskDir = cacheRoot?.let { File(it, token) }
+        @Volatile var diskGeneration = 0
+        @Volatile var diskDir: File? = if (diskBudgetBytes > 0L) cacheRoot?.let { File(it, token) } else null
         val diskLock = Any()
-        val disk = LinkedHashMap<Long, Int>(MAX_DISK_CHUNKS, 0.75f, true)
-        var diskAvailable = diskDir != null
+        val disk = LinkedHashMap<Long, Int>(maxDiskChunks.coerceIn(16, 512), 0.75f, true)
+        var diskUsedBytes: Long = 0L
+        var diskAvailable = diskBudgetBytes > 0L && diskDir != null
         val failedPrefetch = HashSet<Long>()
         val inFlight = HashMap<Long, InFlightItem>()
+    }
+
+    private fun computePrefetchAhead(totalSize: Long, maxDiskChunks: Int): Long {
+        if (maxDiskChunks <= 0) return (MAX_RAM_CHUNKS - 1).toLong()
+        return if (maxDiskChunks > MAX_DISK_CHUNKS) {
+            maxDiskChunks.toLong()
+        } else {
+            val base = if (totalSize > LARGE_STREAM) 192L else 96L
+            minOf(base, maxDiskChunks.toLong())
+        }
     }
 
     private val clientPool = Executors.newCachedThreadPool()
@@ -223,15 +255,115 @@ object LocalStreamProxy {
         get() {
             val entry = activeEntry ?: return 0L
             synchronized(entry.lock) {
-                if (entry.cancelled.get() || entry.lastReadChunk < 0) return 0L
+                if (entry.cancelled.get() || entry.lastReadChunk < 0 || entry.totalSize <= 0L) return 0L
+                val ahead = if (entry.diskAvailable && entry.maxDiskChunks > 0) entry.prefetchAhead else (MAX_RAM_CHUNKS - 1L)
+                val lastIdx = minOf((entry.totalSize - 1L) / entry.chunkSize, entry.lastReadChunk + ahead)
                 var bytes = 0L
-                for (idx in entry.lastReadChunk + 1..entry.lastReadChunk + entry.prefetchAhead) {
+                for (idx in entry.lastReadChunk + 1..lastIdx) {
                     if (idx !in entry.chunks && idx !in entry.disk) break
-                    bytes += minOf(CHUNK_SIZE, entry.totalSize - idx * CHUNK_SIZE)
+                    bytes += minOf(entry.chunkSize, entry.totalSize - idx * entry.chunkSize)
                 }
                 return bytes
             }
         }
+
+    fun activePrecacheSnapshot(): ActivePrecacheSnapshot {
+        val entry = activeEntry ?: return ActivePrecacheSnapshot()
+        synchronized(entry.lock) {
+            if (entry.cancelled.get() || entry.lastReadChunk < 0 || entry.totalSize <= 0L) {
+                return ActivePrecacheSnapshot(
+                    diskEnabled = entry.diskAvailable && entry.maxDiskChunks > 0,
+                    diskBudgetBytes = entry.diskBudgetBytes,
+                    diskUsedBytes = entry.diskUsedBytes
+                )
+            }
+            val diskEnabled = entry.diskAvailable && entry.maxDiskChunks > 0
+            val ahead = if (diskEnabled) entry.prefetchAhead else (MAX_RAM_CHUNKS - 1L)
+            val lastIdx = minOf((entry.totalSize - 1L) / entry.chunkSize, entry.lastReadChunk + ahead)
+            var contiguousAhead = 0L
+            var targetWindowBytes = 0L
+            var missingInWindow = false
+            for (idx in entry.lastReadChunk + 1..lastIdx) {
+                val len = minOf(entry.chunkSize, entry.totalSize - idx * entry.chunkSize)
+                targetWindowBytes += len
+                val cached = idx in entry.chunks || idx in entry.disk
+                if (cached && !missingInWindow) {
+                    contiguousAhead += len
+                } else if (!cached) {
+                    missingInWindow = true
+                }
+            }
+            val windowFull = !missingInWindow && entry.inFlight.isEmpty()
+            return ActivePrecacheSnapshot(
+                diskEnabled = diskEnabled,
+                diskBudgetBytes = entry.diskBudgetBytes,
+                diskUsedBytes = entry.diskUsedBytes,
+                bufferedAheadBytes = contiguousAhead,
+                windowTargetBytes = targetWindowBytes,
+                windowFull = windowFull,
+                inFlightCount = entry.inFlight.size
+            )
+        }
+    }
+
+    /**
+     * Ensures background sliding-window prefetch is running (e.g. when player is paused),
+     * filling up to the active tier's window ceiling and stopping automatically once full.
+     */
+    fun ensurePrefetchRunning(proxyUrlOrToken: String? = null) {
+        val entry = if (proxyUrlOrToken.isNullOrBlank()) activeEntry else entries[extractToken(proxyUrlOrToken)]
+        if (entry == null || entry.cancelled.get()) return
+        val cur = entry.lastReadChunk
+        if (cur >= 0L) {
+            fetchPool.execute { triggerPrefetch(entry, cur) }
+        }
+    }
+
+    /** Total bytes currently stored on disk under the proxy precache root directory. */
+    fun currentDiskCacheUsageBytes(): Long {
+        val root = cacheRoot ?: return 0L
+        return runCatching { dirSizeBytes(root) }.getOrDefault(0L)
+    }
+
+    private fun dirSizeBytes(file: File): Long {
+        if (!file.exists()) return 0L
+        if (file.isFile) return file.length()
+        return file.listFiles().orEmpty().sumOf { dirSizeBytes(it) }
+    }
+
+    /**
+     * Deletes all disk precache files immediately (used by Settings "清除预缓存").
+     * Active stream entries stay alive but rotate to a clean disk generation.
+     * @return freed bytes count
+     */
+    fun clearAllDiskCache(): Long {
+        val before = currentDiskCacheUsageBytes()
+        for (entry in entries.values) {
+            val oldDir = synchronized(entry.lock) {
+                entry.disk.clear()
+                entry.diskUsedBytes = 0L
+                val prev = entry.diskDir
+                if (entry.diskBudgetBytes > 0L && cacheRoot != null) {
+                    entry.diskGeneration++
+                    entry.diskDir = File(cacheRoot, "${entry.token}_g${entry.diskGeneration}")
+                }
+                prev
+            }
+            if (oldDir != null) {
+                synchronized(entry.diskLock) {
+                    runCatching { oldDir.deleteRecursively() }
+                }
+            }
+        }
+        val root = cacheRoot
+        if (root != null && root.isDirectory) {
+            root.listFiles().orEmpty().forEach { child ->
+                runCatching { child.deleteRecursively() }
+            }
+        }
+        val after = currentDiskCacheUsageBytes()
+        return (before - after).coerceAtLeast(0L)
+    }
 
     val isThrottled: Boolean
         get() = System.currentTimeMillis() < (activeEntry?.backoffUntilMs ?: 0L)
@@ -334,6 +466,23 @@ object LocalStreamProxy {
         }
     }
 
+    internal fun diskGenerationFor(proxyUrlOrToken: String): Int {
+        val token = extractToken(proxyUrlOrToken)
+        return entries[token]?.diskGeneration ?: 0
+    }
+
+    internal fun diskUsedBytesFor(proxyUrlOrToken: String): Long {
+        val token = extractToken(proxyUrlOrToken)
+        val entry = entries[token] ?: return 0L
+        return synchronized(entry.lock) { entry.diskUsedBytes }
+    }
+
+    internal fun inFlightCountFor(proxyUrlOrToken: String): Int {
+        val token = extractToken(proxyUrlOrToken)
+        val entry = entries[token] ?: return 0
+        return synchronized(entry.lock) { entry.inFlight.size }
+    }
+
     @Synchronized
     fun unregisterStream(proxyUrlOrToken: String) {
         val token = extractToken(proxyUrlOrToken)
@@ -346,12 +495,20 @@ object LocalStreamProxy {
         val pending = synchronized(entry.lock) {
             entry.chunks.clear()
             entry.disk.clear()
+            entry.diskUsedBytes = 0L
             entry.inFlight.values.toList().also { entry.inFlight.clear() }
         }
         entry.probe.cancelNow()
         pending.forEach { it.cancelNow() }
+        val dirsToDelete = buildList {
+            entry.diskDir?.let { add(it) }
+            cacheRoot?.listFiles { f -> f.name == entry.token || f.name.startsWith("${entry.token}_g") }
+                ?.forEach { add(it) }
+        }.distinctBy { it.absolutePath }
         clientPool.execute {
-            synchronized(entry.diskLock) { entry.diskDir?.deleteRecursively() }
+            synchronized(entry.diskLock) {
+                dirsToDelete.forEach { runCatching { it.deleteRecursively() } }
+            }
         }
     }
 
@@ -366,7 +523,9 @@ object LocalStreamProxy {
         ext: String = "mkv",
         refreshUrl: (suspend () -> String?)? = null,
         refreshAuth: (suspend () -> Pair<String, String>?)? = null,
-        isExternal: Boolean = false
+        isExternal: Boolean = false,
+        diskBudgetBytes: Long = DEFAULT_DISK_BUDGET_BYTES,
+        chunkSizeBytes: Long = if (diskBudgetBytes >= 512L * 1024 * 1024) LARGE_TIER_CHUNK_SIZE else CHUNK_SIZE
     ): String {
         val port = ensureStarted()
         while (entries.size >= MAX_ACTIVE_STREAMS) {
@@ -375,6 +534,8 @@ object LocalStreamProxy {
         }
         val cleanExt = ext.trim().trimStart('.').lowercase().takeIf { it.isNotEmpty() && it.length <= 6 } ?: "mkv"
         val token = UUID.randomUUID().toString().replace("-", "").take(14)
+        val safeChunkSize = chunkSizeBytes.coerceAtLeast(256L * 1024L)
+        val safeDiskBudget = diskBudgetBytes.coerceAtLeast(0L)
         val entry = StreamEntry(
             token = token,
             remoteUrl = remoteUrl,
@@ -384,6 +545,8 @@ object LocalStreamProxy {
             origin = origin,
             contentType = guessContentType(cleanExt),
             totalSize = if (knownSize > 0L) knownSize else -1L,
+            diskBudgetBytes = safeDiskBudget,
+            chunkSize = safeChunkSize,
             refreshUrl = refreshUrl,
             refreshAuth = refreshAuth
         )
@@ -513,14 +676,15 @@ object LocalStreamProxy {
                 if (method == "HEAD") return
 
                 // Metadata and tail Cues probes share the cache without stealing the playback window.
-                val probe = contentLen <= CHUNK_SIZE / 2
+                val chunkSz = entry.chunkSize
+                val probe = contentLen <= chunkSz / 2
                 var pos = rangeStart
                 while (pos <= rangeEnd && !entry.cancelled.get()) {
-                    val chunkIdx = pos / CHUNK_SIZE
+                    val chunkIdx = pos / chunkSz
                     val leading = preemptStaleOnJump(entry, chunkIdx, readerId, pos == rangeStart, probe)
-                    val off = (pos - chunkIdx * CHUNK_SIZE).toInt()
-                    val chunkEndByte = minOf(total - 1L, chunkIdx * CHUNK_SIZE + (CHUNK_SIZE - 1L))
-                    val maxRelPos = minOf(chunkEndByte - chunkIdx * CHUNK_SIZE + 1L, rangeEnd - chunkIdx * CHUNK_SIZE + 1L).toInt()
+                    val off = (pos - chunkIdx * chunkSz).toInt()
+                    val chunkEndByte = minOf(total - 1L, chunkIdx * chunkSz + (chunkSz - 1L))
+                    val maxRelPos = minOf(chunkEndByte - chunkIdx * chunkSz + 1L, rangeEnd - chunkIdx * chunkSz + 1L).toInt()
                     val sink = ChunkStreamSink(out, off, maxRelPos)
 
                     val data = getOrFetchChunk(entry, chunkIdx, leading, sink)
@@ -661,7 +825,7 @@ object LocalStreamProxy {
                     if (size <= 0L) return@use
                     res.header("Content-Type")?.takeIf { it.isNotBlank() }?.let { entry.contentType = it }
                     if (size > LARGE_STREAM) {
-                        entry.prefetchAhead = 192L
+                        entry.prefetchAhead = computePrefetchAhead(size, entry.maxDiskChunks)
                         if (System.currentTimeMillis() >= entry.backoffUntilMs) entry.activeConcurrency = 8
                     }
                     entry.totalSize = size
@@ -682,6 +846,7 @@ object LocalStreamProxy {
         probe: Boolean
     ): Boolean {
         val stale = ArrayList<InFlightItem>()
+        var invalidatedDiskDir: File? = null
         synchronized(entry.lock) {
             val prev = entry.lastReadChunk
             if (entry.cancelled.get() || readerId < entry.readerId) return false
@@ -690,7 +855,35 @@ object LocalStreamProxy {
             entry.lastReadChunk = idx
             activeEntry = entry
             entry.failedPrefetch.removeAll { it <= idx || it > idx + entry.prefetchAhead }
-            if (first && !probe && prev >= 0 && abs(idx - prev) > 4L) {
+
+            val jumpDist = if (prev >= 0) abs(idx - prev) else 0L
+            val isLargeJumpOutsideCache = first && !probe && prev >= 0 &&
+                jumpDist >= LARGE_JUMP_INVALIDATE_CHUNKS &&
+                idx !in entry.chunks && idx !in entry.disk
+
+            if (isLargeJumpOutsideCache) {
+                // Large seek out of the cached sliding window: invalidate entire old window and re-fetch cleanly.
+                rateMeter.reset()
+                entry.chunks.clear()
+                entry.disk.clear()
+                entry.diskUsedBytes = 0L
+                entry.failedPrefetch.clear()
+                val oldDir = entry.diskDir
+                if (entry.diskBudgetBytes > 0L && cacheRoot != null) {
+                    entry.diskGeneration++
+                    entry.diskDir = File(cacheRoot, "${entry.token}_g${entry.diskGeneration}")
+                    entry.diskAvailable = true
+                    invalidatedDiskDir = oldDir
+                }
+                val iterator = entry.inFlight.iterator()
+                while (iterator.hasNext()) {
+                    val (_, item) = iterator.next()
+                    if (item.readers <= 1 && !item.independent) {
+                        iterator.remove()
+                        stale.add(item)
+                    }
+                }
+            } else if (first && !probe && prev >= 0 && jumpDist > 4L) {
                 rateMeter.reset()
                 val iterator = entry.inFlight.iterator()
                 while (iterator.hasNext()) {
@@ -703,16 +896,24 @@ object LocalStreamProxy {
             }
         }
         stale.forEach { it.cancelNow() }
+        if (invalidatedDiskDir != null) {
+            val dirToRemove = invalidatedDiskDir
+            clientPool.execute {
+                synchronized(entry.diskLock) {
+                    runCatching { dirToRemove.deleteRecursively() }
+                }
+            }
+        }
         return true
     }
 
     private fun triggerPrefetch(entry: StreamEntry, currentChunk: Long) {
         synchronized(entry.lock) {
-            if (entry.cancelled.get() || currentChunk < 0 || currentChunk != entry.lastReadChunk) return
+            if (entry.cancelled.get() || currentChunk < 0 || currentChunk != entry.lastReadChunk || entry.totalSize <= 0L) return
             val conc = if (System.currentTimeMillis() < entry.backoffUntilMs) MIN_CONCURRENCY
             else entry.activeConcurrency.coerceIn(MIN_CONCURRENCY, MAX_CONCURRENCY)
-            val ahead = if (entry.diskAvailable) entry.prefetchAhead else MAX_RAM_CHUNKS - 1L
-            val last = minOf((entry.totalSize - 1) / CHUNK_SIZE, currentChunk + ahead)
+            val ahead = if (entry.diskAvailable && entry.maxDiskChunks > 0) entry.prefetchAhead else (MAX_RAM_CHUNKS - 1L)
+            val last = minOf((entry.totalSize - 1) / entry.chunkSize, currentChunk + ahead)
             for (idx in currentChunk + 1..last) {
                 if (entry.inFlight.size >= conc) break
                 if (idx in entry.chunks || idx in entry.disk || idx in entry.inFlight || idx in entry.failedPrefetch) continue
@@ -722,29 +923,43 @@ object LocalStreamProxy {
     }
 
     // Serialize disk writes and cleanup without holding the lock used by the stats UI.
-    private fun spool(entry: StreamEntry, idx: Long, data: ByteArray): Boolean {
+    private fun spool(entry: StreamEntry, idx: Long, data: ByteArray, expectedGen: Int): Boolean {
+        if (entry.diskBudgetBytes <= 0L || entry.maxDiskChunks <= 0) return false
         val dir = entry.diskDir ?: return false
         synchronized(entry.diskLock) {
-            if (entry.cancelled.get() || (dir.parentFile?.usableSpace ?: 0L) < effectiveMinFreeBytes()) return false
+            if (entry.cancelled.get() || entry.diskGeneration != expectedGen) return false
+            if ((dir.parentFile?.usableSpace ?: 0L) < effectiveMinFreeBytes(entry)) return false
             if (!dir.isDirectory && !dir.mkdirs()) return false
-            val victim = synchronized(entry.lock) {
-                if (entry.disk.size < MAX_DISK_CHUNKS) null else {
-                    entry.disk.keys.firstOrNull {
-                        it < entry.lastReadChunk || it > entry.lastReadChunk + entry.prefetchAhead
-                    } ?: entry.disk.keys.first()
-                }
-            }
-            if (victim != null) {
+            // Evict out-of-window or oldest chunks until within maxDiskChunks & diskBudgetBytes
+            while (true) {
+                val victim = synchronized(entry.lock) {
+                    if (entry.diskGeneration != expectedGen) return false
+                    val overCount = entry.disk.size >= entry.maxDiskChunks
+                    val overBytes = entry.diskUsedBytes + data.size.toLong() > entry.diskBudgetBytes && entry.disk.isNotEmpty()
+                    if (!overCount && !overBytes) null else {
+                        entry.disk.keys.firstOrNull {
+                            it < entry.lastReadChunk || it > entry.lastReadChunk + entry.prefetchAhead
+                        } ?: entry.disk.keys.first()
+                    }
+                } ?: break
                 val old = File(dir, "$victim.chk")
                 if (!old.delete() && old.exists()) return false
-                synchronized(entry.lock) { entry.disk.remove(victim) }
+                synchronized(entry.lock) {
+                    val removedSize = entry.disk.remove(victim) ?: 0
+                    entry.diskUsedBytes = (entry.diskUsedBytes - removedSize.toLong()).coerceAtLeast(0L)
+                }
             }
             val tmp = File(dir, "$idx.tmp")
             try {
                 tmp.writeBytes(data)
-                if (entry.cancelled.get() || !tmp.renameTo(File(dir, "$idx.chk"))) return false
+                if (entry.cancelled.get() || entry.diskGeneration != expectedGen ||
+                    !tmp.renameTo(File(dir, "$idx.chk"))
+                ) return false
                 synchronized(entry.lock) {
-                    if (!entry.cancelled.get()) entry.disk[idx] = data.size
+                    if (!entry.cancelled.get() && entry.diskGeneration == expectedGen) {
+                        val prevSize = entry.disk.put(idx, data.size) ?: 0
+                        entry.diskUsedBytes = (entry.diskUsedBytes - prevSize.toLong() + data.size.toLong()).coerceAtLeast(0L)
+                    }
                 }
                 return true
             } finally {
@@ -763,18 +978,19 @@ object LocalStreamProxy {
         }
     }
 
-    private fun cacheChunkLocked(entry: StreamEntry, idx: Long, item: InFlightItem, data: ByteArray?) {
-        val saved = data != null && !item.aborted.get() && runCatching { spool(entry, idx, data) }.getOrDefault(false)
+    private fun cacheChunkLocked(entry: StreamEntry, idx: Long, item: InFlightItem, data: ByteArray?, expectedGen: Int) {
+        val saved = data != null && !item.aborted.get() && entry.diskBudgetBytes > 0L &&
+            runCatching { spool(entry, idx, data, expectedGen) }.getOrDefault(false)
         synchronized(entry.lock) {
             if (entry.inFlight[idx] !== item) return
             entry.inFlight.remove(idx)
-            if (entry.cancelled.get() || item.aborted.get()) return
+            if (entry.cancelled.get() || item.aborted.get() || entry.diskGeneration != expectedGen) return
             if (data == null) {
                 // Do not disable diskAvailable on HTTP fetch failures; only skip speculative requeue.
                 if (!item.isPriority) entry.failedPrefetch.add(idx)
                 return
             }
-            entry.diskAvailable = saved
+            entry.diskAvailable = if (entry.diskBudgetBytes > 0L) saved else false
             putRamLocked(entry, idx, data)
         }
         if (!entry.cancelled.get() && entry.lastReadChunk >= 0) {
@@ -783,8 +999,9 @@ object LocalStreamProxy {
     }
 
     private fun scheduleFetchLocked(entry: StreamEntry, idx: Long, sink: ChunkStreamSink?): InFlightItem {
-        val start = idx * CHUNK_SIZE
-        val end = minOf(entry.totalSize - 1, start + (CHUNK_SIZE - 1))
+        val start = idx * entry.chunkSize
+        val end = minOf(entry.totalSize - 1, start + (entry.chunkSize - 1))
+        val expectedGen = entry.diskGeneration
         val item = InFlightItem().apply {
             this.isPriority = sink != null
             this.sink = sink
@@ -796,7 +1013,7 @@ object LocalStreamProxy {
                 data = fetchSingleAttempt(entry, start, end, item)
                 data
             } finally {
-                cacheChunkLocked(entry, idx, item, data)
+                cacheChunkLocked(entry, idx, item, data, expectedGen)
             }
         }
         return item

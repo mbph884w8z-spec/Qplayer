@@ -131,6 +131,7 @@ import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusProperties
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.Brush
@@ -506,7 +507,7 @@ private fun createCinemaExoPlayer(
     )
     return ExoPlayer.Builder(activity)
         .setRenderersFactory(renderersFactory)
-        .setLoadControl(PlayerBufferConfig.buildLoadControl())
+        .setLoadControl(PlayerBufferConfig.buildLoadControl(fallbackState.resolvedBufferPlan.policy))
         .setMediaSourceFactory(DefaultMediaSourceFactory(dataSourceFactory))
         .setAudioAttributes(audioAttrs, true)
         .setHandleAudioBecomingNoisy(true)
@@ -689,7 +690,14 @@ private fun CinemaPlayerRoot(
     var sessionErrorRecords by remember { mutableStateOf<List<PlaybackErrorRecord>>(emptyList()) }
     var mediaInfoOpenedFromError by remember { mutableStateOf(false) }
     // v77/v78 四级播放降级阶梯与解码诊断状态（收拢进独立状态对象，避免 CinemaPlayerRoot 寄存器压力触发 R8 VerifyError）
-    val fallbackState = remember { PlaybackFallbackState() }
+    val fallbackState = remember {
+        PlaybackFallbackState().apply {
+            resolvedBufferPlan = PlayerBufferConfig.resolvePlanForCacheDir(
+                requestedTierId = store.prefs.bufferTier,
+                cacheDir = context.cacheDir
+            )
+        }
+    }
     // HDMI / HAL 音频源码直通状态（同样收拢进独立 @Stable 状态对象）
     val audioPassthroughState = remember {
         val attrs = AudioAttributes.Builder()
@@ -910,46 +918,106 @@ private fun CinemaPlayerRoot(
 
     fun resolvePlayableUrlAndHeaders(variant: VideoVariant, provider: String, file: MediaFile?): String {
         unregisterActiveProxy()
+        val bufPlan = PlayerBufferConfig.resolvePlanForCacheDir(
+            requestedTierId = store.prefs.bufferTier,
+            cacheDir = context.cacheDir
+        )
+        fallbackState.resolvedBufferPlan = bufPlan
+        if (!fallbackState.bufferDowngradeToastShown && !bufPlan.downgradeNotice.isNullOrBlank()) {
+            fallbackState.bufferDowngradeToastShown = true
+            subStatusToast = bufPlan.downgradeNotice.orEmpty()
+        }
+
         val isQuarkOrig = isQuarkProvider && QuarkStreamSelector.isOriginalVariant(variant)
         val quarkMode = QuarkOriginalMode.normalize(store.config.quarkOriginalMode)
-        val shouldProxy = isQuarkOrig && quarkMode != QuarkOriginalMode.OFF && store.prefs.quarkProxyEnabled
-        if (!shouldProxy) {
+        val shouldProxyQuark = isQuarkOrig && quarkMode != QuarkOriginalMode.OFF && store.prefs.quarkProxyEnabled
+
+        // 磁盘预缓存仅覆盖夸克原画 + 115 原画；Emby / WebDAV / SMB 保持直连与现有降级不动
+        val is115Orig = provider.equals("115", ignoreCase = true) &&
+            variant.resolution.equals("original", ignoreCase = true) &&
+            !variant.isTranscode
+        val shouldProxy115 = is115Orig && bufPlan.effectiveDiskBudgetBytes > 0L
+
+        if (!shouldProxyQuark && !shouldProxy115) {
             applyHeadersForVariant(variant, provider)
             return variant.url
         }
-        val fidSnap = file?.fid.orEmpty().ifBlank { currentFid }
+
         val extSnap = file?.ext?.ifBlank { "mkv" } ?: "mkv"
         val sizeSnap = if (variant.size > 0L) variant.size else (file?.size ?: 0L)
-        val refreshCb: (suspend () -> Pair<String, String>?)? = if (fidSnap.isNotBlank()) {
-            {
-                runCatching {
-                    val url = quark.getDownloadUrl(fidSnap, force = true)
-                    url to quark.cookie
-                }.getOrNull()
+        return if (shouldProxyQuark) {
+            val fidSnap = file?.fid.orEmpty().ifBlank { currentFid }
+            val refreshCb: (suspend () -> Pair<String, String>?)? = if (fidSnap.isNotBlank()) {
+                {
+                    runCatching {
+                        val url = quark.getDownloadUrl(fidSnap, force = true)
+                        url to quark.cookie
+                    }.getOrNull()
+                }
+            } else null
+            runCatching {
+                val proxyUrl = LocalStreamProxy.registerStream(
+                    remoteUrl = variant.url,
+                    cookie = quark.cookie,
+                    userAgent = variant.userAgent.ifBlank { com.quarkbox.app.data.QuarkClient.PC_CLIENT_UA },
+                    referer = variant.referer.ifBlank { "https://pan.quark.cn/" },
+                    origin = "https://pan.quark.cn",
+                    knownSize = sizeSnap,
+                    ext = extSnap,
+                    refreshAuth = refreshCb,
+                    diskBudgetBytes = bufPlan.effectiveDiskBudgetBytes
+                )
+                activeProxyUrlRef.set(proxyUrl)
+                usingProxyForActive = true
+                // ExoPlayer 连 127.0.0.1 时不带 Cookie/UA/Referer，全部由代理注入
+                activeCallFactory.set(defaultPlayerOkHttp)
+                activeStreamHeaders.set(emptyMap())
+                proxyUrl
+            }.getOrElse {
+                usingProxyForActive = false
+                applyHeadersForVariant(variant, provider)
+                subStatusToast = "原画分段加速启动失败，已回退单连接直连"
+                variant.url
             }
-        } else null
-        return runCatching {
-            val proxyUrl = LocalStreamProxy.registerStream(
-                remoteUrl = variant.url,
-                cookie = quark.cookie,
-                userAgent = variant.userAgent.ifBlank { com.quarkbox.app.data.QuarkClient.PC_CLIENT_UA },
-                referer = variant.referer.ifBlank { "https://pan.quark.cn/" },
-                origin = "https://pan.quark.cn",
-                knownSize = sizeSnap,
-                ext = extSnap,
-                refreshAuth = refreshCb
-            )
-            activeProxyUrlRef.set(proxyUrl)
-            usingProxyForActive = true
-            // ExoPlayer 连 127.0.0.1 时不带 Cookie/UA/Referer，全部由代理注入
-            activeCallFactory.set(defaultPlayerOkHttp)
-            activeStreamHeaders.set(emptyMap())
-            proxyUrl
-        }.getOrElse {
-            usingProxyForActive = false
-            applyHeadersForVariant(variant, provider)
-            subStatusToast = "原画分段加速启动失败，已回退单连接直连"
-            variant.url
+        } else {
+            val pickSnap = file?.pickCode?.ifBlank { currentPickCode } ?: currentPickCode.ifBlank { currentFid }
+            val headers115 = net115.playerHeaders(variant)
+            val cookie115 = headers115["Cookie"].orEmpty().ifBlank { variant.cookie }
+            val ua115 = headers115["User-Agent"].orEmpty().ifBlank { variant.userAgent.ifBlank { com.quarkbox.app.data.QuarkClient.WEB_UA } }
+            val referer115 = headers115["Referer"].orEmpty().ifBlank { variant.referer.ifBlank { "https://115.com/" } }
+            val refreshCb115: (suspend () -> Pair<String, String>?)? = if (pickSnap.isNotBlank()) {
+                {
+                    runCatching {
+                        val refreshed = net115.getPlayStream(pickSnap, "original", forceRefresh = true)
+                        val orig = refreshed.all.firstOrNull { it.resolution.equals("original", ignoreCase = true) }
+                            ?: refreshed.selected
+                        val refreshedCookie = net115.playerHeaders(orig)["Cookie"].orEmpty().ifBlank { orig.cookie }
+                        orig.url to refreshedCookie
+                    }.getOrNull()
+                }
+            } else null
+            runCatching {
+                val proxyUrl = LocalStreamProxy.registerStream(
+                    remoteUrl = variant.url,
+                    cookie = cookie115,
+                    userAgent = ua115,
+                    referer = referer115,
+                    origin = "https://115.com",
+                    knownSize = sizeSnap,
+                    ext = extSnap,
+                    refreshAuth = refreshCb115,
+                    diskBudgetBytes = bufPlan.effectiveDiskBudgetBytes
+                )
+                activeProxyUrlRef.set(proxyUrl)
+                usingProxyForActive = true
+                activeCallFactory.set(defaultPlayerOkHttp)
+                activeStreamHeaders.set(emptyMap())
+                proxyUrl
+            }.getOrElse {
+                usingProxyForActive = false
+                applyHeadersForVariant(variant, provider)
+                variant.url
+            }
         }
     }
 
@@ -1938,6 +2006,107 @@ private fun CinemaPlayerRoot(
 
     DisposableEffect(exoPlayer) {
         onBindPlayer(exoPlayer) { persistProgressNow(isStop = true) }
+        fun tryApplyFormatPrecheck(
+            mimeType: String?,
+            codecs: String?,
+            width: Int,
+            height: Int,
+            trackSupportUnsupported: Boolean
+        ) {
+            if (fallbackState.fallbackStage != PlaybackFallbackStage.DV_NATIVE) return
+            if (fallbackState.precheckApplied || fallbackState.precheckRolledBack || fallbackState.firstFrameRenderedForAttempt) return
+            val curr = activeVariant
+            val isQuarkOrig = isQuarkProvider && curr != null && QuarkStreamSelector.isOriginalVariant(curr)
+            val quarkMode = QuarkOriginalMode.normalize(store.config.quarkOriginalMode)
+            val nextTranscode = pickDecodeTranscodeFallback(streamInfo?.all.orEmpty())
+            val pre = PlaybackFallbackEngine.evaluateTrackPrecheck(
+                mimeType = mimeType,
+                codecs = codecs,
+                width = width,
+                height = height,
+                trackSupportUnsupported = trackSupportUnsupported,
+                capabilities = AndroidDeviceVideoCapabilityProbe.probe(),
+                isQuarkOriginal = isQuarkOrig,
+                quarkOriginalMode = quarkMode,
+                hasTranscodeFallback = nextTranscode != null,
+                precheckDisabledForSession = fallbackState.precheckRolledBack
+            )
+            val posNow = exoPlayer.currentPosition.coerceAtLeast(0L)
+            when (pre) {
+                is PrecheckDecision.StartHdr10BaseLayer -> {
+                    fallbackState.precheckApplied = true
+                    fallbackState.nativeLevel1Tried = false
+                    fallbackState.hdr10FallbackActiveRef.set(true)
+                    fallbackState.fallbackStage = PlaybackFallbackStage.HDR10_BASE_LAYER
+                    fallbackState.fallbackStatusNote = "第 2 级：HDR10 基础层（能力预判直达）"
+                    fallbackState.pendingSuccessToast =
+                        "设备不支持${DolbyVisionProfileDetector.profileDisplayLabel(pre.profile)}，已降级 HDR10 播放"
+                    fallbackState.recordTrailStep(pre.reason)
+                    fallbackState.markNewAttempt()
+                    subStatusToast = "正在尝试兼容播放…"
+                    val gen = ++loadGeneration
+                    scope.launch {
+                        delay(80L)
+                        if (gen != loadGeneration) return@launch
+                        exoPlayer.stop()
+                        exoPlayer.prepare()
+                        if (posNow > 1000L) exoPlayer.seekTo(posNow)
+                        exoPlayer.playWhenReady = true
+                    }
+                }
+                is PrecheckDecision.StartTranscode -> {
+                    if (nextTranscode != null) {
+                        if (curr != null) triedFallbackUrls.add(curr.url)
+                        fallbackState.precheckApplied = true
+                        fallbackState.nativeLevel1Tried = false
+                        fallbackState.fallbackStage = PlaybackFallbackStage.TRANSCODE
+                        fallbackState.fallbackStatusNote = "第 3 级：转码流（预判直达 · ${nextTranscode.label}）"
+                        fallbackState.pendingSuccessToast =
+                            if (pre.profile == DolbyVisionProfile.PROFILE_5) {
+                                "杜比视界 Profile 5 无基础层，已降级转码播放（${nextTranscode.label}）"
+                            } else {
+                                "设备不支持当前视频格式，已直切转码播放（${nextTranscode.label}）"
+                            }
+                        fallbackState.recordTrailStep("${pre.reason} → ${nextTranscode.label}")
+                        val gen = ++loadGeneration
+                        scope.launch {
+                            delay(80L)
+                            if (gen != loadGeneration) return@launch
+                            switchToVariantInPlace(
+                                target = nextTranscode,
+                                toast = "正在尝试 ${nextTranscode.label} 兼容播放…",
+                                markDegraded = isQuarkOrig,
+                                resumeAtMs = posNow
+                            )
+                        }
+                    }
+                }
+                is PrecheckDecision.StartSoftwareDecode -> {
+                    fallbackState.precheckApplied = true
+                    fallbackState.nativeLevel1Tried = false
+                    fallbackState.hdr10FallbackActiveRef.set(false)
+                    fallbackState.forceSoftwareOnlyVideoRef.set(true)
+                    fallbackState.softwareFallbackAttempted = true
+                    fallbackState.fallbackStage = PlaybackFallbackStage.SOFTWARE_DECODE
+                    fallbackState.fallbackStatusNote = "软件解码（能力预判直达）"
+                    fallbackState.pendingSuccessToast = "设备硬解不支持，已自动切至软件解码"
+                    fallbackState.recordTrailStep(pre.reason)
+                    fallbackState.markNewAttempt()
+                    subStatusToast = "正在尝试软件解码…"
+                    val gen = ++loadGeneration
+                    scope.launch {
+                        delay(80L)
+                        if (gen != loadGeneration) return@launch
+                        exoPlayer.stop()
+                        exoPlayer.prepare()
+                        if (posNow > 1000L) exoPlayer.seekTo(posNow)
+                        exoPlayer.playWhenReady = true
+                    }
+                }
+                PrecheckDecision.None -> Unit
+            }
+        }
+
         // 3.6 媒体信息：捕获实际使用的音视频解码器名、原始视频格式、首帧渲染确认与能力预判
         val analytics = object : AnalyticsListener {
             override fun onVideoInputFormatChanged(
@@ -1955,74 +2124,13 @@ private fun CinemaPlayerRoot(
                     if (!format.codecs.isNullOrBlank()) fallbackState.lastSourceVideoCodecs = format.codecs
                     if (!format.sampleMimeType.isNullOrBlank()) fallbackState.lastSourceVideoMime = format.sampleMimeType
 
-                    // 混合预判：仅当 MediaCodecList 明确确认设备不支持该 DV Profile 时跳过必败第 1 级；
-                    // 若预判档随后失败，状态机会自动预判回退回第 1 级原生硬解一次。
-                    if (detected != DolbyVisionProfile.NONE &&
-                        !fallbackState.precheckApplied &&
-                        !fallbackState.precheckRolledBack &&
-                        !fallbackState.firstFrameRenderedForAttempt
-                    ) {
-                        val curr = activeVariant
-                        val isQuarkOrig = isQuarkProvider && curr != null && QuarkStreamSelector.isOriginalVariant(curr)
-                        val quarkMode = QuarkOriginalMode.normalize(store.config.quarkOriginalMode)
-                        val nextTranscode = pickDecodeTranscodeFallback(streamInfo?.all.orEmpty())
-                        val pre = PlaybackFallbackEngine.evaluatePrecheck(
-                            profile = detected,
-                            capabilities = AndroidDeviceVideoCapabilityProbe.probe(),
-                            isQuarkOriginal = isQuarkOrig,
-                            quarkOriginalMode = quarkMode,
-                            hasTranscodeFallback = nextTranscode != null,
-                            precheckDisabledForSession = fallbackState.precheckRolledBack
-                        )
-                        val posNow = exoPlayer.currentPosition.coerceAtLeast(0L)
-                        when (pre) {
-                            is PrecheckDecision.StartHdr10BaseLayer -> {
-                                fallbackState.precheckApplied = true
-                                fallbackState.nativeLevel1Tried = false
-                                fallbackState.hdr10FallbackActiveRef.set(true)
-                                fallbackState.fallbackStage = PlaybackFallbackStage.HDR10_BASE_LAYER
-                                fallbackState.fallbackStatusNote = "第 2 级：HDR10 基础层（能力预判直达）"
-                                fallbackState.pendingSuccessToast =
-                                    "设备不支持${DolbyVisionProfileDetector.profileDisplayLabel(pre.profile)}，已降级 HDR10 播放"
-                                fallbackState.recordTrailStep(pre.reason)
-                                fallbackState.markNewAttempt()
-                                subStatusToast = "正在尝试兼容播放…"
-                                val gen = ++loadGeneration
-                                scope.launch {
-                                    delay(80L)
-                                    if (gen != loadGeneration) return@launch
-                                    exoPlayer.stop()
-                                    exoPlayer.prepare()
-                                    if (posNow > 1000L) exoPlayer.seekTo(posNow)
-                                    exoPlayer.playWhenReady = true
-                                }
-                            }
-                            is PrecheckDecision.StartTranscode -> {
-                                if (nextTranscode != null) {
-                                    if (curr != null) triedFallbackUrls.add(curr.url)
-                                    fallbackState.precheckApplied = true
-                                    fallbackState.nativeLevel1Tried = false
-                                    fallbackState.fallbackStage = PlaybackFallbackStage.TRANSCODE
-                                    fallbackState.fallbackStatusNote = "第 3 级：转码流（预判直达 · ${nextTranscode.label}）"
-                                    fallbackState.pendingSuccessToast =
-                                        "杜比视界 Profile 5 无基础层，已降级转码播放（${nextTranscode.label}）"
-                                    fallbackState.recordTrailStep("${pre.reason} → ${nextTranscode.label}")
-                                    val gen = ++loadGeneration
-                                    scope.launch {
-                                        delay(80L)
-                                        if (gen != loadGeneration) return@launch
-                                        switchToVariantInPlace(
-                                            target = nextTranscode,
-                                            toast = "正在尝试 ${nextTranscode.label} 兼容播放…",
-                                            markDegraded = isQuarkOrig,
-                                            resumeAtMs = posNow
-                                        )
-                                    }
-                                }
-                            }
-                            PrecheckDecision.None -> Unit
-                        }
-                    }
+                    tryApplyFormatPrecheck(
+                        mimeType = format.sampleMimeType,
+                        codecs = format.codecs,
+                        width = format.width,
+                        height = format.height,
+                        trackSupportUnsupported = false
+                    )
                 }
             }
 
@@ -2033,6 +2141,7 @@ private fun CinemaPlayerRoot(
             ) {
                 if (!fallbackState.firstFrameRenderedForAttempt) {
                     fallbackState.firstFrameRenderedForAttempt = true
+                    fallbackState.clearSlowNetworkPrompt()
                     fallbackState.pendingSuccessToast?.takeIf { it.isNotBlank() }?.let { msg ->
                         subStatusToast = msg
                         fallbackState.pendingSuccessToast = null
@@ -2172,6 +2281,10 @@ private fun CinemaPlayerRoot(
             override fun onIsPlayingChanged(playing: Boolean) {
                 isPlaying = playing
                 updateReadyResetTimer()
+                if (!playing && usingProxyForActive) {
+                    // 暂停时继续后台预载滑动窗口直至窗口满即停
+                    LocalStreamProxy.ensurePrefetchRunning(activeProxyUrlRef.get())
+                }
                 if (!playing && embyRecordId != null && exoPlayer.playbackState == Player.STATE_READY) {
                     val pos = exoPlayer.currentPosition.coerceAtLeast(0L)
                     if (pos > 3_000L) reportEmbyProgressNow(pos, isPaused = true)
@@ -2206,6 +2319,7 @@ private fun CinemaPlayerRoot(
                     }
                 }
                 if (state == Player.STATE_ENDED) {
+                    unregisterActiveProxy()
                     persistProgressNow(isStop = true)
                     if (mediaItem?.isTv == true && store.prefs.autoPlayNext && nextEpisodeFile() != null) {
                         nextEpCountdown = 5
@@ -2216,6 +2330,38 @@ private fun CinemaPlayerRoot(
             }
 
             override fun onTracksChanged(tracks: Tracks) {
+                // 轨道发现即预检：DV / AV1 / HEVC 10-bit 等已知不支持格式直接跳过，不等出帧超时
+                if (fallbackState.fallbackStage == PlaybackFallbackStage.DV_NATIVE &&
+                    !fallbackState.precheckApplied &&
+                    !fallbackState.precheckRolledBack &&
+                    !fallbackState.firstFrameRenderedForAttempt
+                ) {
+                    val videoGroups = tracks.groups.filter { it.type == C.TRACK_TYPE_VIDEO }
+                    for (vg in videoGroups) {
+                        for (tIdx in 0 until vg.length) {
+                            val fmt = vg.getTrackFormat(tIdx)
+                            if (fmt.width > 0) fallbackState.lastSourceVideoWidth = fmt.width
+                            if (fmt.height > 0) fallbackState.lastSourceVideoHeight = fmt.height
+                            if (!fmt.codecs.isNullOrBlank()) fallbackState.lastSourceVideoCodecs = fmt.codecs
+                            if (!fmt.sampleMimeType.isNullOrBlank()) fallbackState.lastSourceVideoMime = fmt.sampleMimeType
+                            val dv = DolbyVisionProfileDetector.detect(fmt.codecs, fmt.sampleMimeType)
+                            if (dv != DolbyVisionProfile.NONE) fallbackState.activeDolbyVisionProfile = dv
+                            val support = runCatching { vg.getTrackSupport(tIdx) }.getOrDefault(C.FORMAT_HANDLED)
+                            val unsupported = support == C.FORMAT_EXCEEDS_CAPABILITIES ||
+                                support == C.FORMAT_UNSUPPORTED_SUBTYPE ||
+                                support == C.FORMAT_UNSUPPORTED_TYPE
+                            tryApplyFormatPrecheck(
+                                mimeType = fmt.sampleMimeType,
+                                codecs = fmt.codecs,
+                                width = fmt.width,
+                                height = fmt.height,
+                                trackSupportUnsupported = unsupported
+                            )
+                            if (fallbackState.precheckApplied) break
+                        }
+                        if (fallbackState.precheckApplied) break
+                    }
+                }
                 val audios = ArrayList<EmbeddedTrackOption>()
                 val subs = ArrayList<EmbeddedTrackOption>()
                 var selectedSubOpt: EmbeddedTrackOption? = null
@@ -2687,11 +2833,12 @@ private fun CinemaPlayerRoot(
         // v73：字幕加载统一交由下方四级单字幕仲裁 LaunchedEffect（内封 > 外挂同名 > 在线射手网 > 无字幕，尊重手动记忆）
     }
 
-    // 失败超时看门狗：避免硬解黑屏卡死在 STATE_BUFFERING / STATE_READY 不出首帧且不抛 onPlayerError
+    // 失败超时看门狗：严格区分「解码/出帧失败（自动降级）」与「拉流慢缓冲超时（不自动降级，延长等待并提示用户选择）」
     LaunchedEffect(
         fallbackState.attemptGeneration,
         fallbackState.firstFrameRenderedForAttempt,
         fallbackState.fallbackStage,
+        fallbackState.slowNetworkWaitExtensionCount,
         buffering,
         loadingStream,
         panelVisible,
@@ -2711,29 +2858,55 @@ private fun CinemaPlayerRoot(
         if (timeoutMs <= 0L) return@LaunchedEffect
 
         val genSnap = fallbackState.attemptGeneration
+        val extSnap = fallbackState.slowNetworkWaitExtensionCount
         delay(timeoutMs)
-        if (genSnap != fallbackState.attemptGeneration) return@LaunchedEffect
+        if (genSnap != fallbackState.attemptGeneration || extSnap != fallbackState.slowNetworkWaitExtensionCount) return@LaunchedEffect
         if (fallbackState.firstFrameRenderedForAttempt || panelVisible || errorMsg.isNotBlank()) return@LaunchedEffect
         if (!exoPlayer.playWhenReady) return@LaunchedEffect
 
         val readyNow = exoPlayer.playbackState == Player.STATE_READY
         val aheadNow = (exoPlayer.bufferedPosition - exoPlayer.currentPosition).coerceAtLeast(0L)
-        val pullMeasurable = isMeasurableHttpPullSource()
-        val pullBpsNow = if (pullMeasurable) {
-            (currentPullSpeedMbpsOrNull() ?: 0.0).let { (it * 1_000_000.0).toLong() }
-        } else 0L
-        if (PlaybackFallbackEngine.shouldEscalateFirstFrameTimeout(
-                stage = stage,
-                isReadyWithoutFrame = readyNow,
-                bufferedAheadMs = aheadNow,
-                pullRateMeasurable = pullMeasurable,
-                pullBps = pullBpsNow,
-                hadVideoCodecError = fallbackState.videoCodecErrorOccurred
-            )
-        ) {
-            val sec = timeoutMs / 1000L
-            val detail = if (readyNow) "出帧超时(${sec}s · READY无画面)" else "缓冲起播超时(${sec}s)"
-            processPlaybackFailure(error = null, isTimeout = true, timeoutDetail = detail)
+        val action = PlaybackFallbackEngine.classifyFirstFrameTimeout(
+            stage = stage,
+            isReadyWithoutFrame = readyNow,
+            bufferedAheadMs = aheadNow,
+            hadVideoCodecError = fallbackState.videoCodecErrorOccurred
+        )
+        when (action) {
+            FirstFrameTimeoutAction.AUTO_DEGRADE -> {
+                fallbackState.clearSlowNetworkPrompt()
+                val sec = timeoutMs / 1000L
+                val detail = if (readyNow) "出帧超时(${sec}s · READY无画面)" else "解码超时(${sec}s · 数据已缓冲未出帧)"
+                processPlaybackFailure(error = null, isTimeout = true, timeoutDetail = detail)
+            }
+            FirstFrameTimeoutAction.SLOW_NETWORK_WAIT_PROMPT -> {
+                // 数据未拉够起播缓冲：绝不自动降级，延长等待并弹出不抢焦点的慢网提示条由用户选择
+                val speedText = currentPullSpeedMbpsOrNull()?.let { RollingRateMeter.formatMbps(it) }
+                val detailParts = buildList {
+                    if (speedText != null) add("拉流 $speedText")
+                    if (aheadNow > 0L) add(String.format(Locale.US, "已缓冲 %.1fs", aheadNow / 1000.0))
+                }
+                fallbackState.slowNetworkPromptDetail = detailParts.joinToString(" · ")
+                    .ifBlank { "正在拉取起播数据，未自动降级" }
+                fallbackState.slowNetworkPromptVisible = true
+                recordDiagnosticEvent(
+                    PlaybackErrorRecord(
+                        timestampMs = System.currentTimeMillis(),
+                        sourceType = PlaybackDiagnosticLog.sourceTypeLabel(currentProvider, usingProxyForActive),
+                        usingProxy = usingProxyForActive,
+                        errorCode = -408,
+                        errorCodeName = "SLOW_NETWORK_BUFFERING",
+                        errorKind = "NETWORK_SLOW",
+                        exceptionChain = "缓冲起播等待(${timeoutMs / 1000L}s · ${fallbackState.slowNetworkPromptDetail})",
+                        decisionName = "延长等待（提示继续等待/手动降级）",
+                        retrySummary = currentRetrySummary(),
+                        bufferedAheadMs = aheadNow,
+                        positionMs = exoPlayer.currentPosition.coerceAtLeast(0L),
+                        mediaName = currentFile?.name ?: displayTitle
+                    )
+                )
+            }
+            FirstFrameTimeoutAction.IGNORE -> Unit
         }
     }
 
@@ -2926,6 +3099,14 @@ private fun CinemaPlayerRoot(
                     onExit()
                     true
                 }
+                fallbackState.slowNetworkPromptFocused -> {
+                    // 从慢网提示条按返回，退回播放控制，不退出播放
+                    fallbackState.slowNetworkPromptFocused = false
+                    runCatching {
+                        if (controlsVisible) scrubberFocus.requestFocus() else rootFocus.requestFocus()
+                    }
+                    true
+                }
                 controlsVisible && menuRowFocused -> {
                     // 焦点在底部菜单按钮排：BACK 先退回进度条（触发处）
                     hudAutoHideTrigger++
@@ -2963,6 +3144,19 @@ private fun CinemaPlayerRoot(
 
         if (activeDrawer != DrawerType.NONE) return false // 抽屉内交给控件
         if (panelVisible || errorMsg.isNotBlank()) return false // 错误面板按钮（重试/诊断信息/返回）交给控件导航
+        if (fallbackState.slowNetworkPromptFocused) {
+            // 仅当用户主动从菜单排按 ↑ 进入顶部慢网提示条后，才放行左右/OK；按 ↓ 返回播放控制
+            if (event.key == Key.DirectionDown) {
+                if (down) {
+                    fallbackState.slowNetworkPromptFocused = false
+                    runCatching {
+                        if (controlsVisible) bottomBarFocus.requestFocus() else rootFocus.requestFocus()
+                    }
+                }
+                return true
+            }
+            return false
+        }
         when (event.key) {
             Key.DirectionLeft, Key.DirectionRight -> {
                 if (menuRowFocused) {
@@ -3011,7 +3205,16 @@ private fun CinemaPlayerRoot(
                 return true
             }
             Key.DirectionUp -> {
-                if (menuRowFocused) return true // 已在菜单按钮排，不丢焦点
+                if (menuRowFocused) {
+                    if (fallbackState.slowNetworkPromptVisible && down) {
+                        fallbackState.slowNetworkPromptFocused = true
+                        scope.launch {
+                            delay(40L)
+                            runCatching { fallbackState.slowNetworkWaitBtnFocus.requestFocus() }
+                        }
+                    }
+                    return true
+                }
                 if (!down) return true
                 // 默认焦点在进度条：UP 进菜单按钮排
                 controlsVisible = true
@@ -3187,6 +3390,18 @@ private fun CinemaPlayerRoot(
             basicRows.add("当前码率" to RollingRateMeter.formatBpsAsMbps(bps))
         }
 
+        // 6. 已预缓存（内存 + 磁盘合并口径，单位秒）
+        val aheadMsForInfo = (exoPlayer.bufferedPosition - exoPlayer.currentPosition).coerceAtLeast(0L)
+        val proxySnap = if (usingProxyForActive) LocalStreamProxy.activePrecacheSnapshot() else LocalStreamProxy.ActivePrecacheSnapshot()
+        val remainingDurMs = if (durMs > 0L) (durMs - exoPlayer.currentPosition.coerceAtLeast(0L)).coerceAtLeast(0L) else 0L
+        val precacheReadout = PlayerBufferConfig.computeCombinedPrecache(
+            exoBufferedAheadMs = aheadMsForInfo,
+            proxyAheadBytes = proxySnap.bufferedAheadBytes,
+            effectiveBitrateBps = effectiveBps ?: 0L,
+            remainingDurationMs = remainingDurMs
+        )
+        basicRows.add("已预缓存" to "${precacheReadout.totalSeconds} 秒")
+
         // —— 高级信息（折叠收起：所有诊断、编码器、拉流、缓冲、错误码字段）——
         val advancedGroups = ArrayList<MediaInfoGroup>()
 
@@ -3221,7 +3436,18 @@ private fun CinemaPlayerRoot(
                 rows.add("拉流速率（近 5 秒）" to RollingRateMeter.formatMbps(mbps))
             }
             val aheadMs = (exoPlayer.bufferedPosition - exoPlayer.currentPosition).coerceAtLeast(0L)
-            rows.add("前方缓冲" to String.format(Locale.US, "%.1f s", aheadMs / 1000.0))
+            rows.add("缓冲档位" to fallbackState.resolvedBufferPlan.formatSummaryLabel())
+            rows.add("内存前方缓冲" to String.format(Locale.US, "%.1f s", aheadMs / 1000.0))
+            if (usingProxyForActive && proxySnap.diskEnabled && proxySnap.diskBudgetBytes > 0L) {
+                val diskUsedTxt = PlayerBufferConfig.formatSizeGb(proxySnap.diskUsedBytes)
+                val diskMaxTxt = PlayerBufferConfig.formatSizeGb(proxySnap.diskBudgetBytes)
+                val diskAheadSec = (precacheReadout.proxyAheadMs / 1000L).toInt()
+                val fullTag = if (proxySnap.windowFull) " · 窗口已满" else ""
+                rows.add("磁盘预缓存" to "$diskUsedTxt / $diskMaxTxt（领先约 $diskAheadSec 秒$fullTag）")
+            } else if (usingProxyForActive && proxySnap.bufferedAheadBytes > 0L) {
+                val proxyMb = PlayerBufferConfig.formatSizeGb(proxySnap.bufferedAheadBytes)
+                rows.add("代理预取缓存" to "$proxyMb（纯内存）")
+            }
             rows.add("硬解丢帧（本次）" to "$droppedVideoFrames 帧")
             advancedGroups.add(MediaInfoGroup("实时状态", rows))
         }
@@ -4402,6 +4628,64 @@ private fun CinemaPlayerRoot(
                     Text(gestureText, color = Color(0xFFF2F2F7), fontWeight = FontWeight.SemiBold, fontSize = 13.5.sp)
                 }
             }
+        }
+
+        // 6a. Slow-network buffering prompt (NEVER steals remote focus; user chooses keep waiting or manual downgrade)
+        if (!isInPip && fallbackState.slowNetworkPromptVisible && !panelVisible && errorMsg.isBlank() && activeDrawer == DrawerType.NONE) {
+            val hasManualDegradeTarget = pickDecodeTranscodeFallback(streamInfo?.all.orEmpty()) != null ||
+                QuarkStreamSelector.pickTranscodeFallback(
+                    variants = streamInfo?.all.orEmpty(),
+                    preferredResolution = store.prefs.preferredResolution
+                ) != null
+            SlowNetworkWaitBanner(
+                detail = fallbackState.slowNetworkPromptDetail,
+                isTvDevice = isTvDevice,
+                canManualDegrade = hasManualDegradeTarget,
+                focusEnabled = !isTvDevice || fallbackState.slowNetworkPromptFocused,
+                waitFocusRequester = fallbackState.slowNetworkWaitBtnFocus,
+                onKeepWaiting = {
+                    fallbackState.clearSlowNetworkPrompt()
+                    fallbackState.slowNetworkWaitExtensionCount += 1
+                    subStatusToast = "已继续等待缓冲，不自动降级"
+                    if (isTvDevice) {
+                        runCatching {
+                            if (controlsVisible) scrubberFocus.requestFocus() else rootFocus.requestFocus()
+                        }
+                    }
+                },
+                onManualDegrade = {
+                    val fb = pickDecodeTranscodeFallback(streamInfo?.all.orEmpty())
+                        ?: QuarkStreamSelector.pickTranscodeFallback(
+                            variants = streamInfo?.all.orEmpty(),
+                            preferredResolution = store.prefs.preferredResolution
+                        )
+                    fallbackState.clearSlowNetworkPrompt()
+                    if (fb != null) {
+                        val curr = activeVariant
+                        if (curr != null) triedFallbackUrls.add(curr.url)
+                        fallbackState.fallbackStage = PlaybackFallbackStage.TRANSCODE
+                        fallbackState.fallbackStatusNote = "手动降级：${fb.label}"
+                        fallbackState.recordTrailStep("弱网手动降级 → ${fb.label}")
+                        switchToVariantInPlace(
+                            target = fb,
+                            toast = "已手动降级至 ${fb.label} 播放",
+                            markDegraded = isQuarkProvider && curr != null && QuarkStreamSelector.isOriginalVariant(curr),
+                            resumeAtMs = exoPlayer.currentPosition.coerceAtLeast(0L)
+                        )
+                    } else {
+                        subStatusToast = "当前片源无可用降级档位，继续缓冲"
+                    }
+                    if (isTvDevice) {
+                        runCatching {
+                            if (controlsVisible) scrubberFocus.requestFocus() else rootFocus.requestFocus()
+                        }
+                    }
+                },
+                modifier = Modifier
+                    .align(Alignment.TopCenter)
+                    .displayCutoutPadding()
+                    .padding(top = if (controlsVisible) 84.dp else 26.dp, start = 24.dp, end = 24.dp)
+            )
         }
 
         // 6. Resume / Toast / Timeline Mismatch Pill
@@ -6951,6 +7235,123 @@ private fun SubtitleActionChip(
             }
             .clickable(interactionSource = interaction, indication = null, onClick = onClick)
             .padding(horizontal = 12.dp, vertical = 6.dp)
+    ) {
+        Text(
+            text = label,
+            color = fg,
+            style = MaterialTheme.typography.labelMedium,
+            fontWeight = if (focused || emphasized) FontWeight.SemiBold else FontWeight.Medium,
+            maxLines = 1
+        )
+    }
+}
+
+/**
+ * 弱网缓冲起播提示条（非抢焦点）：
+ * - 出现时绝不抢夺遥控器播放控制焦点，不选则持续等待缓冲、绝不自动降级；
+ * - 触屏/鼠标可直接点击「继续等待 / 手动降级」；TV 端可按菜单排 ↑ 主动移焦选择，按 ↓ / 返回退回播放控制。
+ */
+@Composable
+private fun SlowNetworkWaitBanner(
+    detail: String,
+    isTvDevice: Boolean,
+    canManualDegrade: Boolean,
+    focusEnabled: Boolean,
+    waitFocusRequester: FocusRequester,
+    onKeepWaiting: () -> Unit,
+    onManualDegrade: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    Surface(
+        shape = RoundedCornerShape(18.dp),
+        color = Color(0xEC18181C),
+        border = BorderStroke(1.dp, Color(0xFFFFC857).copy(alpha = 0.34f)),
+        modifier = modifier
+    ) {
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(12.dp),
+            modifier = Modifier.padding(horizontal = 18.dp, vertical = 12.dp)
+        ) {
+            Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                Text(
+                    text = "网络慢，正在持续缓冲…",
+                    color = Color(0xFFFFD57A),
+                    fontWeight = FontWeight.SemiBold,
+                    style = MaterialTheme.typography.labelLarge
+                )
+                val subLine = buildString {
+                    append(detail.ifBlank { "未自动降级，可继续等待或手动降级" })
+                    if (isTvDevice) append(" · 不抢播放控制（菜单 ↑ 可选）")
+                }
+                Text(
+                    text = subLine,
+                    color = Color.White.copy(alpha = 0.72f),
+                    style = MaterialTheme.typography.labelSmall,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
+            SlowNetworkActionChip(
+                label = "继续等待",
+                emphasized = true,
+                focusEnabled = focusEnabled,
+                onClick = onKeepWaiting,
+                modifier = Modifier.focusRequester(waitFocusRequester)
+            )
+            if (canManualDegrade) {
+                SlowNetworkActionChip(
+                    label = "手动降级",
+                    emphasized = false,
+                    focusEnabled = focusEnabled,
+                    onClick = onManualDegrade
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun SlowNetworkActionChip(
+    label: String,
+    emphasized: Boolean,
+    focusEnabled: Boolean,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val interaction = remember { MutableInteractionSource() }
+    val focused by interaction.collectIsFocusedAsState()
+    val shape = RoundedCornerShape(50)
+    val bg = when {
+        focused -> Color.White
+        emphasized -> Color.White.copy(alpha = 0.20f)
+        else -> Color.White.copy(alpha = 0.09f)
+    }
+    val fg = if (focused) Color(0xFF12151C) else Color.White
+    Box(
+        contentAlignment = Alignment.Center,
+        modifier = modifier
+            .clip(shape)
+            .background(bg)
+            .border(
+                1.dp,
+                if (focused) Color.White else Color.White.copy(alpha = if (emphasized) 0.34f else 0.16f),
+                shape
+            )
+            .focusProperties { canFocus = focusEnabled }
+            .focusable(enabled = focusEnabled, interactionSource = interaction)
+            .onPreviewKeyEvent { ev ->
+                if (focusEnabled && ev.type == KeyEventType.KeyDown &&
+                    (ev.key == Key.DirectionCenter || ev.key == Key.Enter || ev.key == Key.NumPadEnter)
+                ) {
+                    onClick()
+                    true
+                } else {
+                    false
+                }
+            }
+            .clickable(interactionSource = interaction, indication = null, onClick = onClick)
+            .padding(horizontal = 13.dp, vertical = 7.dp)
     ) {
         Text(
             text = label,

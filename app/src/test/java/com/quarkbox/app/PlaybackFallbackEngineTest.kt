@@ -8,6 +8,7 @@ import com.quarkbox.app.player.DolbyVisionProfile
 import com.quarkbox.app.player.DolbyVisionProfileDetector
 import com.quarkbox.app.player.ErrorDecision
 import com.quarkbox.app.player.ErrorDecisionInput
+import com.quarkbox.app.player.FirstFrameTimeoutAction
 import com.quarkbox.app.player.FormatSupportKind
 import com.quarkbox.app.player.HevcRpuFilter
 import com.quarkbox.app.player.PlaybackErrorClassifier
@@ -328,40 +329,159 @@ class PlaybackFallbackEngineTest {
     }
 
     @Test
-    fun timeoutEscalationGuard_protectsSlowNetworkLoadingOnLevel1() {
-        // Level 1 still actively pulling bytes over slow network with empty buffer -> do NOT escalate
+    fun timeoutEscalationGuard_separatesDecodeFailureFromSlowNetworkBuffering() {
+        // Buffering startup timeout (< 500ms buffered, not READY, no codec error) -> NEVER auto-degrade;
+        // prompt user to keep waiting or manually downgrade (both Level 1 and fallback stages).
+        assertEquals(
+            FirstFrameTimeoutAction.SLOW_NETWORK_WAIT_PROMPT,
+            PlaybackFallbackEngine.classifyFirstFrameTimeout(
+                stage = PlaybackFallbackStage.DV_NATIVE,
+                isReadyWithoutFrame = false,
+                bufferedAheadMs = 0L,
+                hadVideoCodecError = false
+            )
+        )
+        assertEquals(
+            FirstFrameTimeoutAction.SLOW_NETWORK_WAIT_PROMPT,
+            PlaybackFallbackEngine.classifyFirstFrameTimeout(
+                stage = PlaybackFallbackStage.HDR10_BASE_LAYER,
+                isReadyWithoutFrame = false,
+                bufferedAheadMs = 200L,
+                hadVideoCodecError = false
+            )
+        )
         assertFalse(
             PlaybackFallbackEngine.shouldEscalateFirstFrameTimeout(
                 stage = PlaybackFallbackStage.DV_NATIVE,
                 isReadyWithoutFrame = false,
                 bufferedAheadMs = 0L,
                 pullRateMeasurable = true,
-                pullBps = 2_000_000L,
+                pullBps = 0L,
                 hadVideoCodecError = false
             )
         )
-        // Level 1 reached STATE_READY without emitting a frame -> decoder hung, escalate!
-        assertTrue(
-            PlaybackFallbackEngine.shouldEscalateFirstFrameTimeout(
+
+        // STATE_READY without rendering first frame -> decoder hung -> AUTO_DEGRADE!
+        assertEquals(
+            FirstFrameTimeoutAction.AUTO_DEGRADE,
+            PlaybackFallbackEngine.classifyFirstFrameTimeout(
                 stage = PlaybackFallbackStage.DV_NATIVE,
                 isReadyWithoutFrame = true,
                 bufferedAheadMs = 0L,
-                pullRateMeasurable = true,
-                pullBps = 5_000_000L,
                 hadVideoCodecError = false
             )
         )
-        // Level 2 / Level 3 / SW always escalate on timeout
-        assertTrue(
-            PlaybackFallbackEngine.shouldEscalateFirstFrameTimeout(
-                stage = PlaybackFallbackStage.HDR10_BASE_LAYER,
+        // Buffered enough data (>= 500ms) yet still no frame -> decode failure -> AUTO_DEGRADE!
+        assertEquals(
+            FirstFrameTimeoutAction.AUTO_DEGRADE,
+            PlaybackFallbackEngine.classifyFirstFrameTimeout(
+                stage = PlaybackFallbackStage.DV_NATIVE,
+                isReadyWithoutFrame = false,
+                bufferedAheadMs = 600L,
+                hadVideoCodecError = false
+            )
+        )
+        // Video codec error observed -> AUTO_DEGRADE immediately!
+        assertEquals(
+            FirstFrameTimeoutAction.AUTO_DEGRADE,
+            PlaybackFallbackEngine.classifyFirstFrameTimeout(
+                stage = PlaybackFallbackStage.DV_NATIVE,
                 isReadyWithoutFrame = false,
                 bufferedAheadMs = 0L,
-                pullRateMeasurable = true,
-                pullBps = 5_000_000L,
-                hadVideoCodecError = false
+                hadVideoCodecError = true
             )
         )
+        assertEquals(
+            FirstFrameTimeoutAction.IGNORE,
+            PlaybackFallbackEngine.classifyFirstFrameTimeout(
+                stage = PlaybackFallbackStage.DIAGNOSTIC_PANEL,
+                isReadyWithoutFrame = true,
+                bufferedAheadMs = 1000L,
+                hadVideoCodecError = true
+            )
+        )
+    }
+
+    @Test
+    fun trackPrecheck_skipsKnownUnsupportedDvAv1AndHevc10BitWithoutWaitingForTimeout() {
+        val noDvNoAv1Tv = DeviceVideoCapabilities(
+            probeSucceeded = true,
+            hasDolbyVisionDecoder = false,
+            hasHevcMain10HardwareDecoder = false,
+            hasAv1HardwareDecoder = false,
+            hasSoftwareHevcDecoder = true,
+            hasSoftwareAv1Decoder = true
+        )
+
+        // DV Profile 8 on non-DV TV -> direct HDR10 base layer
+        val dvP8 = PlaybackFallbackEngine.evaluateTrackPrecheck(
+            mimeType = MimeTypes.VIDEO_DOLBY_VISION,
+            codecs = "dvhe.08.06",
+            width = 3840,
+            height = 2160,
+            trackSupportUnsupported = true,
+            capabilities = noDvNoAv1Tv,
+            isQuarkOriginal = true,
+            quarkOriginalMode = QuarkOriginalMode.PREFER,
+            hasTranscodeFallback = true
+        )
+        assertTrue(dvP8 is PrecheckDecision.StartHdr10BaseLayer)
+
+        // 4K AV1 on non-AV1 TV with transcode -> direct transcode (do not wait for first-frame timeout)
+        val av14k = PlaybackFallbackEngine.evaluateTrackPrecheck(
+            mimeType = MimeTypes.VIDEO_AV1,
+            codecs = "av01.0.12M.10",
+            width = 3840,
+            height = 2160,
+            trackSupportUnsupported = false,
+            capabilities = noDvNoAv1Tv,
+            isQuarkOriginal = true,
+            quarkOriginalMode = QuarkOriginalMode.PREFER,
+            hasTranscodeFallback = true
+        )
+        assertTrue(av14k is PrecheckDecision.StartTranscode)
+
+        // HEVC Main10 on TV without Main10 HW decoder -> direct transcode
+        val hevc10 = PlaybackFallbackEngine.evaluateTrackPrecheck(
+            mimeType = MimeTypes.VIDEO_H265,
+            codecs = "hvc1.2.4.L150.B0",
+            width = 3840,
+            height = 2160,
+            trackSupportUnsupported = false,
+            capabilities = noDvNoAv1Tv,
+            isQuarkOriginal = true,
+            quarkOriginalMode = QuarkOriginalMode.PREFER,
+            hasTranscodeFallback = true
+        )
+        assertTrue(hevc10 is PrecheckDecision.StartTranscode)
+
+        // <=1080p HEVC 10-bit with no transcode but SW decoder available -> direct SW decode
+        val hevc10Sw = PlaybackFallbackEngine.evaluateTrackPrecheck(
+            mimeType = MimeTypes.VIDEO_H265,
+            codecs = "hev1.2.4.L120.90",
+            width = 1920,
+            height = 1080,
+            trackSupportUnsupported = true,
+            capabilities = noDvNoAv1Tv,
+            isQuarkOriginal = false,
+            quarkOriginalMode = QuarkOriginalMode.PREFER,
+            hasTranscodeFallback = false
+        )
+        assertTrue(hevc10Sw is PrecheckDecision.StartSoftwareDecode)
+
+        // Quark ONLY mode never auto-skips to server transcode
+        val onlyModeAv1 = PlaybackFallbackEngine.evaluateTrackPrecheck(
+            mimeType = MimeTypes.VIDEO_AV1,
+            codecs = "av01.0.12M.10",
+            width = 3840,
+            height = 2160,
+            trackSupportUnsupported = true,
+            capabilities = noDvNoAv1Tv,
+            isQuarkOriginal = true,
+            quarkOriginalMode = QuarkOriginalMode.ONLY,
+            hasTranscodeFallback = true
+        )
+        assertEquals(PrecheckDecision.None, onlyModeAv1)
     }
 
     @Test
