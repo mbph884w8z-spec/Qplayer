@@ -596,10 +596,10 @@ private fun SettingsPlayCategory(
             }
             Spacer(Modifier.height(10.dp))
             val tierOptions = listOf(
-                com.quarkbox.app.player.BufferTier.STANDARD to "标准（内存 128MB）",
-                com.quarkbox.app.player.BufferTier.ENHANCED to "增强（内存 256MB · 默认）",
-                com.quarkbox.app.player.BufferTier.LARGE to "大缓冲（内存 256MB + 磁盘 1GB）",
-                com.quarkbox.app.player.BufferTier.EXTREME to "极致（内存 256MB + 磁盘 2GB）"
+                com.quarkbox.app.player.BufferTier.STANDARD to "标准（128MB）",
+                com.quarkbox.app.player.BufferTier.ENHANCED to "增强（256MB · 默认）",
+                com.quarkbox.app.player.BufferTier.LARGE to "大缓冲（+1GB 磁盘）",
+                com.quarkbox.app.player.BufferTier.EXTREME to "极致（+2GB 磁盘）"
             )
             LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 items(tierOptions.size) { idx ->

@@ -738,15 +738,6 @@ private fun CinemaPlayerRoot(
     var streamListForceRefreshedOnError by remember { mutableStateOf(false) }
     var readyResetJob by remember { mutableStateOf<Job?>(null) }
     var degradedFromOriginalNotice by remember { mutableStateOf(false) }
-    // 非终止错误提示面板（区分「解码失败」与「直链不可用」，不清空视频帧）
-    var panelTitle by remember { mutableStateOf("") }
-    var panelMessage by remember { mutableStateOf("") }
-    var panelPrimaryLabel by remember { mutableStateOf("重试") }
-    var panelShowTranscodeBtn by remember { mutableStateOf(false) }
-    var panelIsDecodeFailure by remember { mutableStateOf(false) }
-    var panelResumePosMs by remember { mutableLongStateOf(0L) }
-    val panelPrimaryFocus = remember { FocusRequester() }
-    val panelVisible = panelTitle.isNotBlank()
 
     // Subtitles state (External Cloud + Local SAF + Embedded MKV/MP4 Text & PGS/VobSub Bitmap)
     var externalCues by remember { mutableStateOf<List<SubtitleCue>>(emptyList()) }
@@ -825,11 +816,7 @@ private fun CinemaPlayerRoot(
     val activeCallFactory = remember { AtomicReference<okhttp3.Call.Factory>(defaultPlayerOkHttp) }
 
     fun clearNonFatalPanel() {
-        panelTitle = ""
-        panelMessage = ""
-        panelShowTranscodeBtn = false
-        panelIsDecodeFailure = false
-        fallbackState.panelAllowManualSoftware = false
+        fallbackState.clearNonFatalPanel()
     }
 
     fun resetPullRateMeters() {
@@ -1736,12 +1723,12 @@ private fun CinemaPlayerRoot(
                     if (gen != loadGeneration) return@launch
                     if (quarkMode == QuarkOriginalMode.ONLY) {
                         closeOverlaysForError()
-                        panelTitle = "直链不可用"
-                        panelMessage = "原画直链重试失败（$errorCodeName）。当前为「仅原画直连」模式，未自动降级转码"
-                        panelPrimaryLabel = "重试"
-                        panelShowTranscodeBtn = false
-                        panelIsDecodeFailure = false
-                        panelResumePosMs = resumeAt
+                        fallbackState.panelTitle = "直链不可用"
+                        fallbackState.panelMessage = "原画直链重试失败（$errorCodeName）。当前为「仅原画直连」模式，未自动降级转码"
+                        fallbackState.panelPrimaryLabel = "重试"
+                        fallbackState.panelShowTranscodeBtn = false
+                        fallbackState.panelIsDecodeFailure = false
+                        fallbackState.panelResumePosMs = resumeAt
                         return@launch
                     }
                     val freshAll = if (!streamListForceRefreshedOnError && currentFid.isNotBlank()) {
@@ -1865,13 +1852,13 @@ private fun CinemaPlayerRoot(
                             val detail = formatSpec.ifBlank { reasonSummary }
                             val trailLine = PlaybackFallbackEngine.formatFallbackTrail(fallbackState.fallbackTrail)
                                 .takeIf { it.isNotBlank() }?.let { "\n轨迹：$it" }.orEmpty()
-                            panelTitle = "解码失败"
-                            panelMessage = "卡在$stageLabel（$detail），无可用转码流$trailLine"
-                            panelPrimaryLabel = "重试原画"
-                            panelShowTranscodeBtn = false
+                            fallbackState.panelTitle = "解码失败"
+                            fallbackState.panelMessage = "卡在$stageLabel（$detail），无可用转码流$trailLine"
+                            fallbackState.panelPrimaryLabel = "重试原画"
+                            fallbackState.panelShowTranscodeBtn = false
                             fallbackState.panelAllowManualSoftware = !fallbackState.softwareFallbackAttempted
-                            panelIsDecodeFailure = true
-                            panelResumePosMs = resumeAt
+                            fallbackState.panelIsDecodeFailure = true
+                            fallbackState.panelResumePosMs = resumeAt
                         }
                         return@launch
                     }
@@ -1953,13 +1940,13 @@ private fun CinemaPlayerRoot(
 
             is ErrorDecision.ShowLinkUnavailablePanel -> {
                 closeOverlaysForError()
-                panelTitle = decision.title
-                panelMessage = decision.message
-                panelPrimaryLabel = "重试"
-                panelShowTranscodeBtn = false
+                fallbackState.panelTitle = decision.title
+                fallbackState.panelMessage = decision.message
+                fallbackState.panelPrimaryLabel = "重试"
+                fallbackState.panelShowTranscodeBtn = false
                 fallbackState.panelAllowManualSoftware = false
-                panelIsDecodeFailure = false
-                panelResumePosMs = resumeAt
+                fallbackState.panelIsDecodeFailure = false
+                fallbackState.panelResumePosMs = resumeAt
             }
 
             is ErrorDecision.ShowDecodeFailurePanel -> {
@@ -1968,13 +1955,13 @@ private fun CinemaPlayerRoot(
                 if (decision.stuckStage.isNotBlank()) {
                     fallbackState.recordTrailStep("停在${decision.stuckStage}")
                 }
-                panelTitle = decision.title
-                panelMessage = decision.message
-                panelPrimaryLabel = if (decision.allowSwitchTranscode) "重试" else "重试原画"
-                panelShowTranscodeBtn = decision.allowSwitchTranscode
+                fallbackState.panelTitle = decision.title
+                fallbackState.panelMessage = decision.message
+                fallbackState.panelPrimaryLabel = if (decision.allowSwitchTranscode) "重试" else "重试原画"
+                fallbackState.panelShowTranscodeBtn = decision.allowSwitchTranscode
                 fallbackState.panelAllowManualSoftware = decision.allowManualSoftwareFallback
-                panelIsDecodeFailure = true
-                panelResumePosMs = resumeAt
+                fallbackState.panelIsDecodeFailure = true
+                fallbackState.panelResumePosMs = resumeAt
                 if (decision.needForceRefreshTranscodes && currentFid.isNotBlank()) {
                     streamListForceRefreshedOnError = true
                     val gen = loadGeneration
@@ -1982,20 +1969,20 @@ private fun CinemaPlayerRoot(
                         val fresh = runCatching {
                             fetchStreamForCurrent(store.prefs.preferredResolution, forceRefresh = true)
                         }.getOrNull()
-                        if (gen != loadGeneration || panelTitle.isBlank()) return@launch
+                        if (gen != loadGeneration || fallbackState.panelTitle.isBlank()) return@launch
                         if (fresh != null) streamInfo = fresh
                         val fb = pickDecodeTranscodeFallback(fresh?.all ?: streamInfo?.all.orEmpty())
                         if (fb != null) {
-                            panelShowTranscodeBtn = true
-                            panelPrimaryLabel = "重试"
-                            if (!panelMessage.contains("切换转码")) {
-                                panelMessage = "${panelMessage.trimEnd('。')}，可点击「切换转码播放」手动切换"
+                            fallbackState.panelShowTranscodeBtn = true
+                            fallbackState.panelPrimaryLabel = "重试"
+                            if (!fallbackState.panelMessage.contains("切换转码")) {
+                                fallbackState.panelMessage = "${fallbackState.panelMessage.trimEnd('。')}，可点击「切换转码播放」手动切换"
                             }
                         } else {
-                            panelShowTranscodeBtn = false
-                            panelPrimaryLabel = "重试原画"
-                            if (!panelMessage.contains("无可用转码流")) {
-                                panelMessage = "${panelMessage.trimEnd('。')}，无可用转码流"
+                            fallbackState.panelShowTranscodeBtn = false
+                            fallbackState.panelPrimaryLabel = "重试原画"
+                            if (!fallbackState.panelMessage.contains("无可用转码流")) {
+                                fallbackState.panelMessage = "${fallbackState.panelMessage.trimEnd('。')}，无可用转码流"
                             }
                         }
                     }
@@ -2841,10 +2828,10 @@ private fun CinemaPlayerRoot(
         fallbackState.slowNetworkWaitExtensionCount,
         buffering,
         loadingStream,
-        panelVisible,
+        fallbackState.panelVisible,
         errorMsg
     ) {
-        if (loadingStream || panelVisible || errorMsg.isNotBlank()) return@LaunchedEffect
+        if (loadingStream || fallbackState.panelVisible || errorMsg.isNotBlank()) return@LaunchedEffect
         if (fallbackState.firstFrameRenderedForAttempt) return@LaunchedEffect
         val stage = fallbackState.fallbackStage
         if (stage == PlaybackFallbackStage.DIAGNOSTIC_PANEL) return@LaunchedEffect
@@ -2861,7 +2848,7 @@ private fun CinemaPlayerRoot(
         val extSnap = fallbackState.slowNetworkWaitExtensionCount
         delay(timeoutMs)
         if (genSnap != fallbackState.attemptGeneration || extSnap != fallbackState.slowNetworkWaitExtensionCount) return@LaunchedEffect
-        if (fallbackState.firstFrameRenderedForAttempt || panelVisible || errorMsg.isNotBlank()) return@LaunchedEffect
+        if (fallbackState.firstFrameRenderedForAttempt || fallbackState.panelVisible || errorMsg.isNotBlank()) return@LaunchedEffect
         if (!exoPlayer.playWhenReady) return@LaunchedEffect
 
         val readyNow = exoPlayer.playbackState == Player.STATE_READY
@@ -3093,7 +3080,7 @@ private fun CinemaPlayerRoot(
                     }
                     true
                 }
-                panelVisible -> {
+                fallbackState.panelVisible -> {
                     clearNonFatalPanel()
                     persistProgressNow(isStop = true)
                     onExit()
@@ -3143,7 +3130,7 @@ private fun CinemaPlayerRoot(
         }
 
         if (activeDrawer != DrawerType.NONE) return false // 抽屉内交给控件
-        if (panelVisible || errorMsg.isNotBlank()) return false // 错误面板按钮（重试/诊断信息/返回）交给控件导航
+        if (fallbackState.panelVisible || errorMsg.isNotBlank()) return false // 错误面板按钮（重试/诊断信息/返回）交给控件导航
         if (fallbackState.slowNetworkPromptFocused) {
             // 仅当用户主动从菜单排按 ↑ 进入顶部慢网提示条后，才放行左右/OK；按 ↓ 返回播放控制
             if (event.key == Key.DirectionDown) {
@@ -3559,8 +3546,8 @@ private fun CinemaPlayerRoot(
     }
 
     // 错误框首次出现时收起既有抽屉避免两层重叠；用户随后主动点「诊断信息」打开媒体信息面板时不再强关
-    LaunchedEffect(panelVisible, errorMsg) {
-        if ((panelVisible || errorMsg.isNotBlank()) && !mediaInfoOpenedFromError) {
+    LaunchedEffect(fallbackState.panelVisible, errorMsg) {
+        if ((fallbackState.panelVisible || errorMsg.isNotBlank()) && !mediaInfoOpenedFromError) {
             mediaInfoOpen = false
             if (activeDrawer != DrawerType.NONE) activeDrawer = DrawerType.NONE
         }
@@ -3573,8 +3560,8 @@ private fun CinemaPlayerRoot(
         if (mediaInfoWasOpen && !mediaInfoOpen) {
             advancedInfoExpanded = false
             delay(120L)
-            if (panelVisible) {
-                runCatching { panelPrimaryFocus.requestFocus() }
+            if (fallbackState.panelVisible) {
+                runCatching { fallbackState.panelPrimaryFocus.requestFocus() }
             } else {
                 runCatching { mediaInfoRowFocus.requestFocus() }
             }
@@ -4027,7 +4014,7 @@ private fun CinemaPlayerRoot(
                     activeDrawer = DrawerType.NONE
                 }
             }
-            panelVisible -> {
+            fallbackState.panelVisible -> {
                 clearNonFatalPanel()
                 persistProgressNow(isStop = true)
                 onExit()
@@ -4410,190 +4397,99 @@ private fun CinemaPlayerRoot(
         }
 
         // 非终止错误提示面板（区分「解码失败」与「直链不可用」；保留视频帧，默认聚焦重试按钮）
-        LaunchedEffect(panelTitle, mediaInfoOpen) {
-            if (panelTitle.isNotBlank() && !mediaInfoOpen) {
+        LaunchedEffect(fallbackState.panelTitle, mediaInfoOpen) {
+            if (fallbackState.panelVisible && !mediaInfoOpen) {
                 delay(80L)
-                runCatching { panelPrimaryFocus.requestFocus() }
+                runCatching { fallbackState.panelPrimaryFocus.requestFocus() }
             }
         }
-        if (panelVisible && !isInPip && !mediaInfoOpen) {
-            val panelShape = RoundedCornerShape(24.dp)
-            Box(
-                modifier = Modifier
-                    .align(Alignment.Center)
-                    .padding(24.dp)
-                    .clip(panelShape)
-                    .background(Color(0xEB18181C))
-                    .background(
-                        Brush.verticalGradient(
-                            colors = listOf(Color.White.copy(alpha = 0.06f), Color.Transparent)
-                        )
-                    )
-                    .border(1.dp, Color.White.copy(alpha = 0.14f), panelShape)
-            ) {
-                Column(
-                    horizontalAlignment = Alignment.CenterHorizontally,
-                    modifier = Modifier.padding(horizontal = 26.dp, vertical = 22.dp)
-                ) {
-                    Text(
-                        text = panelTitle,
-                        color = if (panelIsDecodeFailure) Color(0xFFFFC857) else Color(0xFFFF8A80),
-                        fontWeight = FontWeight.SemiBold,
-                        fontSize = 18.sp
-                    )
-                    Spacer(Modifier.height(8.dp))
-                    Text(
-                        text = panelMessage,
-                        color = Color(0xFFF2F2F7).copy(alpha = 0.88f),
-                        fontSize = 13.5.sp,
-                        textAlign = TextAlign.Center
-                    )
-                    Spacer(Modifier.height(18.dp))
-                    Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                        PlayerActionPill(
-                            label = panelPrimaryLabel,
-                            icon = Icons.Rounded.Refresh,
-                            emphasized = true,
-                            focusRequester = panelPrimaryFocus,
-                            onClick = {
-                                val resume = panelResumePosMs
-                                val curr = activeVariant
-                                clearNonFatalPanel()
-                                resetFallbackLadderState()
-                                fallbackState.resetBufferWait()
-                                decodeRetryCount = 0
-                                bufferWaitRetryAttempt = 0
-                                if (curr != null) {
-                                    fallbackState.markNewAttempt()
-                                    resetPullRateMeters()
-                                    val resolved = resolvePlayableUrlAndHeaders(curr, currentProvider, currentFile)
-                                    exoPlayer.setMediaItem(buildExoMediaItem(curr, resolved))
-                                    exoPlayer.playbackParameters = PlaybackParameters(playbackSpeed)
-                                    exoPlayer.prepare()
-                                    if (resume > 1000L) exoPlayer.seekTo(resume)
-                                    exoPlayer.playWhenReady = true
-                                } else {
-                                    retryToken++
-                                }
-                            }
-                        )
-                        if (panelShowTranscodeBtn) {
-                            PlayerActionPill(
-                                label = "切换转码播放",
-                                emphasized = false,
-                                onClick = {
-                                    val fb = pickDecodeTranscodeFallback(streamInfo?.all.orEmpty())
-                                        ?: QuarkStreamSelector.pickTranscodeFallback(
-                                            variants = streamInfo?.all.orEmpty(),
-                                            preferredResolution = store.prefs.preferredResolution
-                                        )
-                                    clearNonFatalPanel()
-                                    if (fb != null) {
-                                        switchResolution(fb, persistPreference = false)
-                                    } else {
-                                        subStatusToast = "无可用转码流"
-                                    }
-                                }
-                            )
-                        }
-                        if (fallbackState.panelAllowManualSoftware) {
-                            PlayerActionPill(
-                                label = "尝试软解",
-                                emphasized = false,
-                                onClick = {
-                                    val resume = panelResumePosMs
-                                    clearNonFatalPanel()
-                                    buffering = true
-                                    fallbackState.hdr10FallbackActiveRef.set(false)
-                                    fallbackState.forceSoftwareOnlyVideoRef.set(true)
-                                    fallbackState.softwareFallbackAttempted = true
-                                    fallbackState.fallbackStage = PlaybackFallbackStage.SOFTWARE_DECODE
-                                    fallbackState.fallbackStatusNote = "手动软解尝试"
-                                    fallbackState.pendingSuccessToast = "已切换至软件解码播放"
-                                    fallbackState.recordTrailStep("手动触发软解")
-                                    fallbackState.markNewAttempt()
-                                    subStatusToast = "正在尝试软件解码…"
-                                    exoPlayer.stop()
-                                    exoPlayer.prepare()
-                                    if (resume > 1000L) exoPlayer.seekTo(resume)
-                                    exoPlayer.playWhenReady = true
-                                }
-                            )
-                        }
-                        PlayerActionPill(
-                            label = "诊断信息",
-                            emphasized = false,
-                            onClick = {
-                                mediaInfoOpenedFromError = true
-                                activeDrawer = DrawerType.MORE
-                                mediaInfoOpen = true
-                            }
-                        )
-                        PlayerActionPill(
-                            label = "返回",
-                            emphasized = false,
-                            onClick = {
-                                clearNonFatalPanel()
-                                persistProgressNow(isStop = true)
-                                onExit()
-                            }
-                        )
+        if (fallbackState.panelVisible && !isInPip && !mediaInfoOpen) {
+            NonFatalPlaybackErrorOverlay(
+                title = fallbackState.panelTitle,
+                message = fallbackState.panelMessage,
+                isDecodeFailure = fallbackState.panelIsDecodeFailure,
+                primaryLabel = fallbackState.panelPrimaryLabel,
+                primaryFocus = fallbackState.panelPrimaryFocus,
+                showTranscodeBtn = fallbackState.panelShowTranscodeBtn,
+                allowManualSoftware = fallbackState.panelAllowManualSoftware,
+                onRetry = {
+                    val resume = fallbackState.panelResumePosMs
+                    val curr = activeVariant
+                    clearNonFatalPanel()
+                    resetFallbackLadderState()
+                    fallbackState.resetBufferWait()
+                    decodeRetryCount = 0
+                    bufferWaitRetryAttempt = 0
+                    if (curr != null) {
+                        fallbackState.markNewAttempt()
+                        resetPullRateMeters()
+                        val resolved = resolvePlayableUrlAndHeaders(curr, currentProvider, currentFile)
+                        exoPlayer.setMediaItem(buildExoMediaItem(curr, resolved))
+                        exoPlayer.playbackParameters = PlaybackParameters(playbackSpeed)
+                        exoPlayer.prepare()
+                        if (resume > 1000L) exoPlayer.seekTo(resume)
+                        exoPlayer.playWhenReady = true
+                    } else {
+                        retryToken++
                     }
-                }
-            }
+                },
+                onSwitchTranscode = {
+                    val fb = pickDecodeTranscodeFallback(streamInfo?.all.orEmpty())
+                        ?: QuarkStreamSelector.pickTranscodeFallback(
+                            variants = streamInfo?.all.orEmpty(),
+                            preferredResolution = store.prefs.preferredResolution
+                        )
+                    clearNonFatalPanel()
+                    if (fb != null) {
+                        switchResolution(fb, persistPreference = false)
+                    } else {
+                        subStatusToast = "无可用转码流"
+                    }
+                },
+                onManualSoftware = {
+                    val resume = fallbackState.panelResumePosMs
+                    clearNonFatalPanel()
+                    buffering = true
+                    fallbackState.hdr10FallbackActiveRef.set(false)
+                    fallbackState.forceSoftwareOnlyVideoRef.set(true)
+                    fallbackState.softwareFallbackAttempted = true
+                    fallbackState.fallbackStage = PlaybackFallbackStage.SOFTWARE_DECODE
+                    fallbackState.fallbackStatusNote = "手动软解尝试"
+                    fallbackState.pendingSuccessToast = "已切换至软件解码播放"
+                    fallbackState.recordTrailStep("手动触发软解")
+                    fallbackState.markNewAttempt()
+                    subStatusToast = "正在尝试软件解码…"
+                    exoPlayer.stop()
+                    exoPlayer.prepare()
+                    if (resume > 1000L) exoPlayer.seekTo(resume)
+                    exoPlayer.playWhenReady = true
+                },
+                onDiagnostic = {
+                    mediaInfoOpenedFromError = true
+                    activeDrawer = DrawerType.MORE
+                    mediaInfoOpen = true
+                },
+                onExit = {
+                    clearNonFatalPanel()
+                    persistProgressNow(isStop = true)
+                    onExit()
+                },
+                modifier = Modifier.align(Alignment.Center)
+            )
         }
 
         if (errorMsg.isNotBlank() && !isInPip && !mediaInfoOpen) {
-            val errShape = RoundedCornerShape(24.dp)
-            Box(
-                modifier = Modifier
-                    .align(Alignment.Center)
-                    .padding(24.dp)
-                    .clip(errShape)
-                    .background(Color(0xEB18181C))
-                    .background(
-                        Brush.verticalGradient(
-                            colors = listOf(Color.White.copy(alpha = 0.06f), Color.Transparent)
-                        )
-                    )
-                    .border(1.dp, Color(0xFFFF8A80).copy(alpha = 0.35f), errShape)
-            ) {
-                Column(
-                    horizontalAlignment = Alignment.CenterHorizontally,
-                    modifier = Modifier.padding(horizontal = 26.dp, vertical = 22.dp)
-                ) {
-                    Text(
-                        text = errorMsg,
-                        color = Color(0xFFFF8A80),
-                        fontWeight = FontWeight.Medium,
-                        fontSize = 14.sp,
-                        textAlign = TextAlign.Center
-                    )
-                    Spacer(Modifier.height(16.dp))
-                    Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                        PlayerActionPill(
-                            label = "重新加载",
-                            icon = Icons.Rounded.Refresh,
-                            emphasized = true,
-                            onClick = { retryToken++ }
-                        )
-                        PlayerActionPill(
-                            label = "诊断信息",
-                            emphasized = false,
-                            onClick = {
-                                mediaInfoOpenedFromError = true
-                                activeDrawer = DrawerType.MORE
-                                mediaInfoOpen = true
-                            }
-                        )
-                        PlayerActionPill(
-                            label = "返回",
-                            emphasized = false,
-                            onClick = onExit
-                        )
-                    }
-                }
-            }
+            FatalPlaybackErrorOverlay(
+                errorMsg = errorMsg,
+                onReload = { retryToken++ },
+                onDiagnostic = {
+                    mediaInfoOpenedFromError = true
+                    activeDrawer = DrawerType.MORE
+                    mediaInfoOpen = true
+                },
+                onExit = onExit,
+                modifier = Modifier.align(Alignment.Center)
+            )
         }
 
         // 5. Gesture Feedback Floating Pill HUD
@@ -4604,34 +4500,15 @@ private fun CinemaPlayerRoot(
                 GestureOverlayKind.DOUBLE_TAP_RIGHT -> Alignment.CenterEnd
                 else -> Alignment.Center
             }
-            Box(
-                modifier = Modifier
-                    .align(align)
-                    .padding(horizontal = 42.dp, vertical = 28.dp)
-                    .clip(RoundedCornerShape(50))
-                    .background(Color(0xEB18181C))
-                    .border(1.dp, Color.White.copy(alpha = 0.16f), RoundedCornerShape(50))
-            ) {
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    modifier = Modifier.padding(horizontal = 18.dp, vertical = 10.dp)
-                ) {
-                    val icon = when (gestureKind) {
-                        GestureOverlayKind.BRIGHTNESS -> Icons.Rounded.Brightness6
-                        GestureOverlayKind.VOLUME -> Icons.AutoMirrored.Rounded.VolumeUp
-                        GestureOverlayKind.SPEED_2X, GestureOverlayKind.DOUBLE_TAP_RIGHT -> Icons.Rounded.FastForward
-                        GestureOverlayKind.DOUBLE_TAP_LEFT -> Icons.Rounded.FastRewind
-                        else -> Icons.Rounded.PlayArrow
-                    }
-                    Icon(icon, null, tint = Color(0xFFF2F2F7), modifier = Modifier.size(18.dp))
-                    Text(gestureText, color = Color(0xFFF2F2F7), fontWeight = FontWeight.SemiBold, fontSize = 13.5.sp)
-                }
-            }
+            GestureFeedbackPillOverlay(
+                kind = gestureKind,
+                text = gestureText,
+                modifier = Modifier.align(align)
+            )
         }
 
         // 6a. Slow-network buffering prompt (NEVER steals remote focus; user chooses keep waiting or manual downgrade)
-        if (!isInPip && fallbackState.slowNetworkPromptVisible && !panelVisible && errorMsg.isBlank() && activeDrawer == DrawerType.NONE) {
+        if (!isInPip && fallbackState.slowNetworkPromptVisible && !fallbackState.panelVisible && errorMsg.isBlank() && activeDrawer == DrawerType.NONE) {
             val hasManualDegradeTarget = pickDecodeTranscodeFallback(streamInfo?.all.orEmpty()) != null ||
                 QuarkStreamSelector.pickTranscodeFallback(
                     variants = streamInfo?.all.orEmpty(),
@@ -7277,6 +7154,176 @@ private fun SlowNetworkWaitBanner(
                     onClick = onManualDegrade
                 )
             }
+        }
+    }
+}
+
+@Composable
+private fun NonFatalPlaybackErrorOverlay(
+    title: String,
+    message: String,
+    isDecodeFailure: Boolean,
+    primaryLabel: String,
+    primaryFocus: FocusRequester,
+    showTranscodeBtn: Boolean,
+    allowManualSoftware: Boolean,
+    onRetry: () -> Unit,
+    onSwitchTranscode: () -> Unit,
+    onManualSoftware: () -> Unit,
+    onDiagnostic: () -> Unit,
+    onExit: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val panelShape = RoundedCornerShape(24.dp)
+    Box(
+        modifier = modifier
+            .padding(24.dp)
+            .clip(panelShape)
+            .background(Color(0xEB18181C))
+            .background(
+                Brush.verticalGradient(
+                    colors = listOf(Color.White.copy(alpha = 0.06f), Color.Transparent)
+                )
+            )
+            .border(1.dp, Color.White.copy(alpha = 0.14f), panelShape)
+    ) {
+        Column(
+            horizontalAlignment = Alignment.CenterHorizontally,
+            modifier = Modifier.padding(horizontal = 26.dp, vertical = 22.dp)
+        ) {
+            Text(
+                text = title,
+                color = if (isDecodeFailure) Color(0xFFFFC857) else Color(0xFFFF8A80),
+                fontWeight = FontWeight.SemiBold,
+                fontSize = 18.sp
+            )
+            Spacer(Modifier.height(8.dp))
+            Text(
+                text = message,
+                color = Color(0xFFF2F2F7).copy(alpha = 0.88f),
+                fontSize = 13.5.sp,
+                textAlign = TextAlign.Center
+            )
+            Spacer(Modifier.height(18.dp))
+            Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                PlayerActionPill(
+                    label = primaryLabel,
+                    icon = Icons.Rounded.Refresh,
+                    emphasized = true,
+                    focusRequester = primaryFocus,
+                    onClick = onRetry
+                )
+                if (showTranscodeBtn) {
+                    PlayerActionPill(
+                        label = "切换转码播放",
+                        emphasized = false,
+                        onClick = onSwitchTranscode
+                    )
+                }
+                if (allowManualSoftware) {
+                    PlayerActionPill(
+                        label = "尝试软解",
+                        emphasized = false,
+                        onClick = onManualSoftware
+                    )
+                }
+                PlayerActionPill(
+                    label = "诊断信息",
+                    emphasized = false,
+                    onClick = onDiagnostic
+                )
+                PlayerActionPill(
+                    label = "返回",
+                    emphasized = false,
+                    onClick = onExit
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun FatalPlaybackErrorOverlay(
+    errorMsg: String,
+    onReload: () -> Unit,
+    onDiagnostic: () -> Unit,
+    onExit: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val errShape = RoundedCornerShape(24.dp)
+    Box(
+        modifier = modifier
+            .padding(24.dp)
+            .clip(errShape)
+            .background(Color(0xEB18181C))
+            .background(
+                Brush.verticalGradient(
+                    colors = listOf(Color.White.copy(alpha = 0.06f), Color.Transparent)
+                )
+            )
+            .border(1.dp, Color(0xFFFF8A80).copy(alpha = 0.35f), errShape)
+    ) {
+        Column(
+            horizontalAlignment = Alignment.CenterHorizontally,
+            modifier = Modifier.padding(horizontal = 26.dp, vertical = 22.dp)
+        ) {
+            Text(
+                text = errorMsg,
+                color = Color(0xFFFF8A80),
+                fontWeight = FontWeight.Medium,
+                fontSize = 14.sp,
+                textAlign = TextAlign.Center
+            )
+            Spacer(Modifier.height(16.dp))
+            Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                PlayerActionPill(
+                    label = "重新加载",
+                    icon = Icons.Rounded.Refresh,
+                    emphasized = true,
+                    onClick = onReload
+                )
+                PlayerActionPill(
+                    label = "诊断信息",
+                    emphasized = false,
+                    onClick = onDiagnostic
+                )
+                PlayerActionPill(
+                    label = "返回",
+                    emphasized = false,
+                    onClick = onExit
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun GestureFeedbackPillOverlay(
+    kind: GestureOverlayKind,
+    text: String,
+    modifier: Modifier = Modifier
+) {
+    Box(
+        modifier = modifier
+            .padding(horizontal = 42.dp, vertical = 28.dp)
+            .clip(RoundedCornerShape(50))
+            .background(Color(0xEB18181C))
+            .border(1.dp, Color.White.copy(alpha = 0.16f), RoundedCornerShape(50))
+    ) {
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            modifier = Modifier.padding(horizontal = 18.dp, vertical = 10.dp)
+        ) {
+            val icon = when (kind) {
+                GestureOverlayKind.BRIGHTNESS -> Icons.Rounded.Brightness6
+                GestureOverlayKind.VOLUME -> Icons.AutoMirrored.Rounded.VolumeUp
+                GestureOverlayKind.SPEED_2X, GestureOverlayKind.DOUBLE_TAP_RIGHT -> Icons.Rounded.FastForward
+                GestureOverlayKind.DOUBLE_TAP_LEFT -> Icons.Rounded.FastRewind
+                else -> Icons.Rounded.PlayArrow
+            }
+            Icon(icon, null, tint = Color(0xFFF2F2F7), modifier = Modifier.size(18.dp))
+            Text(text, color = Color(0xFFF2F2F7), fontWeight = FontWeight.SemiBold, fontSize = 13.5.sp)
         }
     }
 }

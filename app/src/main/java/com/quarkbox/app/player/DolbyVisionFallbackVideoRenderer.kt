@@ -79,6 +79,24 @@ internal class PlaybackFallbackState {
     var resolvedBufferPlan: PlayerBufferConfig.ResolvedBufferPlan = PlayerBufferConfig.resolvePlan()
     var bufferDowngradeToastShown by mutableStateOf(false)
 
+    // Non-fatal error overlay panel state (kept here to minimize CinemaPlayerRoot DEX register pressure)
+    var panelTitle by mutableStateOf("")
+    var panelMessage by mutableStateOf("")
+    var panelPrimaryLabel by mutableStateOf("重试")
+    var panelShowTranscodeBtn by mutableStateOf(false)
+    var panelIsDecodeFailure by mutableStateOf(false)
+    var panelResumePosMs by mutableLongStateOf(0L)
+    val panelPrimaryFocus = FocusRequester()
+    val panelVisible: Boolean get() = panelTitle.isNotBlank()
+
+    fun clearNonFatalPanel() {
+        panelTitle = ""
+        panelMessage = ""
+        panelShowTranscodeBtn = false
+        panelIsDecodeFailure = false
+        panelAllowManualSoftware = false
+    }
+
     // In-session series fallback memory (cleared on exit or title switch; never persisted globally)
     var seriesSessionHint by mutableStateOf<SeriesSessionFallbackHint?>(null)
 
