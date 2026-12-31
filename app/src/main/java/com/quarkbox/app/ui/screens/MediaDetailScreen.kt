@@ -154,6 +154,8 @@ import coil.compose.SubcomposeAsyncImage
 import coil.request.ImageRequest
 import com.quarkbox.app.QuarkBoxApp
 import com.quarkbox.app.data.AppStore
+import com.quarkbox.app.data.DetailPlayMode
+import com.quarkbox.app.data.DetailPlayResolver
 import com.quarkbox.app.data.EmbyDetailDisplayModel
 import com.quarkbox.app.data.EmbyDetailInfoFormatter
 import com.quarkbox.app.data.EmbyMediaDetail
@@ -166,6 +168,7 @@ import com.quarkbox.app.data.MetaSearchResult
 import com.quarkbox.app.data.MetadataService
 import com.quarkbox.app.data.OmdbService
 import com.quarkbox.app.data.WatchProgress
+import com.quarkbox.app.data.WatchedStateSnapshot
 import com.quarkbox.app.data.formatFileSize
 import com.quarkbox.app.data.parseEmbyRecordId
 import com.quarkbox.app.ui.components.ClearLogoCache
@@ -322,7 +325,8 @@ fun MediaDetailScreen(
     preloadedEpisodes: List<MetadataService.EpisodeInfo>? = null,
     initialSeasonMenuOpen: Boolean = false,
     initialScrollToMediaInfo: Boolean = false,
-    initialHeroFocusTarget: String = "play"
+    initialHeroFocusTarget: String = "play",
+    watchedState: WatchedStateSnapshot = WatchedStateSnapshot()
 ) {
     val isEmbySource = parseEmbyRecordId(item.provider) != null
     var showRematchDialog by remember { mutableStateOf(false) }
@@ -343,14 +347,32 @@ fun MediaDetailScreen(
     val scale = tvUiScale()
     val safeMargin = (LocalConfiguration.current.screenWidthDp * 0.04f).dp
 
-    val primaryFile = remember(item, progress, selectedFid) {
-        item.files.firstOrNull { it.fid == selectedFid }
-            ?: (if (progress != null && progress.fid.isNotBlank()) {
-                item.files.firstOrNull { it.fid == progress.fid }
-            } else null)
-            ?: item.files.firstOrNull { it.fid == item.defaultFid }
-            ?: item.files.firstOrNull()
+    // ===== H1 改版数据：TMDB 单集 / 演职人员 / 类似作品（异步加载，失败静默回退）=====
+    val seasons = remember(item.files) { item.files.map { it.season ?: 1 }.distinct().sorted() }
+    val watchedSeasons = remember(item, seasons, watchedState) {
+        seasons.filter { watchedState.isSeasonWatched(item, it) }.toSet()
     }
+    // H7：默认季优先跟随有效续播文件所在季，其次落到第一个含未看集的季
+    var selectedSeason by remember(item.id, seasons, progress?.fid) {
+        val resumeSeason = progress?.takeIf { it.positionMs > 10_000L && !it.isCompleted }
+            ?.let { p -> item.files.firstOrNull { it.fid == p.fid }?.season }
+            ?.takeIf { seasons.contains(it) }
+        val firstUnwatchedSeason = if (item.isTv) {
+            seasons.firstOrNull { s -> !watchedState.isSeasonWatched(item, s) }
+        } else null
+        mutableStateOf(resumeSeason ?: firstUnwatchedSeason ?: seasons.firstOrNull() ?: 1)
+    }
+
+    val playResolution = remember(item, selectedSeason, selectedFid, progress, watchedState) {
+        DetailPlayResolver.resolve(
+            item = item,
+            selectedSeason = selectedSeason,
+            selectedFid = selectedFid,
+            progress = progress,
+            watchedState = watchedState
+        )
+    }
+    val primaryFile = playResolution.file
 
     val activeEmbyDetail = remember(isEmbySource, item.embyDetail, primaryFile) {
         if (!isEmbySource) {
@@ -372,17 +394,6 @@ fun MediaDetailScreen(
     var selectedEmbyVersionIdx by remember(item.id, primaryFile?.fid) { mutableIntStateOf(0) }
     val embyDisplay = remember(activeEmbyDetail, selectedEmbyVersionIdx) {
         activeEmbyDetail?.let { EmbyDetailInfoFormatter.buildDisplayModel(it, selectedEmbyVersionIdx) }
-    }
-
-    // ===== H1 改版数据：TMDB 单集 / 演职人员 / 类似作品（异步加载，失败静默回退）=====
-    val seasons = remember(item.files) { item.files.map { it.season ?: 1 }.distinct().sorted() }
-    // H7：默认季优先跟随续播文件所在季，避免「续播 S03E05」却停在第 1 季的错位
-    var selectedSeason by remember(item.id, seasons, progress?.fid) {
-        mutableStateOf(
-            item.files.firstOrNull { it.fid == progress?.fid }?.season
-                ?.takeIf { seasons.contains(it) }
-                ?: seasons.firstOrNull() ?: 1
-        )
     }
     var episodes by remember(item.id) { mutableStateOf<List<MetadataService.EpisodeInfo>?>(null) }
     var cast by remember(item.id) { mutableStateOf<List<MetadataService.CastMember>?>(null) }
@@ -431,16 +442,14 @@ fun MediaDetailScreen(
         inScope.sortedBy { it.episode ?: Int.MAX_VALUE }
     }
 
-    // H7：切换季时把「当前集」切到该季第一集。
-    // 否则 primaryFile 仍停留在上一季的续播文件，「继续播放 S01E01」会跨季串集，
-    // 且「第 X 季 · S0yE0z」标题会把季号和别的季的文件拼在一起。
-    // 只有当续播文件确实属于当前季时才保留续播。
+    // H7：切换季时清空手动选集覆盖，交由 DetailPlayResolver 统一落到本季续播集 → 本季下一未看集 → 本季第 1 集（重播）。
     LaunchedEffect(item.id, selectedSeason) {
-        val resumeInSeason = progress?.fid
-            ?.takeIf { it.isNotBlank() }
-            ?.let { fid -> navFiles.firstOrNull { it.fid == fid } }
-        val defaultMovie = if (!item.isTv) navFiles.firstOrNull { it.fid == item.defaultFid } else null
-        selectedFid = resumeInSeason?.fid ?: defaultMovie?.fid ?: navFiles.firstOrNull()?.fid
+        if (item.isTv) {
+            selectedFid = null
+        } else {
+            val defaultMovie = navFiles.firstOrNull { it.fid == item.defaultFid }
+            selectedFid = defaultMovie?.fid ?: navFiles.firstOrNull()?.fid
+        }
     }
 
     // 初始焦点交给播放按钮（详情页主操作，3.3 规格默认焦点）。
@@ -643,9 +652,11 @@ fun MediaDetailScreen(
                     DetailHero(
                         item = item,
                         primaryFile = primaryFile,
-                        progress = progress,
+                        playMode = playResolution.mode,
+                        progress = playResolution.resumeProgress,
                         seasons = seasons,
                         selectedSeason = selectedSeason,
+                        watchedSeasons = watchedSeasons,
                         onSeasonSelected = { selectedSeason = it },
                         onSelectMovieFile = { selectedFid = it },
                         onEdit = { if (!isEmbySource) showRematchDialog = true },
@@ -677,8 +688,10 @@ fun MediaDetailScreen(
                             item = item,
                             currentFid = primaryFile?.fid,
                             selectedSeason = selectedSeason,
+                            isSeasonWatched = selectedSeason in watchedSeasons,
                             episodes = episodes,
                             progress = progress,
+                            watchedState = watchedState,
                             onPlayFile = { onPlay(item, it) },
                             onFocused = if (isEmbySource) {
                                 { detailFocusZone = DetailFocusZone.EPISODES }
@@ -750,7 +763,7 @@ fun MediaDetailScreen(
                 val similarList = similar
                 if (!similarList.isNullOrEmpty()) {
                     item(key = "similar") {
-                        DetailSimilarSection(similarList, store, onOpenItem)
+                        DetailSimilarSection(similarList, store, watchedState, onOpenItem)
                     }
                 }
 
@@ -783,6 +796,7 @@ fun MediaDetailScreen(
 private fun PlayPrimaryButton(
     item: MediaItem,
     primaryFile: MediaFile,
+    playMode: DetailPlayMode,
     progress: WatchProgress?,
     onClick: () -> Unit,
     width: Dp,
@@ -793,14 +807,11 @@ private fun PlayPrimaryButton(
     // H8 小尾巴修正：下键回调（多季内容返回 true 表示已显式落焦季选择器，拦截默认搜索）
     onDown: () -> Boolean = { false }
 ) {
-    // H17：单行紧凑版胶囊播放键。三种内容全部来自真实 WatchProgress：
-    //  - 只有「属于当前播放文件、看过 >10 秒、未播完、总时长有效（能算出剩余时间）」的记录才算看过一部分；
-    //  - 无记录 / 已播完 / 记录属于别的集 / 时长缺失 → 一律按没看过处理，不编造进度、剩余时间或集数。
-    val resume = progress?.takeIf {
-        it.positionMs > 10_000L && !it.isCompleted &&
-            (it.fid.isBlank() || it.fid == primaryFile.fid) &&
-            it.durationMs > it.positionMs
-    }
+    // H17：单行紧凑版胶囊播放键。三种内容全部来自真实 WatchProgress 与已看状态：
+    //  - RESUME：「▶ 继续播放 [S01E01] · 剩余 X 分钟」+ 键内进度填充
+    //  - REPLAY：「▶ 重新播放」（已看且无活跃续播进度）
+    //  - PLAY：「▶ 播放」（电影）/「▶ 播放 S01E01」（剧集下一未看集）
+    val resume = if (playMode == DetailPlayMode.RESUME) progress else null
     val progressFraction = (resume?.fraction ?: 0f).coerceIn(0f, 1f)
     // 剩余时间：总时长 - 已看时长，向下取整到分钟（与首页最近播放「剩 X 小时 Y 分」口径一致），最少 1 分钟
     val remainingMinutes = resume?.let {
@@ -902,16 +913,7 @@ private fun PlayPrimaryButton(
                 modifier = Modifier.size(20.dp)
             )
             Spacer(Modifier.width(6.dp))
-            if (resume == null) {
-                // 没看过：「▶ 播放」（电影）/「▶ 播放 S01E01」（电视剧）
-                Text(
-                    text = if (item.isTv) "播放 ${primaryFile.displayEpisodeLabel(0)}" else "播放",
-                    color = contentColor,
-                    fontWeight = FontWeight.Bold,
-                    fontSize = 14.sp,
-                    maxLines = 1
-                )
-            } else {
+            if (resume != null) {
                 // 看过一部分：「▶ 继续播放 S01E01 · 剩余 25 分钟」（电影不带集数），单行完整显示不截断
                 Text(
                     text = buildAnnotatedString {
@@ -927,6 +929,24 @@ private fun PlayPrimaryButton(
                     ),
                     maxLines = 1,
                     softWrap = false
+                )
+            } else if (playMode == DetailPlayMode.REPLAY) {
+                // 已看且无活跃续播进度：「▶ 重新播放」
+                Text(
+                    text = "重新播放",
+                    color = contentColor,
+                    fontWeight = FontWeight.Bold,
+                    fontSize = 14.sp,
+                    maxLines = 1
+                )
+            } else {
+                // 没看过：「▶ 播放」（电影）/「▶ 播放 S01E01」（电视剧下一未看集）
+                Text(
+                    text = if (item.isTv) "播放 ${primaryFile.displayEpisodeLabel(0)}" else "播放",
+                    color = contentColor,
+                    fontWeight = FontWeight.Bold,
+                    fontSize = 14.sp,
+                    maxLines = 1
                 )
             }
         }
@@ -1121,9 +1141,11 @@ internal object DetailBackdropResolver {
 private fun DetailHero(
     item: MediaItem,
     primaryFile: MediaFile?,
+    playMode: DetailPlayMode,
     progress: WatchProgress?,
     seasons: List<Int>,
     selectedSeason: Int,
+    watchedSeasons: Set<Int> = emptySet(),
     onSeasonSelected: (Int) -> Unit,
     onSelectMovieFile: (String) -> Unit,
     onEdit: () -> Unit,
@@ -1183,6 +1205,7 @@ private fun DetailHero(
                     PlayPrimaryButton(
                         item = item,
                         primaryFile = primaryFile,
+                        playMode = playMode,
                         progress = progress,
                         onClick = onPlay,
                         width = playWidth,
@@ -1235,6 +1258,7 @@ private fun DetailHero(
                                 SeasonSelector(
                                     seasons = seasons,
                                     selected = selectedSeason,
+                                    watchedSeasons = watchedSeasons,
                                     onSelected = onSeasonSelected,
                                     modifier = Modifier.width(halfWidth),
                                     onFocused = onHeroControlFocused,
@@ -1508,6 +1532,7 @@ private fun GlassPillButton(
 private fun SeasonSelector(
     seasons: List<Int>,
     selected: Int,
+    watchedSeasons: Set<Int> = emptySet(),
     onSelected: (Int) -> Unit,
     modifier: Modifier = Modifier,
     onFocused: () -> Unit = {},
@@ -1559,12 +1584,13 @@ private fun SeasonSelector(
 
     // 浮层内容（remember 保持 lambda 身份稳定，避免宿主状态循环刷新）
     val overlayContent: (@Composable androidx.compose.foundation.layout.BoxScope.() -> Unit)? =
-        remember(open, seasons, selectedIdx, triggerRect) {
+        remember(open, seasons, selectedIdx, watchedSeasons, triggerRect) {
             if (open) {
                 {
                     SeasonMenuOverlay(
                         seasons = seasons,
                         selectedIdx = selectedIdx,
+                        watchedSeasons = watchedSeasons,
                         triggerRect = triggerRect,
                         listState = listState,
                         itemFocusRequesters = itemFocusRequesters,
@@ -1676,6 +1702,15 @@ private fun SeasonSelector(
                 fontSize = 13.sp,
                 maxLines = 1
             )
+            if (selected in watchedSeasons) {
+                Spacer(Modifier.width(3.dp))
+                Icon(
+                    Icons.Rounded.Check,
+                    contentDescription = "本季已看完",
+                    tint = contentColor,
+                    modifier = Modifier.size(13.dp)
+                )
+            }
             Spacer(Modifier.width(4.dp))
             Icon(
                 Icons.Rounded.ExpandMore,
@@ -1696,6 +1731,7 @@ private fun SeasonSelector(
 private fun androidx.compose.foundation.layout.BoxScope.SeasonMenuOverlay(
     seasons: List<Int>,
     selectedIdx: Int,
+    watchedSeasons: Set<Int> = emptySet(),
     triggerRect: IntRect,
     listState: LazyListState,
     itemFocusRequesters: List<FocusRequester>,
@@ -1828,6 +1864,7 @@ private fun androidx.compose.foundation.layout.BoxScope.SeasonMenuOverlay(
                     SeasonMenuItem(
                         label = "第 $s 季",
                         highlight = idx == selectedIdx,
+                        isSeasonWatched = s in watchedSeasons,
                         focusRequester = itemFocusRequesters[idx],
                         autoFocus = idx == selectedIdx,
                         onFocused = { onItemFocused(idx) },
@@ -2225,8 +2262,10 @@ private fun DetailEpisodesSection(
     item: MediaItem,
     currentFid: String?,
     selectedSeason: Int,
+    isSeasonWatched: Boolean = false,
     episodes: List<MetadataService.EpisodeInfo>?,
     progress: WatchProgress?,
+    watchedState: WatchedStateSnapshot = WatchedStateSnapshot(),
     onPlayFile: (MediaFile) -> Unit,
     onFocused: () -> Unit = {}
 ) {
@@ -2243,6 +2282,15 @@ private fun DetailEpisodesSection(
                 color = Color.White.copy(alpha = 0.5f),
                 style = MaterialTheme.typography.labelMedium
             )
+            if (isSeasonWatched) {
+                Spacer(Modifier.width(5.dp))
+                Icon(
+                    Icons.Rounded.Check,
+                    contentDescription = "本季已看完",
+                    tint = Color.White.copy(alpha = 0.85f),
+                    modifier = Modifier.size(14.dp)
+                )
+            }
         }
         Spacer(Modifier.height(8.dp))
 
@@ -2256,6 +2304,7 @@ private fun DetailEpisodesSection(
                     val epProgress = progress?.takeIf {
                         file != null && it.fid == file.fid && it.positionMs > 0L && it.durationMs > 0L
                     }
+                    val epWatched = file != null && watchedState.isEpisodeWatched(item, file)
                     DetailEpisodeCard(
                         episodeNumber = ep.number,
                         runtime = ep.runtimeMin,
@@ -2264,6 +2313,7 @@ private fun DetailEpisodesSection(
                         isCurrent = file != null && currentFid == file.fid,
                         enabled = file != null,
                         progress = epProgress,
+                        isWatched = epWatched,
                         onClick = { file?.let(onPlayFile) }
                     )
                 }
@@ -2275,6 +2325,7 @@ private fun DetailEpisodesSection(
                         ExtraEpisodeChip(
                             label = file.displayEpisodeLabel(eps.size + idx),
                             isCurrent = currentFid == file.fid,
+                            isWatched = watchedState.isEpisodeWatched(item, file),
                             onClick = { onPlayFile(file) }
                         )
                     }
@@ -2286,6 +2337,7 @@ private fun DetailEpisodesSection(
                     ExtraEpisodeChip(
                         label = file.displayEpisodeLabel(idx),
                         isCurrent = currentFid == file.fid,
+                        isWatched = watchedState.isEpisodeWatched(item, file),
                         onClick = { onPlayFile(file) }
                     )
                 }
@@ -2302,6 +2354,7 @@ private fun DetailEpisodesSection(
 private fun ExtraEpisodeChip(
     label: String,
     isCurrent: Boolean,
+    isWatched: Boolean = false,
     onClick: () -> Unit
 ) {
     Surface(
@@ -2314,13 +2367,27 @@ private fun ExtraEpisodeChip(
             .height(56.dp)
             .tvFocusHighlight(scaleWhenFocused = 1.05f, cornerRadius = 10.dp)
     ) {
-        Box(contentAlignment = Alignment.Center) {
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.Center,
+            modifier = Modifier.fillMaxSize().padding(horizontal = 8.dp)
+        ) {
             Text(
                 text = label,
                 color = if (isCurrent) Color.White else Color.White.copy(alpha = 0.8f),
                 fontWeight = if (isCurrent) FontWeight.Bold else FontWeight.Medium,
-                fontSize = 14.sp
+                fontSize = 14.sp,
+                maxLines = 1
             )
+            if (isWatched) {
+                Spacer(Modifier.width(4.dp))
+                Icon(
+                    Icons.Rounded.Check,
+                    contentDescription = "已看完",
+                    tint = Color.White,
+                    modifier = Modifier.size(14.dp)
+                )
+            }
         }
     }
 }
@@ -2339,6 +2406,7 @@ private fun DetailEpisodeCard(
     isCurrent: Boolean,
     enabled: Boolean,
     progress: WatchProgress?,
+    isWatched: Boolean = false,
     onClick: () -> Unit
 ) {
     val interaction = remember { MutableInteractionSource() }
@@ -2359,7 +2427,7 @@ private fun DetailEpisodeCard(
         label = "epCardDim"
     )
     val fraction = progress?.fraction?.coerceIn(0f, 1f) ?: 0f
-    val completed = progress?.isCompleted == true
+    val completed = isWatched || progress?.isCompleted == true
     val shape = RoundedCornerShape(12.dp)
 
     Box(
@@ -3021,6 +3089,7 @@ private fun DetailEmbyExtraMetaRow(
 private fun DetailSimilarSection(
     similarItems: List<MediaItem>,
     store: AppStore,
+    watchedState: WatchedStateSnapshot,
     onOpenItem: (MediaItem) -> Unit
 ) {
     Column {
@@ -3043,6 +3112,13 @@ private fun DetailSimilarSection(
                                 .clip(RoundedCornerShape(topStart = 11.dp, topEnd = 11.dp))
                         ) {
                             PosterArtwork(item = m, store = store, modifier = Modifier.fillMaxSize())
+                            if (watchedState.isItemWatched(m)) {
+                                com.quarkbox.app.ui.components.WatchedCornerBadge(
+                                    modifier = Modifier
+                                        .align(Alignment.TopEnd)
+                                        .padding(top = 6.dp, end = 6.dp)
+                                )
+                            }
                         }
                         Text(
                             m.title,
@@ -3804,6 +3880,7 @@ private fun SeasonMenuItem(
     label: String,
     onClick: () -> Unit,
     highlight: Boolean = false,
+    isSeasonWatched: Boolean = false,
     autoFocus: Boolean = false,
     focusRequester: FocusRequester? = null,
     onFocused: () -> Unit = {}
@@ -3863,7 +3940,17 @@ private fun SeasonMenuItem(
             },
             fontWeight = if (focused) FontWeight.Bold else if (highlight) FontWeight.SemiBold else FontWeight.Medium,
             fontSize = 14.sp,
-            maxLines = 1
+            maxLines = 1,
+            modifier = Modifier.weight(1f)
         )
+        if (isSeasonWatched) {
+            Spacer(Modifier.width(6.dp))
+            Icon(
+                Icons.Rounded.Check,
+                contentDescription = "本季已看完",
+                tint = if (focused) ink else Color.White.copy(alpha = 0.80f),
+                modifier = Modifier.size(14.dp)
+            )
+        }
     }
 }

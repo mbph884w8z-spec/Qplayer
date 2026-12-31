@@ -163,6 +163,7 @@ import com.quarkbox.app.data.AppStore
 import com.quarkbox.app.data.AppUpdateInfo
 import com.quarkbox.app.data.HeroCarouselHelper
 import com.quarkbox.app.data.LOCAL_LIBRARY_SOURCE_ID
+import com.quarkbox.app.data.WatchedStateSnapshot
 import com.quarkbox.app.data.MediaItem
 import com.quarkbox.app.data.MediaParser
 import com.quarkbox.app.data.Netdisk115Client
@@ -249,7 +250,8 @@ fun HomeLibraryScreen(
     restoreFocusCategoryKey: String? = null,
     onRestoreCategoryFocusConsumed: () -> Unit = {},
     // Round 1c：切换来源时滚动归零、Hero 重置
-    sourceResetTick: Int = 0
+    sourceResetTick: Int = 0,
+    watchedState: WatchedStateSnapshot = WatchedStateSnapshot()
 ) {
     // 「最近播放」仅在存在当前来源的真实观看记录时才展示（按 sourceId 隔离）
     val continueItems = remember(library, progressMap, activeSourceId) {
@@ -315,6 +317,7 @@ fun HomeLibraryScreen(
                 isBackgroundCovered = isBackgroundCovered,
                 onScrollProgressChange = onScrollProgressChange,
                 sourceResetTick = sourceResetTick,
+                watchedState = watchedState,
                 modifier = Modifier.fillMaxSize()
             )
         }
@@ -345,6 +348,7 @@ private fun CategoryFeed(
     isBackgroundCovered: Boolean = false,
     onScrollProgressChange: (Float) -> Unit = {},
     sourceResetTick: Int = 0,
+    watchedState: WatchedStateSnapshot = WatchedStateSnapshot(),
     modifier: Modifier = Modifier
 ) {
     // Hero 轮播：每次启动 App 或切换片库来源时随机选取最多 10 张（优先有横版剧照的影片），
@@ -659,7 +663,8 @@ private fun CategoryFeed(
                         firstCardFocusRequester = null,
                         restoreFocusItemId = DetailFocusRestore.matchCategory(restoreFocusItemId, cat.title),
                         onRestoreFocusConsumed = onRestoreFocusConsumed,
-                        restoreGuard = { !navHasFocus() && !isBackgroundCovered }
+                        restoreGuard = { !navHasFocus() && !isBackgroundCovered },
+                        watchedState = watchedState
                     )
                 }
             }
@@ -890,7 +895,8 @@ private fun CategorySection(
     // H8 小尾巴修正：恢复守卫——返回 true 才允许把焦点抢到来源海报。
     // 恢复等待期（首试 500ms + 重试循环）内用户已用方向键离开 Hero（↑导航栏 / ↓内容行）
     // 时守卫返回 false，恢复放弃并消费，避免焦点被突然拖走（「按上回导航栏时灵时不灵」根因之一）。
-    restoreGuard: () -> Boolean = { true }
+    restoreGuard: () -> Boolean = { true },
+    watchedState: WatchedStateSnapshot = WatchedStateSnapshot()
 ) {
     val rowListState = rememberLazyListState()
     val itemReqs = remember { mutableMapOf<String, FocusRequester>() }
@@ -966,7 +972,8 @@ private fun CategorySection(
                     onFocus = {},
                     onClick = { onOpenDetail(item) },
                     focusRequester = if (idx == 0 && firstCardFocusRequester != null) firstCardFocusRequester else reqFor(item.id),
-                    width = posterWidth
+                    width = posterWidth,
+                    watched = watchedState.isItemWatched(item)
                 )
             }
         }
@@ -1257,7 +1264,8 @@ internal fun ImmersivePosterCard(
     width: Dp,
     rank: Int? = null,
     strongFocus: Boolean = false,
-    dimWhenUnfocused: Boolean = false
+    dimWhenUnfocused: Boolean = false,
+    watched: Boolean = false
 ) {
     val interaction = remember { MutableInteractionSource() }
     // 用真实焦点状态（collectIsFocusedAsState）作为视觉事实来源，
@@ -1412,6 +1420,15 @@ internal fun ImmersivePosterCard(
                         modifier = Modifier
                             .align(Alignment.TopStart)
                             .padding(start = (width.value * 0.05f).dp)
+                    )
+                }
+
+                // 已看徽标：右上角半透明深底 + 白勾，不遮海报主体，不与纯白焦点混淆
+                if (watched) {
+                    com.quarkbox.app.ui.components.WatchedCornerBadge(
+                        modifier = Modifier
+                            .align(Alignment.TopEnd)
+                            .padding(top = 6.dp, end = 6.dp)
                     )
                 }
             }
@@ -1686,7 +1703,8 @@ fun SearchScreen(
     contentFocusRequester: FocusRequester? = null,
     config: AppConfig = store.config,
     embyClient: EmbyClient? = null,
-    onOpenEmbyDetail: (MediaItemUi) -> Unit = {}
+    onOpenEmbyDetail: (MediaItemUi) -> Unit = {},
+    watchedState: WatchedStateSnapshot = WatchedStateSnapshot()
 ) {
     var query by remember { mutableStateOf("") }
     var selectedSourceId by remember { mutableStateOf("all") }
@@ -1989,7 +2007,8 @@ fun SearchScreen(
                                                 onFocus = {},
                                                 onClick = { onOpenDetail(localItem) },
                                                 focusRequester = null,
-                                                width = 148.dp
+                                                width = 148.dp,
+                                                watched = watchedState.isItemWatched(localItem)
                                             )
                                         } else {
                                             EmbyPosterCard(

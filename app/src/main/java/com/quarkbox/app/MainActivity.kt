@@ -284,9 +284,11 @@ private fun QuarkBoxRootApp(debugUpdateApiUrl: String? = null) {
     val config by store.configFlow.collectAsState()
     val library by store.libraryFlow.collectAsState()
     val progressMap by store.progressFlow.collectAsState()
+    val watchedState by store.watchedFlow.collectAsState()
     val prefs by store.prefsFlow.collectAsState()
     val scanState by scanner.stateFlow.collectAsState()
     val embyCatalogs by app.embyMediaRepository.catalogsFlow.collectAsState()
+    val embyPlayedRevision by app.embyMediaRepository.playedRevisionFlow.collectAsState()
 
     val quarkLoggedIn = config.cookies.contains("__puus=") || config.cookies.contains("__pus=")
     val net115LoggedIn = config.cookies115.contains("UID=") &&
@@ -573,7 +575,7 @@ private fun QuarkBoxRootApp(debugUpdateApiUrl: String? = null) {
     }
 
     // Round 3b：打开 Emby 详情时立即构建只读快照并异步拉取完整演职员/剧集，注册到内存播放桥
-    LaunchedEffect(selectedEmbyDetail?.id) {
+    LaunchedEffect(selectedEmbyDetail?.id, embyPlayedRevision) {
         val baseUi = selectedEmbyDetail
         if (baseUi == null) {
             embyDetailSnapshot = null
@@ -581,18 +583,20 @@ private fun QuarkBoxRootApp(debugUpdateApiUrl: String? = null) {
             embyDetailEpisodes = emptyList()
             return@LaunchedEffect
         }
-        val initialSnapshot = baseUi.toReadOnlyDetailMediaItem()
-        embyDetailSnapshot = initialSnapshot
-        embyDetailCast = baseUi.cast.map { c ->
-            MetadataService.CastMember(
-                name = c.name,
-                character = c.role,
-                avatarLocal = "",
-                avatarUrl = c.avatarUrl
-            )
+        if (embyDetailSnapshot == null || embyDetailSnapshot?.id != baseUi.id) {
+            val initialSnapshot = baseUi.toReadOnlyDetailMediaItem()
+            embyDetailSnapshot = initialSnapshot
+            embyDetailCast = baseUi.cast.map { c ->
+                MetadataService.CastMember(
+                    name = c.name,
+                    character = c.role,
+                    avatarLocal = "",
+                    avatarUrl = c.avatarUrl
+                )
+            }
+            embyDetailEpisodes = emptyList()
+            app.embyMediaRepository.registerTransientPlaybackItem(initialSnapshot)
         }
-        embyDetailEpisodes = emptyList()
-        app.embyMediaRepository.registerTransientPlaybackItem(initialSnapshot)
 
         val recId = parseEmbyRecordId(baseUi.sourceId) ?: return@LaunchedEffect
         val itemId = baseUi.embyItemId.ifBlank { return@LaunchedEffect }
@@ -810,7 +814,8 @@ private fun QuarkBoxRootApp(debugUpdateApiUrl: String? = null) {
                                 onBack = {
                                     rlHomePendingRestoreCatKey = activeCatWall
                                     rlCategoryWallKey = null
-                                }
+                                },
+                                watchedState = watchedState
                             )
                         } else {
                             when (tab) {
@@ -876,7 +881,8 @@ private fun QuarkBoxRootApp(debugUpdateApiUrl: String? = null) {
                                     onOpenCategoryWall = { catKey -> rlCategoryWallKey = catKey },
                                     restoreFocusCategoryKey = rlHomePendingRestoreCatKey,
                                     onRestoreCategoryFocusConsumed = { rlHomePendingRestoreCatKey = null },
-                                    sourceResetTick = homeSourceSwitchTick
+                                    sourceResetTick = homeSourceSwitchTick,
+                                    watchedState = watchedState
                                 )
 
                                 // H26：资源库统一网格 + 选文件夹抽屉 + 添加来源弹窗
@@ -939,7 +945,8 @@ private fun QuarkBoxRootApp(debugUpdateApiUrl: String? = null) {
                                     contentFocusRequester = searchFocusRequester,
                                     config = config,
                                     embyClient = app.embyClient,
-                                    onOpenEmbyDetail = { clicked -> selectedEmbyDetail = clicked }
+                                    onOpenEmbyDetail = { clicked -> selectedEmbyDetail = clicked },
+                                    watchedState = watchedState
                                 )
 
                                 AppTab.SETTINGS -> SettingsScreen(
@@ -1125,7 +1132,8 @@ private fun QuarkBoxRootApp(debugUpdateApiUrl: String? = null) {
                             onItemUpdated = {},
                             onOpenItem = {},
                             preloadedCast = if (activeEmbyDetail != null) embyDetailCast else lastEmbyCast,
-                            preloadedEpisodes = if (activeEmbyDetail != null) embyDetailEpisodes else lastEmbyEpisodes
+                            preloadedEpisodes = if (activeEmbyDetail != null) embyDetailEpisodes else lastEmbyEpisodes,
+                            watchedState = watchedState
                         )
                     } else if (renderLocal != null) {
                         MediaDetailScreen(
@@ -1137,7 +1145,8 @@ private fun QuarkBoxRootApp(debugUpdateApiUrl: String? = null) {
                             onBack = { closeDetail() },
                             onPlay = { it, file -> launchPlayback(it.id, file.fid, file.season) },
                             onItemUpdated = { updated -> store.updateMediaItem(updated) },
-                            onOpenItem = { target -> selectedDetailId = target.id }
+                            onOpenItem = { target -> selectedDetailId = target.id },
+                            watchedState = watchedState
                         )
                     }
                 }

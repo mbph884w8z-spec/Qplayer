@@ -23,6 +23,7 @@ internal object AppConfigStorageBridge {
     const val KEY_CONFIG_JSON = "app_config_json"
     const val KEY_PREFS_JSON = "player_prefs_json"
     const val KEY_SUBTITLE_SELECTIONS_JSON = "subtitle_selections_json"
+    const val KEY_WATCHED_JSON = "watched_state_json"
     const val KEY_MIGRATED_PREFIX = "migrated_v2_"
 
     fun loadJsonWithMigration(
@@ -130,6 +131,7 @@ class AppStore(context: Context) {
     private val progressFile = File(dataDir, "progress.json")
     private val prefsFile = File(dataDir, "prefs.json")
     private val subtitleSelectionsFile = File(dataDir, "subtitle_selections.json")
+    private val watchedFile = File(dataDir, "watched.json")
 
     private val subtitleSelections = LinkedHashMap<String, com.quarkbox.app.player.SavedSubtitleSelection>()
 
@@ -149,6 +151,10 @@ class AppStore(context: Context) {
     private val _progress = MutableStateFlow<Map<String, WatchProgress>>(emptyMap())
     val progressFlow: StateFlow<Map<String, WatchProgress>> = _progress.asStateFlow()
 
+    private val _watched = MutableStateFlow(WatchedStateSnapshot())
+    val watchedFlow: StateFlow<WatchedStateSnapshot> = _watched.asStateFlow()
+    val watchedState: WatchedStateSnapshot get() = _watched.value
+
     private val _prefs = MutableStateFlow(PlayerPrefs())
     val prefsFlow: StateFlow<PlayerPrefs> = _prefs.asStateFlow()
     var prefs: PlayerPrefs
@@ -167,6 +173,7 @@ class AppStore(context: Context) {
             _config.value = readConfig()
             _library.value = readLibrary()
             _progress.value = readProgress()
+            _watched.value = readWatched()
             _prefs.value = readPrefs()
             subtitleSelections.clear()
             subtitleSelections.putAll(readSubtitleSelections())
@@ -245,6 +252,96 @@ class AppStore(context: Context) {
     }
 
     fun getProgress(itemId: String): WatchProgress? = _progress.value[itemId]
+
+    /**
+     * 标记整部本地作品已看 / 未看（按作品 TMDB id 主键、兜底键跨源共享；Emby 绝不落本地）。
+     * 标已看时清除该作品（含共享同一作品主键的其他来源条目）的续播进度；标未看时不恢复旧进度。
+     */
+    fun markItemWatched(item: MediaItem, watched: Boolean) {
+        if (WatchedKeyResolver.isEmbyItem(item)) return
+        synchronized(lock) {
+            val nextWatched = _watched.value.withItemMarked(item, watched)
+            _watched.value = nextWatched
+            writeWatched(nextWatched)
+            if (watched) {
+                clearResumeProgressForWorkLocked(item, matchingEpisodeKeys = null)
+            }
+        }
+    }
+
+    /**
+     * 标记本地剧集单集已看 / 未看（剧集按集；标已看时清除匹配该集的续播进度）。
+     */
+    fun markEpisodeWatched(item: MediaItem, file: MediaFile, watched: Boolean) {
+        if (WatchedKeyResolver.isEmbyItem(item)) return
+        synchronized(lock) {
+            val nextWatched = _watched.value.withEpisodeMarked(item, file, watched)
+            _watched.value = nextWatched
+            writeWatched(nextWatched)
+            if (watched) {
+                clearResumeProgressForWorkLocked(
+                    item = item,
+                    matchingEpisodeKeys = setOf(WatchedKeyResolver.episodeKey(file)),
+                    directFid = file.fid
+                )
+            }
+        }
+    }
+
+    /**
+     * 标记本地剧集整季已看 / 未看（标已看时清除属于该季的续播进度）。
+     */
+    fun markSeasonWatched(item: MediaItem, season: Int, watched: Boolean) {
+        if (WatchedKeyResolver.isEmbyItem(item)) return
+        synchronized(lock) {
+            val nextWatched = _watched.value.withSeasonMarked(item, season, watched)
+            _watched.value = nextWatched
+            writeWatched(nextWatched)
+            if (watched) {
+                val epKeys = item.files
+                    .filter { (it.season ?: 1) == season }
+                    .map(WatchedKeyResolver::episodeKey)
+                    .toSet()
+                clearResumeProgressForWorkLocked(item = item, matchingEpisodeKeys = epKeys)
+            }
+        }
+    }
+
+    private fun clearResumeProgressForWorkLocked(
+        item: MediaItem,
+        matchingEpisodeKeys: Set<String>?,
+        directFid: String? = null
+    ) {
+        val targetKeys = WatchedKeyResolver.candidateWorkKeys(item).toSet()
+        val relatedItems = buildList {
+            add(item)
+            for (libItem in _library.value) {
+                if (libItem.id == item.id) continue
+                val libKeys = WatchedKeyResolver.candidateWorkKeys(libItem)
+                if (libKeys.any { it in targetKeys }) add(libItem)
+            }
+        }
+        val nextProgress = _progress.value.toMutableMap()
+        var changed = false
+        for (rel in relatedItems) {
+            val existing = nextProgress[rel.id] ?: continue
+            val shouldRemove = if (matchingEpisodeKeys == null) {
+                true
+            } else {
+                val matchedFile = rel.files.firstOrNull { it.fid == existing.fid }
+                (directFid != null && existing.fid == directFid) ||
+                    (matchedFile != null && WatchedKeyResolver.episodeKey(matchedFile) in matchingEpisodeKeys)
+            }
+            if (shouldRemove) {
+                nextProgress.remove(rel.id)
+                changed = true
+            }
+        }
+        if (changed) {
+            _progress.value = nextProgress
+            writeProgress(nextProgress)
+        }
+    }
 
     /** v73：读取单文件记忆的手动字幕选择（内封/外挂/在线/无字幕）。 */
     fun getSubtitleSelection(mediaKey: String): com.quarkbox.app.player.SavedSubtitleSelection? {
@@ -490,6 +587,22 @@ class AppStore(context: Context) {
         map.forEach { (k, v) -> o.put(k, v.toJson()) }
         writeAtomic(progressFile, o.toString())
     }
+
+    private fun readWatched(): WatchedStateSnapshot = WatchedStateSnapshot.fromJson(
+        AppConfigStorageBridge.loadJsonWithMigration(
+            prefsStore = configPrefsStore,
+            prefKey = AppConfigStorageBridge.KEY_WATCHED_JSON,
+            legacyFile = watchedFile
+        )
+    )
+
+    private fun writeWatched(snapshot: WatchedStateSnapshot) =
+        AppConfigStorageBridge.saveJsonToPrefsAndBackupFile(
+            prefsStore = configPrefsStore,
+            prefKey = AppConfigStorageBridge.KEY_WATCHED_JSON,
+            backupFile = watchedFile,
+            json = snapshot.toJson()
+        )
 
     private fun readPrefs(): PlayerPrefs = PlayerPrefs.fromJson(
         AppConfigStorageBridge.loadJsonWithMigration(

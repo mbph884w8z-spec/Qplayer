@@ -999,6 +999,13 @@ internal fun EmbyPosterCard(
                         .border(0.5.dp, Color.White.copy(alpha = 0.12f), shape)
                 )
             }
+            if (item.played) {
+                com.quarkbox.app.ui.components.WatchedCornerBadge(
+                    modifier = Modifier
+                        .align(Alignment.TopEnd)
+                        .padding(top = 6.dp, end = 6.dp)
+                )
+            }
         }
         Spacer(Modifier.height(6.dp))
         Text(

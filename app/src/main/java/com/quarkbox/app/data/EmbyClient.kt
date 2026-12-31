@@ -73,7 +73,9 @@ data class EmbyEpisodeDto(
     val resolutionLabel: String,
     val isHdr: Boolean,
     val mediaSources: List<EmbyMediaSourceInfo> = emptyList(),
-    val chapters: List<EmbyChapterInfo> = emptyList()
+    val chapters: List<EmbyChapterInfo> = emptyList(),
+    val played: Boolean = false,
+    val seasonId: String = ""
 )
 
 data class EmbyPlaybackPlan(
@@ -194,6 +196,16 @@ object EmbyUrlHelper {
         if (tag.isNotBlank()) q["tag"] = tag.trim()
         if (maxWidth > 0) q["maxWidth"] = maxWidth.toString()
         return buildApiUrl(endpoint, "Items/$encItem/Images/$encType", q)
+    }
+
+    fun buildPlayedItemUrl(
+        endpoint: EmbyEndpoint,
+        userId: String,
+        embyItemId: String
+    ): String {
+        val encUser = URLEncoder.encode(userId.trim(), "UTF-8")
+        val encItem = URLEncoder.encode(embyItemId.trim(), "UTF-8")
+        return buildApiUrl(endpoint, "Users/$encUser/PlayedItems/$encItem")
     }
 
     fun containsSensitiveToken(url: String): Boolean {
@@ -715,6 +727,8 @@ object EmbyParser {
                 ?.let { if (it > 0L) EmbyUrlHelper.ticksToMs(it) else 0L } ?: 0L
             val lastPlayedAt = userData?.optString("LastPlayedDate", "")
                 ?.let { parseIsoDateMs(it) } ?: 0L
+            val played = userData?.optBoolean("Played", false) ?: false
+            val unplayedItemCount = userData?.optInt("UnplayedItemCount", 0)?.coerceAtLeast(0) ?: 0
             val year = o.optInt("ProductionYear", 0).takeIf { it in 1900..2100 }
             val rating = o.optDouble("CommunityRating", 0.0).takeIf { !it.isNaN() && it > 0.0 } ?: 0.0
             val criticRating = o.optDouble("CriticRating", 0.0).takeIf { !it.isNaN() && it > 0.0 } ?: 0.0
@@ -834,6 +848,8 @@ object EmbyParser {
                     embyItemId = embyId,
                     playbackPositionMs = playbackPositionMs,
                     lastPlayedAt = lastPlayedAt,
+                    played = played,
+                    unplayedItemCount = unplayedItemCount,
                     episodeLabel = epLabel,
                     localMediaItem = null,
                     embyDetail = detail
@@ -1236,7 +1252,7 @@ class EmbyClient(private val store: AppStore) {
             apiPath = "Shows/$seriesId/Episodes",
             query = linkedMapOf(
                 "UserId" to record.embyUserId,
-                "Fields" to "Overview,MediaSources,MediaStreams,Chapters,ImageTags,RunTimeTicks"
+                "Fields" to "Overview,MediaSources,MediaStreams,Chapters,ImageTags,RunTimeTicks,UserData"
             )
         )
         val req = Request.Builder()
@@ -1286,6 +1302,8 @@ class EmbyClient(private val store: AppStore) {
                         }
                         val epSources = EmbyDetailParser.parseMediaSources(o)
                         val epChapters = EmbyDetailParser.parseChapters(o.optJSONArray("Chapters"))
+                        val epPlayed = o.optJSONObject("UserData")?.optBoolean("Played", false) ?: false
+                        val epSeasonId = o.optString("SeasonId", "").trim()
                         add(
                             EmbyEpisodeDto(
                                 id = eid,
@@ -1299,7 +1317,9 @@ class EmbyClient(private val store: AppStore) {
                                 resolutionLabel = res,
                                 isHdr = hdr,
                                 mediaSources = epSources,
-                                chapters = epChapters
+                                chapters = epChapters,
+                                played = epPlayed,
+                                seasonId = epSeasonId
                             )
                         )
                     }
@@ -1412,6 +1432,30 @@ class EmbyClient(private val store: AppStore) {
         if (isPaused != null) put("IsPaused", isPaused)
         put("CanSeek", true)
     }.toString()
+
+    suspend fun setItemPlayed(
+        recordId: String,
+        embyItemId: String,
+        played: Boolean
+    ): Boolean = withContext(Dispatchers.IO) {
+        val record = findRecord(recordId) ?: return@withContext false
+        val token = resolveToken(record.id)
+        if (token.isBlank() || record.embyUserId.isBlank() || embyItemId.isBlank()) return@withContext false
+        val endpoint = runCatching { resolveEndpoint(record) }.getOrNull() ?: return@withContext false
+        val client = buildPinnedClient(resolveFingerprint(record, null))
+        val devId = deviceId()
+        val url = EmbyUrlHelper.buildPlayedItemUrl(endpoint, record.embyUserId, embyItemId)
+        val reqBuilder = Request.Builder()
+            .url(url)
+            .header("X-Emby-Authorization", EmbyUrlHelper.buildAuthorizationHeader(devId, token))
+            .header("X-Emby-Token", token)
+        val req = if (played) {
+            reqBuilder.post("".toRequestBody(jsonMediaType)).build()
+        } else {
+            reqBuilder.delete().build()
+        }
+        runCatching { executeRequest(client, req).first in 200..299 }.getOrDefault(false)
+    }
 
     suspend fun reportPlaybackStart(
         recordId: String,

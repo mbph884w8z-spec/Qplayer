@@ -75,10 +75,9 @@ data class EmbyResumeEntry(
  */
 object EmbyProgressReconciler {
     const val MIN_RESUME_MS = 10_000L
-    private const val COMPLETED_RATIO = 0.95
 
     fun isCompleted(positionMs: Long, durationMs: Long): Boolean =
-        durationMs > 60_000L && positionMs >= (durationMs * COMPLETED_RATIO).toLong()
+        durationMs > 0L && PlaybackWatchedPolicy.isAtOrPastThreshold(positionMs, durationMs)
 
     fun isResumable(positionMs: Long, durationMs: Long): Boolean =
         positionMs > MIN_RESUME_MS && !isCompleted(positionMs, durationMs)

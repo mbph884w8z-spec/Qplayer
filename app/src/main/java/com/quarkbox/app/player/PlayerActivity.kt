@@ -608,6 +608,10 @@ private fun CinemaPlayerRoot(
     var embyPlaySessionId by remember { mutableStateOf("") }
     var embyReportedStartForFid by remember { mutableStateOf("") }
     var embyReportedStopForFid by remember { mutableStateOf("") }
+    val autoWatchedTracker = remember { com.quarkbox.app.data.PlaybackAutoWatchedTracker() }
+    LaunchedEffect(currentFid) {
+        autoWatchedTracker.onFileChanged(currentFid)
+    }
     var loadingStream by remember { mutableStateOf(true) }
     var buffering by remember { mutableStateOf(false) }
     var errorMsg by remember { mutableStateOf("") }
@@ -1252,23 +1256,63 @@ private fun CinemaPlayerRoot(
         }
     }
 
-    fun persistProgressNow(isStop: Boolean = false) {
+    fun triggerAutoWatchedNow() {
+        val item = mediaItem ?: return
+        val recId = embyRecordId
+        if (recId != null) {
+            val fid = currentFid
+            if (fid.isBlank()) return
+            // Emby 不写本地已看表：立即清掉本地续播缓存并主动通知 Emby 服务器标记已看
+            store.removeProgress(item.id)
+            val parentSeriesId = if (item.isTv) item.id.substringAfterLast(':', "") else null
+            embyReportScope.launch {
+                runCatching {
+                    app.embyMediaRepository.setItemPlayed(
+                        recordId = recId,
+                        embyItemId = fid,
+                        played = true,
+                        seriesEmbyId = parentSeriesId
+                    )
+                }
+            }
+        } else {
+            if (item.isTv && currentFile != null) {
+                store.markEpisodeWatched(item, currentFile, watched = true)
+            } else {
+                store.markItemWatched(item, watched = true)
+            }
+        }
+    }
+
+    fun evaluateAutoWatchedAt(posMs: Long, durMs: Long): com.quarkbox.app.data.AutoWatchedDecision {
+        autoWatchedTracker.onFileChanged(currentFid)
+        val decision = autoWatchedTracker.evaluate(posMs, durMs)
+        if (decision == com.quarkbox.app.data.AutoWatchedDecision.MARK_WATCHED_AND_CLEAR_PROGRESS) {
+            triggerAutoWatchedNow()
+        }
+        return decision
+    }
+
+    fun persistProgressNow(isStop: Boolean = false, overridePosMs: Long? = null) {
         val item = mediaItem ?: return
         val dur = exoPlayer.duration.takeIf { it > 0L } ?: durationMs
-        val pos = exoPlayer.currentPosition.coerceAtLeast(0L)
+        val pos = (overridePosMs ?: exoPlayer.currentPosition).coerceAtLeast(0L)
         if (pos < 3000L && dur <= 0L) return
-        val epLabel = if (item.isTv && currentFile != null) currentFile.displayEpisodeLabel(currentFileIndex) else ""
-        store.saveProgress(
-            WatchProgress(
-                itemId = item.id,
-                fid = currentFid,
-                positionMs = pos,
-                durationMs = dur,
-                updatedAt = System.currentTimeMillis(),
-                episodeLabel = epLabel,
-                sourceId = if (embyRecordId != null) embySourceId(embyRecordId) else LOCAL_LIBRARY_SOURCE_ID
+        val decision = evaluateAutoWatchedAt(pos, dur)
+        if (decision == com.quarkbox.app.data.AutoWatchedDecision.SAVE_PROGRESS) {
+            val epLabel = if (item.isTv && currentFile != null) currentFile.displayEpisodeLabel(currentFileIndex) else ""
+            store.saveProgress(
+                WatchProgress(
+                    itemId = item.id,
+                    fid = currentFid,
+                    positionMs = pos,
+                    durationMs = dur,
+                    updatedAt = System.currentTimeMillis(),
+                    episodeLabel = epLabel,
+                    sourceId = if (embyRecordId != null) embySourceId(embyRecordId) else LOCAL_LIBRARY_SOURCE_ID
+                )
             )
-        )
+        }
         if (isStop && embyRecordId != null) {
             reportEmbyStoppedNow(pos)
         }
@@ -2307,7 +2351,8 @@ private fun CinemaPlayerRoot(
                 }
                 if (state == Player.STATE_ENDED) {
                     unregisterActiveProxy()
-                    persistProgressNow(isStop = true)
+                    val endDur = exoPlayer.duration.takeIf { it > 0L } ?: durationMs
+                    persistProgressNow(isStop = true, overridePosMs = if (endDur > 0L) endDur else null)
                     if (mediaItem?.isTv == true && store.prefs.autoPlayNext && nextEpisodeFile() != null) {
                         nextEpCountdown = 5
                     } else {
@@ -2908,6 +2953,9 @@ private fun CinemaPlayerRoot(
             durationMs = exoPlayer.duration.coerceAtLeast(0L)
             bufferedMs = exoPlayer.bufferedPosition.coerceAtLeast(0L)
             tick++
+            if (!isScrubbing && durationMs > 0L && exoPlayer.isPlaying) {
+                evaluateAutoWatchedAt(positionMs, durationMs)
+            }
             if (tick % 20 == 0 && exoPlayer.isPlaying) {
                 persistProgressNow(isStop = false)
             }
@@ -2990,6 +3038,9 @@ private fun CinemaPlayerRoot(
         positionMs = target
         isScrubbing = false
         hudAutoHideTrigger++
+        if (durationMs > 0L) {
+            evaluateAutoWatchedAt(target, durationMs)
+        }
         if (embyRecordId != null && target > 3_000L) {
             reportEmbyProgressNow(target, isPaused = !exoPlayer.isPlaying)
         }
@@ -4968,6 +5019,9 @@ private fun CinemaPlayerRoot(
                             exoPlayer.seekTo(target)
                             isScrubbing = false
                             hudAutoHideTrigger++
+                            if (durationMs > 0L) {
+                                evaluateAutoWatchedAt(target, durationMs)
+                            }
                         },
                         modifier = Modifier.fillMaxWidth()
                     )

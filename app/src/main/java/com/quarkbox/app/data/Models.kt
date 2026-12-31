@@ -269,9 +269,11 @@ data class MediaFile(
     val updatedAt: Long = 0L,
     val provider: String = "quark",
     val pickCode: String = "",
-    // Memory-only Emby server media sources & chapters for detail view (never serialized to library.json)
+    // Memory-only Emby server media sources, chapters & server watched status for detail view (never serialized to library.json)
     val embyMediaSources: List<EmbyMediaSourceInfo> = emptyList(),
-    val embyChapters: List<EmbyChapterInfo> = emptyList()
+    val embyChapters: List<EmbyChapterInfo> = emptyList(),
+    val embyPlayed: Boolean = false,
+    val embySeasonId: String = ""
 ) {
     fun displayEpisodeLabel(index: Int): String {
         return when {
@@ -474,8 +476,9 @@ data class MediaItem(
     val meta: MediaMeta? = null,
     val provider: String = "quark",
     val manualLocked: Boolean = false,
-    // Memory-only Emby detail payload loaded on demand in detail screen (never serialized to library.json)
-    val embyDetail: EmbyMediaDetail? = null
+    // Memory-only Emby detail payload & server watched flag loaded on demand (never serialized to library.json)
+    val embyDetail: EmbyMediaDetail? = null,
+    val embyPlayed: Boolean = false
 ) {
     val isTv: Boolean get() = kind == "tv"
     val effectiveCategory: String
@@ -578,7 +581,7 @@ data class WatchProgress(
         get() = if (durationMs > 0L) (positionMs.toFloat() / durationMs.toFloat()).coerceIn(0f, 1f) else 0f
 
     val isCompleted: Boolean
-        get() = durationMs > 60_000L && fraction > 0.94f
+        get() = durationMs > 0L && PlaybackWatchedPolicy.isAtOrPastThreshold(positionMs, durationMs)
 
     fun toJson(): JSONObject = JSONObject().apply {
         put("itemId", itemId)

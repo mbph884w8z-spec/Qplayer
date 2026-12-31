@@ -42,6 +42,8 @@ data class MediaItemUi(
     val embyItemId: String = "",
     val playbackPositionMs: Long = 0L,
     val lastPlayedAt: Long = 0L,
+    val played: Boolean = false,
+    val unplayedItemCount: Int = 0,
     val episodeLabel: String = "",
     val localMediaItem: MediaItem? = null,
     val embyDetail: EmbyMediaDetail? = null
@@ -115,6 +117,10 @@ class EmbyMediaRepository(
     private val _catalogs = MutableStateFlow<Map<String, EmbyServerCatalogState>>(emptyMap())
     val catalogsFlow: StateFlow<Map<String, EmbyServerCatalogState>> = _catalogs.asStateFlow()
 
+    /** Incremented whenever an Emby item/episode watched status mutates, so open detail views re-sync. */
+    private val _playedRevision = MutableStateFlow(0L)
+    val playedRevisionFlow: StateFlow<Long> = _playedRevision.asStateFlow()
+
     /** Memory-only bridge so PlayerActivity can play Emby items without writing to library.json. */
     private val transientPlaybackItems = ConcurrentHashMap<String, MediaItem>()
 
@@ -174,7 +180,7 @@ class EmbyMediaRepository(
 
             // Reconcile server /Items/Resume into local progress.json (scoped to emby:<recordId>)
             for (entry in serverResume) {
-                if (!EmbyProgressReconciler.isResumable(entry.positionMs, entry.durationMs)) continue
+                if (entry.item.played || !EmbyProgressReconciler.isResumable(entry.positionMs, entry.durationMs)) continue
                 val existingLocal = store.getProgress(entry.item.id)
                 val serverTs = entry.updatedAt.takeIf { it > 0L } ?: System.currentTimeMillis()
                 if (existingLocal == null || serverTs >= existingLocal.updatedAt) {
@@ -250,6 +256,120 @@ class EmbyMediaRepository(
         embyClient.clearPendingProgressForServer(recordId)
     }
 
+    /**
+     * Marks an Emby item (Movie / Series / Season / Episode) played/unplayed directly on the Emby server.
+     * Never persists Emby watched state to local watched storage; clears matching local resume cache when marked played.
+     */
+    suspend fun setItemPlayed(
+        recordId: String,
+        embyItemId: String,
+        played: Boolean,
+        seriesEmbyId: String? = null
+    ): Boolean {
+        val ok = embyClient.setItemPlayed(recordId, embyItemId, played)
+        if (!ok) return false
+
+        val srcId = embySourceId(recordId)
+        val fullItemId = "$srcId:$embyItemId"
+        val parentItemId = seriesEmbyId?.takeIf { it.isNotBlank() }?.let { "$srcId:$it" }
+
+        if (played) {
+            store.removeProgress(fullItemId)
+            if (parentItemId != null) {
+                val p = store.getProgress(parentItemId)
+                if (p != null && (p.fid == embyItemId || seriesEmbyId == embyItemId)) {
+                    store.removeProgress(parentItemId)
+                }
+            }
+        }
+
+        // Update in-memory catalog immediately for responsive UI; if episode/season changed, also refresh parent series from server
+        if (seriesEmbyId.isNullOrBlank() || seriesEmbyId == embyItemId) {
+            updateCatalogItemPlayedInMemory(recordId, embyItemId, played)
+        } else {
+            val refreshedParent = runCatching { embyClient.fetchItemDetail(recordId, seriesEmbyId) }.getOrNull()
+            if (refreshedParent != null) {
+                updateCatalogItemPlayedInMemory(recordId, seriesEmbyId, refreshedParent.played)
+            }
+        }
+        _playedRevision.value = _playedRevision.value + 1L
+        return true
+    }
+
+    /**
+     * Marks an entire Emby season played/unplayed: uses Emby's native SeasonId endpoint when available,
+     * falling back to per-episode PlayedItems calls.
+     */
+    suspend fun setSeasonPlayed(
+        recordId: String,
+        seriesEmbyId: String,
+        seasonId: String,
+        episodeIds: List<String>,
+        played: Boolean
+    ): Boolean {
+        val ok = if (seasonId.isNotBlank()) {
+            embyClient.setItemPlayed(recordId, seasonId, played)
+        } else {
+            episodeIds.isNotEmpty() && episodeIds.all { eid ->
+                embyClient.setItemPlayed(recordId, eid, played)
+            }
+        }
+        if (!ok) return false
+
+        val srcId = embySourceId(recordId)
+        if (played) {
+            val epSet = episodeIds.toSet()
+            val parentId = "$srcId:$seriesEmbyId"
+            val existing = store.getProgress(parentId)
+            if (existing != null && existing.fid in epSet) {
+                store.removeProgress(parentId)
+            }
+            for (eid in episodeIds) {
+                store.removeProgress("$srcId:$eid")
+            }
+        }
+        val refreshedParent = runCatching { embyClient.fetchItemDetail(recordId, seriesEmbyId) }.getOrNull()
+        if (refreshedParent != null) {
+            updateCatalogItemPlayedInMemory(recordId, seriesEmbyId, refreshedParent.played)
+        }
+        _playedRevision.value = _playedRevision.value + 1L
+        return true
+    }
+
+    private fun updateCatalogItemPlayedInMemory(recordId: String, embyItemId: String, played: Boolean) {
+        val existing = _catalogs.value[recordId] ?: return
+        val nextByView = existing.itemsByView.mapValues { (_, list) ->
+            list.map { ui ->
+                if (ui.embyItemId == embyItemId) {
+                    ui.copy(
+                        played = played,
+                        playbackPositionMs = if (played) 0L else ui.playbackPositionMs
+                    )
+                } else ui
+            }
+        }
+        val nextFeatured = existing.featuredItems.map { ui ->
+            if (ui.embyItemId == embyItemId) {
+                ui.copy(
+                    played = played,
+                    playbackPositionMs = if (played) 0L else ui.playbackPositionMs
+                )
+            } else ui
+        }
+        val nextResume = if (played) {
+            existing.resumeItems.filterNot { it.item.embyItemId == embyItemId }
+        } else {
+            existing.resumeItems
+        }
+        updateState(recordId) {
+            (it ?: existing).copy(
+                itemsByView = nextByView,
+                featuredItems = nextFeatured,
+                resumeItems = nextResume
+            )
+        }
+    }
+
     private fun updateState(recordId: String, transform: (EmbyServerCatalogState?) -> EmbyServerCatalogState) {
         val next = _catalogs.value.toMutableMap()
         next[recordId] = transform(next[recordId])
@@ -284,7 +404,9 @@ fun MediaItemUi.toReadOnlyDetailMediaItem(
                 episode = ep.episode,
                 provider = sourceId,
                 embyMediaSources = ep.mediaSources,
-                embyChapters = ep.chapters
+                embyChapters = ep.chapters,
+                embyPlayed = ep.played,
+                embySeasonId = ep.seasonId
             )
         }
     } else {
@@ -299,7 +421,8 @@ fun MediaItemUi.toReadOnlyDetailMediaItem(
                 ext = ms0?.container.orEmpty(),
                 provider = sourceId,
                 embyMediaSources = embyDetail?.mediaSources.orEmpty(),
-                embyChapters = embyDetail?.chapters.orEmpty()
+                embyChapters = embyDetail?.chapters.orEmpty(),
+                embyPlayed = played
             )
         )
     }
@@ -336,6 +459,7 @@ fun MediaItemUi.toReadOnlyDetailMediaItem(
         manualLocked = true,
         addedAt = addedAt,
         provider = sourceId,
-        embyDetail = embyDetail
+        embyDetail = embyDetail,
+        embyPlayed = played
     )
 }

@@ -40,6 +40,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import com.quarkbox.app.data.AppStore
 import com.quarkbox.app.data.MediaItem
 import com.quarkbox.app.data.WatchProgress
+import com.quarkbox.app.data.WatchedStateSnapshot
 import com.quarkbox.app.ui.screens.DetailFocusRestore
 import com.quarkbox.app.ui.screens.ImmersivePosterCard
 import com.quarkbox.app.ui.screens.RlCat
@@ -62,7 +63,8 @@ fun CategoryPosterWallScreen(
     onRestoreFocusConsumed: () -> Unit = {},
     isBackgroundCovered: Boolean = false,
     onOpenDetail: (MediaItem) -> Unit,
-    onBack: () -> Unit
+    onBack: () -> Unit,
+    watchedState: WatchedStateSnapshot = WatchedStateSnapshot()
 ) {
     val categoryTitle = RlCat.label(categoryKey)
     val filteredItems = remember(library, categoryKey) {
@@ -238,7 +240,8 @@ fun CategoryPosterWallScreen(
                                 focusRequester = reqFor(item.id),
                                 width = metrics.posterWallCardWidth,
                                 strongFocus = true,
-                                dimWhenUnfocused = gridHasFocus
+                                dimWhenUnfocused = gridHasFocus,
+                                watched = watchedState.isItemWatched(item)
                             )
                         }
                     }
