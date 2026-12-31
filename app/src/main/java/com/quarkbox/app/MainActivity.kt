@@ -226,6 +226,9 @@ class MainActivity : ComponentActivity() {
                 "v77_media_info_default" -> com.quarkbox.app.player.V77PlayerEvidenceShowcase(mode = "media_info_default")
                 "v77_media_info_expanded" -> com.quarkbox.app.player.V77PlayerEvidenceShowcase(mode = "media_info_expanded")
                 "v77_fallback_toast" -> com.quarkbox.app.player.V77PlayerEvidenceShowcase(mode = "fallback_toast")
+                "watched_wall" -> com.quarkbox.app.ui.screens.WatchedPosterWallShowcase(initialHideWatched = false)
+                "watched_wall_hidden" -> com.quarkbox.app.ui.screens.WatchedPosterWallShowcase(initialHideWatched = true)
+                "watched_detail_replay" -> com.quarkbox.app.ui.screens.WatchedDetailReplayShowcase()
                 "v75_player_demo" -> {
                     val demoUrl = remember { intent?.getStringExtra("debug_video_url").orEmpty() }
                     LaunchedEffect(demoUrl) {
@@ -793,7 +796,21 @@ private fun QuarkBoxRootApp(debugUpdateApiUrl: String? = null) {
                                         pendingRestoreEmbyTarget = origin
                                         selectedEmbyDetail = clicked
                                     },
-                                    onBack = { embyWallState = null }
+                                    onBack = { embyWallState = null },
+                                    hideWatched = prefs.hideWatched,
+                                    onToggleHideWatched = { enabled ->
+                                        store.updatePrefs { it.copy(hideWatched = enabled) }
+                                    },
+                                    onToggleItemPlayed = { targetUi, targetPlayed ->
+                                        val recId = parseEmbyRecordId(targetUi.sourceId) ?: return@EmbyViewPosterWallScreen
+                                        val itemId = targetUi.embyItemId.ifBlank { return@EmbyViewPosterWallScreen }
+                                        scope.launch {
+                                            val ok = app.embyMediaRepository.setItemPlayed(recId, itemId, targetPlayed)
+                                            if (!ok) {
+                                                snackbarHostState.showSnackbar("Emby 已看状态同步失败，请检查网络")
+                                            }
+                                        }
+                                    }
                                 )
                             } else {
                                 embyWallState = null
@@ -815,7 +832,14 @@ private fun QuarkBoxRootApp(debugUpdateApiUrl: String? = null) {
                                     rlHomePendingRestoreCatKey = activeCatWall
                                     rlCategoryWallKey = null
                                 },
-                                watchedState = watchedState
+                                watchedState = watchedState,
+                                hideWatched = prefs.hideWatched,
+                                onToggleHideWatched = { enabled ->
+                                    store.updatePrefs { it.copy(hideWatched = enabled) }
+                                },
+                                onToggleItemWatched = { targetItem, targetWatched ->
+                                    store.markItemWatched(targetItem, targetWatched)
+                                }
                             )
                         } else {
                             when (tab) {
@@ -845,7 +869,17 @@ private fun QuarkBoxRootApp(debugUpdateApiUrl: String? = null) {
                                             pendingRestoreEmbyTarget = origin
                                             selectedEmbyDetail = clicked
                                         },
-                                        sourceResetTick = homeSourceSwitchTick
+                                        sourceResetTick = homeSourceSwitchTick,
+                                        onToggleItemPlayed = { targetUi, targetPlayed ->
+                                            val recId = parseEmbyRecordId(targetUi.sourceId) ?: return@EmbyHomeFeed
+                                            val itemId = targetUi.embyItemId.ifBlank { return@EmbyHomeFeed }
+                                            scope.launch {
+                                                val ok = app.embyMediaRepository.setItemPlayed(recId, itemId, targetPlayed)
+                                                if (!ok) {
+                                                    snackbarHostState.showSnackbar("Emby 已看状态同步失败，请检查网络")
+                                                }
+                                            }
+                                        }
                                     )
                                 } else HomeLibraryScreen(
                                     library = library,
@@ -882,7 +916,10 @@ private fun QuarkBoxRootApp(debugUpdateApiUrl: String? = null) {
                                     restoreFocusCategoryKey = rlHomePendingRestoreCatKey,
                                     onRestoreCategoryFocusConsumed = { rlHomePendingRestoreCatKey = null },
                                     sourceResetTick = homeSourceSwitchTick,
-                                    watchedState = watchedState
+                                    watchedState = watchedState,
+                                    onToggleItemWatched = { targetItem, targetWatched ->
+                                        store.markItemWatched(targetItem, targetWatched)
+                                    }
                                 )
 
                                 // H26：资源库统一网格 + 选文件夹抽屉 + 添加来源弹窗
@@ -1133,7 +1170,40 @@ private fun QuarkBoxRootApp(debugUpdateApiUrl: String? = null) {
                             onOpenItem = {},
                             preloadedCast = if (activeEmbyDetail != null) embyDetailCast else lastEmbyCast,
                             preloadedEpisodes = if (activeEmbyDetail != null) embyDetailEpisodes else lastEmbyEpisodes,
-                            watchedState = watchedState
+                            watchedState = watchedState,
+                            onToggleItemWatched = { targetItem, targetWatched ->
+                                val recId = parseEmbyRecordId(targetItem.provider) ?: return@MediaDetailScreen
+                                val embyId = targetItem.id.substringAfterLast(':', "")
+                                if (embyId.isBlank()) return@MediaDetailScreen
+                                scope.launch {
+                                    val ok = app.embyMediaRepository.setItemPlayed(recId, embyId, targetWatched)
+                                    if (!ok) snackbarHostState.showSnackbar("Emby 已看状态同步失败，请检查网络")
+                                }
+                            },
+                            onToggleSeasonWatched = { targetItem, season, targetWatched ->
+                                val recId = parseEmbyRecordId(targetItem.provider) ?: return@MediaDetailScreen
+                                val seriesId = targetItem.id.substringAfterLast(':', "")
+                                val seasonFiles = targetItem.files.filter { (it.season ?: 1) == season }
+                                val seasonId = seasonFiles.firstOrNull { it.embySeasonId.isNotBlank() }?.embySeasonId.orEmpty()
+                                val epIds = seasonFiles.map { it.fid }.filter { it.isNotBlank() }
+                                scope.launch {
+                                    val ok = app.embyMediaRepository.setSeasonPlayed(recId, seriesId, seasonId, epIds, targetWatched)
+                                    if (!ok) snackbarHostState.showSnackbar("Emby 整季已看同步失败，请检查网络")
+                                }
+                            },
+                            onToggleEpisodeWatched = { targetItem, file, targetWatched ->
+                                val recId = parseEmbyRecordId(targetItem.provider) ?: return@MediaDetailScreen
+                                val seriesId = targetItem.id.substringAfterLast(':', "")
+                                scope.launch {
+                                    val ok = app.embyMediaRepository.setItemPlayed(
+                                        recordId = recId,
+                                        embyItemId = file.fid,
+                                        played = targetWatched,
+                                        seriesEmbyId = seriesId
+                                    )
+                                    if (!ok) snackbarHostState.showSnackbar("Emby 单集已看同步失败，请检查网络")
+                                }
+                            }
                         )
                     } else if (renderLocal != null) {
                         MediaDetailScreen(
@@ -1146,7 +1216,16 @@ private fun QuarkBoxRootApp(debugUpdateApiUrl: String? = null) {
                             onPlay = { it, file -> launchPlayback(it.id, file.fid, file.season) },
                             onItemUpdated = { updated -> store.updateMediaItem(updated) },
                             onOpenItem = { target -> selectedDetailId = target.id },
-                            watchedState = watchedState
+                            watchedState = watchedState,
+                            onToggleItemWatched = { targetItem, targetWatched ->
+                                store.markItemWatched(targetItem, targetWatched)
+                            },
+                            onToggleSeasonWatched = { targetItem, season, targetWatched ->
+                                store.markSeasonWatched(targetItem, season, targetWatched)
+                            },
+                            onToggleEpisodeWatched = { targetItem, file, targetWatched ->
+                                store.markEpisodeWatched(targetItem, file, targetWatched)
+                            }
                         )
                     }
                 }

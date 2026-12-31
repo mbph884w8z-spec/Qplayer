@@ -161,9 +161,21 @@ import com.quarkbox.app.data.SearchSourceStatus
 import com.quarkbox.app.data.embySourceId
 import com.quarkbox.app.data.AppStore
 import com.quarkbox.app.data.AppUpdateInfo
+import androidx.compose.foundation.ExperimentalFoundationApi
+import androidx.compose.foundation.combinedClickable
+import androidx.compose.material.icons.rounded.CheckCircle
+import androidx.compose.material.icons.rounded.Info
+import androidx.compose.material.icons.rounded.RadioButtonUnchecked
+import androidx.compose.ui.geometry.Rect
+import androidx.compose.ui.layout.boundsInRoot
+import androidx.compose.ui.layout.onGloballyPositioned
 import com.quarkbox.app.data.HeroCarouselHelper
 import com.quarkbox.app.data.LOCAL_LIBRARY_SOURCE_ID
 import com.quarkbox.app.data.WatchedStateSnapshot
+import com.quarkbox.app.ui.library.ContextMenuHeader
+import com.quarkbox.app.ui.library.ContextMenuItem
+import com.quarkbox.app.ui.library.ContextMenuOverlay
+import com.quarkbox.app.ui.library.tvKeyHandler
 import com.quarkbox.app.data.MediaItem
 import com.quarkbox.app.data.MediaParser
 import com.quarkbox.app.data.Netdisk115Client
@@ -251,7 +263,8 @@ fun HomeLibraryScreen(
     onRestoreCategoryFocusConsumed: () -> Unit = {},
     // Round 1c：切换来源时滚动归零、Hero 重置
     sourceResetTick: Int = 0,
-    watchedState: WatchedStateSnapshot = WatchedStateSnapshot()
+    watchedState: WatchedStateSnapshot = WatchedStateSnapshot(),
+    onToggleItemWatched: ((MediaItem, Boolean) -> Unit)? = null
 ) {
     // 「最近播放」仅在存在当前来源的真实观看记录时才展示（按 sourceId 隔离）
     val continueItems = remember(library, progressMap, activeSourceId) {
@@ -318,6 +331,7 @@ fun HomeLibraryScreen(
                 onScrollProgressChange = onScrollProgressChange,
                 sourceResetTick = sourceResetTick,
                 watchedState = watchedState,
+                onToggleItemWatched = onToggleItemWatched,
                 modifier = Modifier.fillMaxSize()
             )
         }
@@ -349,6 +363,7 @@ private fun CategoryFeed(
     onScrollProgressChange: (Float) -> Unit = {},
     sourceResetTick: Int = 0,
     watchedState: WatchedStateSnapshot = WatchedStateSnapshot(),
+    onToggleItemWatched: ((MediaItem, Boolean) -> Unit)? = null,
     modifier: Modifier = Modifier
 ) {
     // Hero 轮播：每次启动 App 或切换片库来源时随机选取最多 10 张（优先有横版剧照的影片），
@@ -375,6 +390,9 @@ private fun CategoryFeed(
 
     // 滚动状态：用于向下滚动时对背景图做渐进模糊（前景海报墙保持清晰）
     val listState = rememberLazyListState()
+    var contextMenuTarget by remember { mutableStateOf<Pair<MediaItem, String>?>(null) }
+    var contextMenuBounds by remember { mutableStateOf<Rect?>(null) }
+    val cardBounds = remember { mutableMapOf<String, Rect>() }
 
     // Round 1c：切换来源后重置滚动位置与 Hero 轮播索引
     LaunchedEffect(sourceResetTick) {
@@ -664,9 +682,55 @@ private fun CategoryFeed(
                         restoreFocusItemId = DetailFocusRestore.matchCategory(restoreFocusItemId, cat.title),
                         onRestoreFocusConsumed = onRestoreFocusConsumed,
                         restoreGuard = { !navHasFocus() && !isBackgroundCovered },
-                        watchedState = watchedState
+                        watchedState = watchedState,
+                        onLongPressItem = if (onToggleItemWatched != null) {
+                            { item ->
+                                contextMenuBounds = cardBounds["${cat.title}:${item.id}"]
+                                contextMenuTarget = item to cat.title
+                            }
+                        } else null,
+                        onItemBoundsChanged = { itemId, rect ->
+                            cardBounds["${cat.title}:$itemId"] = rect
+                        }
                     )
                 }
+            }
+        }
+
+        val menuPair = contextMenuTarget
+        if (menuPair != null && onToggleItemWatched != null) {
+            val (menuItem, menuCatTitle) = menuPair
+            val isWatched = watchedState.isItemWatched(menuItem)
+            LibraryTheme {
+                ContextMenuOverlay(
+                    visible = true,
+                    header = ContextMenuHeader(
+                        title = menuItem.title,
+                        status = if (isWatched) "已看" else "未看"
+                    ),
+                    items = listOf(
+                        ContextMenuItem(
+                            id = "toggle_watched",
+                            label = if (isWatched) "标记为未看" else "标记为已看",
+                            icon = if (isWatched) Icons.Rounded.RadioButtonUnchecked else Icons.Rounded.CheckCircle,
+                            onClick = {
+                                onToggleItemWatched(menuItem, !isWatched)
+                                contextMenuTarget = null
+                            }
+                        ),
+                        ContextMenuItem(
+                            id = "open_detail",
+                            label = "查看详情",
+                            icon = Icons.Rounded.Info,
+                            onClick = {
+                                contextMenuTarget = null
+                                onOpenDetail(menuItem, DetailFocusRestore.forCategory(menuCatTitle, menuItem.id))
+                            }
+                        )
+                    ),
+                    anchorBoundsInRoot = contextMenuBounds,
+                    onDismiss = { contextMenuTarget = null }
+                )
             }
         }
     }
@@ -896,7 +960,9 @@ private fun CategorySection(
     // 恢复等待期（首试 500ms + 重试循环）内用户已用方向键离开 Hero（↑导航栏 / ↓内容行）
     // 时守卫返回 false，恢复放弃并消费，避免焦点被突然拖走（「按上回导航栏时灵时不灵」根因之一）。
     restoreGuard: () -> Boolean = { true },
-    watchedState: WatchedStateSnapshot = WatchedStateSnapshot()
+    watchedState: WatchedStateSnapshot = WatchedStateSnapshot(),
+    onLongPressItem: ((MediaItem) -> Unit)? = null,
+    onItemBoundsChanged: ((String, Rect) -> Unit)? = null
 ) {
     val rowListState = rememberLazyListState()
     val itemReqs = remember { mutableMapOf<String, FocusRequester>() }
@@ -973,7 +1039,9 @@ private fun CategorySection(
                     onClick = { onOpenDetail(item) },
                     focusRequester = if (idx == 0 && firstCardFocusRequester != null) firstCardFocusRequester else reqFor(item.id),
                     width = posterWidth,
-                    watched = watchedState.isItemWatched(item)
+                    watched = watchedState.isItemWatched(item),
+                    onLongPress = onLongPressItem?.let { cb -> { cb(item) } },
+                    onBoundsChanged = onItemBoundsChanged?.let { cb -> { rect -> cb(item.id, rect) } }
                 )
             }
         }
@@ -1252,6 +1320,7 @@ private fun ClearLogoTitle(
 /** 单张竖版海报卡（3.2 规格 + 项目方修订）：2:3 海报 + 下方两行标题（片名 / 年份·类型或评分）。
  *  聚焦 = 放大 1.04 + 提亮 + 很淡的白色细描边，200ms 平滑过渡；聚焦时标题变纯白。
  *  rank 非空时在海报左上角叠加超大排名数字（榜单行用；普通分类行不传）。 */
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 internal fun ImmersivePosterCard(
     item: MediaItem,
@@ -1265,7 +1334,9 @@ internal fun ImmersivePosterCard(
     rank: Int? = null,
     strongFocus: Boolean = false,
     dimWhenUnfocused: Boolean = false,
-    watched: Boolean = false
+    watched: Boolean = false,
+    onLongPress: (() -> Unit)? = null,
+    onBoundsChanged: ((Rect) -> Unit)? = null
 ) {
     val interaction = remember { MutableInteractionSource() }
     // 用真实焦点状态（collectIsFocusedAsState）作为视觉事实来源，
@@ -1356,12 +1427,29 @@ internal fun ImmersivePosterCard(
             // 在两张海报之间导航时焦点会迷失，表现为「卡在第一张不动」。
             // focusRequester 直接挂在 clickable 上即可。
             .let { m ->
+                if (onBoundsChanged != null) {
+                    m.onGloballyPositioned { coords -> onBoundsChanged(coords.boundsInRoot()) }
+                } else m
+            }
+            .let { m ->
                 if (focusRequester != null) m.focusRequester(focusRequester) else m
             }
             .onFocusChanged { st ->
                 if (st.isFocused) onFocus()
             }
-            .clickable(interactionSource = interaction, indication = null, onClick = onClick)
+            .let { m ->
+                if (onLongPress != null) {
+                    m.tvKeyHandler(onClick = onClick, onLongPress = onLongPress)
+                        .combinedClickable(
+                            interactionSource = interaction,
+                            indication = null,
+                            onClick = onClick,
+                            onLongClick = onLongPress
+                        )
+                } else {
+                    m.clickable(interactionSource = interaction, indication = null, onClick = onClick)
+                }
+            }
     ) {
         Column(modifier = Modifier.fillMaxWidth()) {
             Box(

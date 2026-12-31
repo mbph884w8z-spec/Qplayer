@@ -97,7 +97,21 @@ import com.quarkbox.app.ui.library.LibraryTheme
 import com.quarkbox.app.ui.library.PillButton
 import com.quarkbox.app.ui.theme.AdaptiveLayout
 import com.quarkbox.app.ui.theme.ObsidianColors
+import androidx.compose.foundation.ExperimentalFoundationApi
+import androidx.compose.foundation.combinedClickable
+import androidx.compose.material.icons.rounded.CheckCircle
+import androidx.compose.material.icons.rounded.Info
+import androidx.compose.material.icons.rounded.RadioButtonUnchecked
+import androidx.compose.ui.geometry.Rect
+import androidx.compose.ui.layout.boundsInRoot
+import androidx.compose.ui.layout.onGloballyPositioned
+import com.quarkbox.app.ui.components.HideWatchedFilterPill
+import com.quarkbox.app.ui.library.ContextMenuHeader
+import com.quarkbox.app.ui.library.ContextMenuItem
+import com.quarkbox.app.ui.library.ContextMenuOverlay
+import com.quarkbox.app.ui.library.tvKeyHandler
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import java.util.Locale
 
 @Composable
@@ -116,7 +130,8 @@ fun EmbyHomeFeed(
     isBackgroundCovered: Boolean = false,
     restoreFocusTarget: String? = null,
     onRestoreFocusConsumed: () -> Unit = {},
-    sourceResetTick: Int = 0
+    sourceResetTick: Int = 0,
+    onToggleItemPlayed: ((MediaItemUi, Boolean) -> Unit)? = null
 ) {
     val visibleViews = remember(catalogState?.views, hiddenViewIds) {
         catalogState?.views.orEmpty().filterNot { it.id in hiddenViewIds }
@@ -144,6 +159,9 @@ fun EmbyHomeFeed(
 
     val listState = rememberLazyListState()
     val density = LocalDensity.current
+    var contextMenuTarget by remember { mutableStateOf<Pair<MediaItemUi, String>?>(null) }
+    var contextMenuBounds by remember { mutableStateOf<Rect?>(null) }
+    val cardBounds = remember { mutableMapOf<String, Rect>() }
     val screenHeightDp = LocalConfiguration.current.screenHeightDp
     val screenHeightPx = with(density) { screenHeightDp.dp.toPx().coerceAtLeast(1f) }
 
@@ -583,13 +601,57 @@ fun EmbyHomeFeed(
                                         item = item,
                                         width = posterWidth,
                                         focusRequester = reqFor("row:${view.id}:${item.id}"),
-                                        onClick = { onItemClick(item, DetailFocusRestore.forEmbyRow(view.id, item.id)) }
+                                        onClick = { onItemClick(item, DetailFocusRestore.forEmbyRow(view.id, item.id)) },
+                                        onLongPress = if (onToggleItemPlayed != null) {
+                                            {
+                                                contextMenuBounds = cardBounds["${view.id}:${item.id}"]
+                                                contextMenuTarget = item to view.id
+                                            }
+                                        } else null,
+                                        onBoundsChanged = { rect -> cardBounds["${view.id}:${item.id}"] = rect }
                                     )
                                 }
                             }
                         }
                     }
                 }
+            }
+        }
+
+        val menuPair = contextMenuTarget
+        if (menuPair != null && onToggleItemPlayed != null) {
+            val (menuItem, menuViewId) = menuPair
+            val isWatched = menuItem.played
+            LibraryTheme {
+                ContextMenuOverlay(
+                    visible = true,
+                    header = ContextMenuHeader(
+                        title = menuItem.title,
+                        status = if (isWatched) "已看" else "未看"
+                    ),
+                    items = listOf(
+                        ContextMenuItem(
+                            id = "toggle_watched",
+                            label = if (isWatched) "标记为未看" else "标记为已看",
+                            icon = if (isWatched) Icons.Rounded.RadioButtonUnchecked else Icons.Rounded.CheckCircle,
+                            onClick = {
+                                onToggleItemPlayed(menuItem, !isWatched)
+                                contextMenuTarget = null
+                            }
+                        ),
+                        ContextMenuItem(
+                            id = "open_detail",
+                            label = "查看详情",
+                            icon = Icons.Rounded.Info,
+                            onClick = {
+                                contextMenuTarget = null
+                                onItemClick(menuItem, DetailFocusRestore.forEmbyRow(menuViewId, menuItem.id))
+                            }
+                        )
+                    ),
+                    anchorBoundsInRoot = contextMenuBounds,
+                    onDismiss = { contextMenuTarget = null }
+                )
             }
         }
     }
@@ -901,12 +963,15 @@ private fun EmbyResumeCard(
     }
 }
 
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 internal fun EmbyPosterCard(
     item: MediaItemUi,
     width: Dp,
     focusRequester: FocusRequester? = null,
-    onClick: () -> Unit
+    onClick: () -> Unit,
+    onLongPress: (() -> Unit)? = null,
+    onBoundsChanged: ((Rect) -> Unit)? = null
 ) {
     val interaction = remember { MutableInteractionSource() }
     val focused by interaction.collectIsFocusedAsState()
@@ -927,17 +992,19 @@ internal fun EmbyPosterCard(
                 scaleX = scaleAnim
                 scaleY = scaleAnim
             }
-            .let { m -> if (focusRequester != null) m.focusRequester(focusRequester) else m }
-            .onPreviewKeyEvent { ev ->
-                if (ev.type == KeyEventType.KeyDown &&
-                    (ev.key == Key.DirectionCenter || ev.key == Key.Enter || ev.key == Key.NumPadEnter)
-                ) {
-                    onClick()
-                    true
-                } else false
+            .let { m ->
+                if (onBoundsChanged != null) {
+                    m.onGloballyPositioned { coords -> onBoundsChanged(coords.boundsInRoot()) }
+                } else m
             }
-            .focusable(interactionSource = interaction)
-            .clickable(interactionSource = interaction, indication = null) { onClick() }
+            .let { m -> if (focusRequester != null) m.focusRequester(focusRequester) else m }
+            .tvKeyHandler(onClick = onClick, onLongPress = onLongPress)
+            .combinedClickable(
+                interactionSource = interaction,
+                indication = null,
+                onClick = onClick,
+                onLongClick = onLongPress
+            )
     ) {
         Box(
             modifier = Modifier
@@ -1040,18 +1107,49 @@ fun EmbyViewPosterWallScreen(
     onRestoreFocusConsumed: () -> Unit = {},
     isBackgroundCovered: Boolean = false,
     onItemClick: (MediaItemUi, String) -> Unit,
-    onBack: () -> Unit
+    onBack: () -> Unit,
+    hideWatched: Boolean = false,
+    onToggleHideWatched: (Boolean) -> Unit = {},
+    onToggleItemPlayed: ((MediaItemUi, Boolean) -> Unit)? = null
 ) {
-    BackHandler(enabled = !isBackgroundCovered) { onBack() }
-    val bgModel = remember(items) { items.firstOrNull { it.backdropModel != null }?.backdropModel ?: items.firstOrNull()?.posterModel }
+    val visibleItems = remember(items, hideWatched) {
+        if (hideWatched) items.filterNot { it.played } else items
+    }
+    var contextMenuItem by remember { mutableStateOf<MediaItemUi?>(null) }
+    var contextMenuBounds by remember { mutableStateOf<Rect?>(null) }
+    val cardBounds = remember { mutableMapOf<String, Rect>() }
+    val scope = androidx.compose.runtime.rememberCoroutineScope()
+    val filterPillReq = remember { FocusRequester() }
+
+    BackHandler(enabled = !isBackgroundCovered && contextMenuItem == null) { onBack() }
+    val bgModel = remember(visibleItems, items) {
+        val pool = visibleItems.ifEmpty { items }
+        pool.firstOrNull { it.backdropModel != null }?.backdropModel ?: pool.firstOrNull()?.posterModel
+    }
     val itemReqs = remember(view.id) { mutableMapOf<String, FocusRequester>() }
     fun reqFor(id: String): FocusRequester = itemReqs.getOrPut(id) { FocusRequester() }
     val gridState = androidx.compose.foundation.lazy.grid.rememberLazyGridState()
 
+    fun restoreFocusAfterMenu(preferredId: String?) {
+        scope.launch {
+            delay(48)
+            val target = preferredId?.takeIf { id -> visibleItems.any { it.id == id } }
+                ?: visibleItems.firstOrNull()?.id
+            if (target != null) {
+                repeat(6) {
+                    if (runCatching { reqFor(target).requestFocus() }.isSuccess) return@launch
+                    delay(24)
+                }
+            } else {
+                runCatching { filterPillReq.requestFocus() }
+            }
+        }
+    }
+
     LaunchedEffect(restoreFocusTarget, isBackgroundCovered) {
         val targetId = DetailFocusRestore.matchWall(restoreFocusTarget) ?: return@LaunchedEffect
         if (isBackgroundCovered) return@LaunchedEffect
-        val idx = items.indexOfFirst { it.id == targetId }
+        val idx = visibleItems.indexOfFirst { it.id == targetId }
         if (idx >= 0) {
             if (gridState.layoutInfo.visibleItemsInfo.none { it.index == idx }) {
                 runCatching { gridState.scrollToItem(idx) }
@@ -1086,38 +1184,122 @@ fun EmbyViewPosterWallScreen(
             ) {
                 Row(
                     verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(16.dp)
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    modifier = Modifier.fillMaxWidth()
                 ) {
-                    PillButton(text = "返回", onClick = onBack, primary = false)
-                    Text(
-                        text = "$serverName · ${view.name}",
-                        style = metrics.sectionTitleStyle,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis
-                    )
-                    Text(
-                        text = "${items.size} 部",
-                        style = metrics.auxStyle.copy(color = LibraryColors.TextSecondary)
-                    )
-                }
-                Spacer(Modifier.height(24.dp))
-                LazyVerticalGrid(
-                    state = gridState,
-                    columns = GridCells.Fixed(LibraryDesignBase.PosterWallGridCols),
-                    horizontalArrangement = Arrangement.spacedBy(metrics.cardGap),
-                    verticalArrangement = Arrangement.spacedBy(metrics.rowGap),
-                    contentPadding = PaddingValues(vertical = metrics.rowContentPaddingV),
-                    modifier = Modifier.fillMaxSize()
-                ) {
-                    itemsIndexed(items, key = { _, it -> it.id }) { _, item ->
-                        EmbyPosterCard(
-                            item = item,
-                            width = metrics.posterWallCardWidth,
-                            focusRequester = reqFor(item.id),
-                            onClick = { onItemClick(item, DetailFocusRestore.forWall(item.id)) }
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(16.dp)
+                    ) {
+                        PillButton(text = "返回", onClick = onBack, primary = false)
+                        Text(
+                            text = "$serverName · ${view.name}",
+                            style = metrics.sectionTitleStyle,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                        val countLabel = if (hideWatched && visibleItems.size != items.size) {
+                            "${visibleItems.size} 部未看 · 共 ${items.size} 部"
+                        } else {
+                            "${visibleItems.size} 部"
+                        }
+                        Text(
+                            text = countLabel,
+                            style = metrics.auxStyle.copy(color = LibraryColors.TextSecondary)
+                        )
+                    }
+                    if (items.isNotEmpty()) {
+                        HideWatchedFilterPill(
+                            hideWatched = hideWatched,
+                            onClick = { onToggleHideWatched(!hideWatched) },
+                            focusRequester = filterPillReq
                         )
                     }
                 }
+                Spacer(Modifier.height(24.dp))
+                if (visibleItems.isEmpty() && hideWatched && items.isNotEmpty()) {
+                    Column(
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        verticalArrangement = Arrangement.Center,
+                        modifier = Modifier.fillMaxSize()
+                    ) {
+                        Text(
+                            text = "本分区影片已全部看完",
+                            style = metrics.sectionTitleStyle.copy(color = LibraryColors.TextSecondary)
+                        )
+                        Spacer(Modifier.height(12.dp))
+                        PillButton(
+                            text = "显示全部",
+                            onClick = { onToggleHideWatched(false) },
+                            primary = true
+                        )
+                    }
+                } else {
+                    LazyVerticalGrid(
+                        state = gridState,
+                        columns = GridCells.Fixed(LibraryDesignBase.PosterWallGridCols),
+                        horizontalArrangement = Arrangement.spacedBy(metrics.cardGap),
+                        verticalArrangement = Arrangement.spacedBy(metrics.rowGap),
+                        contentPadding = PaddingValues(vertical = metrics.rowContentPaddingV),
+                        modifier = Modifier.fillMaxSize()
+                    ) {
+                        itemsIndexed(visibleItems, key = { _, it -> it.id }) { _, item ->
+                            EmbyPosterCard(
+                                item = item,
+                                width = metrics.posterWallCardWidth,
+                                focusRequester = reqFor(item.id),
+                                onClick = { onItemClick(item, DetailFocusRestore.forWall(item.id)) },
+                                onLongPress = if (onToggleItemPlayed != null) {
+                                    {
+                                        contextMenuBounds = cardBounds[item.id]
+                                        contextMenuItem = item
+                                    }
+                                } else null,
+                                onBoundsChanged = { rect -> cardBounds[item.id] = rect }
+                            )
+                        }
+                    }
+                }
+            }
+
+            val menuItem = contextMenuItem
+            if (menuItem != null && onToggleItemPlayed != null) {
+                val isWatched = menuItem.played
+                ContextMenuOverlay(
+                    visible = true,
+                    header = ContextMenuHeader(
+                        title = menuItem.title,
+                        status = if (isWatched) "已看" else "未看"
+                    ),
+                    items = listOf(
+                        ContextMenuItem(
+                            id = "toggle_watched",
+                            label = if (isWatched) "标记为未看" else "标记为已看",
+                            icon = if (isWatched) Icons.Rounded.RadioButtonUnchecked else Icons.Rounded.CheckCircle,
+                            onClick = {
+                                val targetId = menuItem.id
+                                onToggleItemPlayed(menuItem, !isWatched)
+                                contextMenuItem = null
+                                restoreFocusAfterMenu(targetId)
+                            }
+                        ),
+                        ContextMenuItem(
+                            id = "open_detail",
+                            label = "查看详情",
+                            icon = Icons.Rounded.Info,
+                            onClick = {
+                                contextMenuItem = null
+                                onItemClick(menuItem, DetailFocusRestore.forWall(menuItem.id))
+                            }
+                        )
+                    ),
+                    anchorBoundsInRoot = contextMenuBounds,
+                    onDismiss = {
+                        val prevId = menuItem.id
+                        contextMenuItem = null
+                        restoreFocusAfterMenu(prevId)
+                    }
+                )
             }
         }
     }

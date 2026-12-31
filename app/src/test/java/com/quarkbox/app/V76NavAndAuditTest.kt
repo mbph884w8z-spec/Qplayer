@@ -166,30 +166,39 @@ class V76NavAndAuditTest {
         assertFalse(embyMultiSeason.showLeftEdit)
         assertEquals(DetailRightSlotKind.SEASON, embyMultiSeason.rightSlot)
 
-        // Emby 单季剧：整行不显示
+        // Emby 单季剧：无左槽「海报」，保留纯图标「已看」键，右槽空
         val embySingleSeason = DetailSecondaryRowPolicy.resolve(
             isEmbySource = true,
             isTv = true,
             seasonCount = 1,
             fileCount = 8
         )
-        assertFalse(embySingleSeason.showRow)
+        assertTrue(embySingleSeason.showRow)
+        assertFalse(embySingleSeason.showLeftEdit)
+        assertTrue(embySingleSeason.showWatchedToggle)
+        assertEquals(DetailRightSlotKind.NONE, embySingleSeason.rightSlot)
 
-        // Emby 电影（无论单/多文件）：次级行整行不显示
+        // Emby 电影（无论单/多文件）：无左槽「海报」，保留纯图标「已看」键，右槽空
         val embyMovieSingle = DetailSecondaryRowPolicy.resolve(
             isEmbySource = true,
             isTv = false,
             seasonCount = 1,
             fileCount = 1
         )
-        assertFalse(embyMovieSingle.showRow)
+        assertTrue(embyMovieSingle.showRow)
+        assertFalse(embyMovieSingle.showLeftEdit)
+        assertTrue(embyMovieSingle.showWatchedToggle)
+        assertEquals(DetailRightSlotKind.NONE, embyMovieSingle.rightSlot)
         val embyMovieMulti = DetailSecondaryRowPolicy.resolve(
             isEmbySource = true,
             isTv = false,
             seasonCount = 1,
             fileCount = 2
         )
-        assertFalse(embyMovieMulti.showRow)
+        assertTrue(embyMovieMulti.showRow)
+        assertFalse(embyMovieMulti.showLeftEdit)
+        assertTrue(embyMovieMulti.showWatchedToggle)
+        assertEquals(DetailRightSlotKind.NONE, embyMovieMulti.rightSlot)
     }
 
     @Test

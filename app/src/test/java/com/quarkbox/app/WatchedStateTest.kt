@@ -11,10 +11,14 @@ import com.quarkbox.app.data.MediaItem
 import com.quarkbox.app.data.MediaMeta
 import com.quarkbox.app.data.PlaybackAutoWatchedTracker
 import com.quarkbox.app.data.PlaybackWatchedPolicy
+import com.quarkbox.app.data.PlayerPrefs
 import com.quarkbox.app.data.StringKeyValueStore
 import com.quarkbox.app.data.WatchProgress
 import com.quarkbox.app.data.WatchedKeyResolver
 import com.quarkbox.app.data.WatchedStateSnapshot
+import com.quarkbox.app.ui.screens.DetailRightSlotKind
+import com.quarkbox.app.ui.screens.DetailSecondaryRowPolicy
+import org.json.JSONObject
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
@@ -274,5 +278,66 @@ class WatchedStateTest {
         } finally {
             tmpDir.deleteRecursively()
         }
+    }
+
+    @Test
+    fun playerPrefs_hideWatchedPersistsAndMigratesDefaultFalse() {
+        val legacy = PlayerPrefs.fromJson(JSONObject().put("defaultSpeed", 1.25))
+        assertFalse("Missing hideWatched field must default to false", legacy.hideWatched)
+
+        val enabled = legacy.copy(hideWatched = true)
+        val roundTripped = PlayerPrefs.fromJson(enabled.toJson())
+        assertTrue(roundTripped.hideWatched)
+    }
+
+    @Test
+    fun detailSecondaryRowPolicy_alwaysExposesWatchedToggleAlongsidePosterAndSeasonSlots() {
+        val localMovieSingle = DetailSecondaryRowPolicy.resolve(isEmbySource = false, isTv = false, seasonCount = 1, fileCount = 1)
+        assertTrue(localMovieSingle.showRow)
+        assertTrue(localMovieSingle.showLeftEdit)
+        assertTrue(localMovieSingle.showWatchedToggle)
+        assertEquals(DetailRightSlotKind.NONE, localMovieSingle.rightSlot)
+
+        val localMovieMulti = DetailSecondaryRowPolicy.resolve(isEmbySource = false, isTv = false, seasonCount = 1, fileCount = 2)
+        assertTrue(localMovieMulti.showLeftEdit)
+        assertTrue(localMovieMulti.showWatchedToggle)
+        assertEquals(DetailRightSlotKind.VERSION, localMovieMulti.rightSlot)
+
+        val localTvMulti = DetailSecondaryRowPolicy.resolve(isEmbySource = false, isTv = true, seasonCount = 3, fileCount = 24)
+        assertTrue(localTvMulti.showLeftEdit)
+        assertTrue(localTvMulti.showWatchedToggle)
+        assertEquals(DetailRightSlotKind.SEASON, localTvMulti.rightSlot)
+
+        val embyMovie = DetailSecondaryRowPolicy.resolve(isEmbySource = true, isTv = false, seasonCount = 1, fileCount = 1)
+        assertTrue(embyMovie.showRow)
+        assertFalse(embyMovie.showLeftEdit)
+        assertTrue(embyMovie.showWatchedToggle)
+        assertEquals(DetailRightSlotKind.NONE, embyMovie.rightSlot)
+
+        val embyTvMulti = DetailSecondaryRowPolicy.resolve(isEmbySource = true, isTv = true, seasonCount = 2, fileCount = 16)
+        assertTrue(embyTvMulti.showRow)
+        assertFalse(embyTvMulti.showLeftEdit)
+        assertTrue(embyTvMulti.showWatchedToggle)
+        assertEquals(DetailRightSlotKind.SEASON, embyTvMulti.rightSlot)
+    }
+
+    @Test
+    fun hideWatchedFilter_andManualUnmarkNeverRestoresOldProgress() {
+        val m1 = movieItem(id = "m1", tmdbId = 1001)
+        val m2 = movieItem(id = "m2", tmdbId = 1002)
+        val m3 = movieItem(id = "m3", tmdbId = 1003)
+        val all = listOf(m1, m2, m3)
+
+        val snapWatched = WatchedStateSnapshot().withItemMarked(m1, watched = true)
+        val hiddenList = all.filterNot { snapWatched.isItemWatched(it) }
+        assertEquals(listOf("m2", "m3"), hiddenList.map { it.id })
+
+        // Manually unmarking m1 reveals it again and has no resume progress restored
+        val snapUnmarked = snapWatched.withItemMarked(m1, watched = false)
+        assertFalse(snapUnmarked.isItemWatched(m1))
+        val afterUnmark = all.filterNot { snapUnmarked.isItemWatched(it) }
+        assertEquals(listOf("m1", "m2", "m3"), afterUnmark.map { it.id })
+        val res = DetailPlayResolver.resolve(m1, 1, null, null, snapUnmarked)
+        assertEquals(DetailPlayMode.PLAY, res.mode)
     }
 }

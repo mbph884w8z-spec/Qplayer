@@ -317,6 +317,10 @@ fun SettingsScreen(
                             )
                             SettingsCategory.LIBRARY -> SettingsLibraryCategory(
                                 config = config,
+                                hideWatched = prefs.hideWatched,
+                                onUpdateHideWatched = { enabled ->
+                                    onUpdatePrefs { it.copy(hideWatched = enabled) }
+                                },
                                 libraryCount = libraryCount,
                                 quarkLoggedIn = quarkLoggedIn,
                                 net115LoggedIn = net115LoggedIn,
@@ -914,6 +918,8 @@ private fun SettingsSubtitleCategory(
 @Composable
 private fun SettingsLibraryCategory(
     config: AppConfig,
+    hideWatched: Boolean,
+    onUpdateHideWatched: (Boolean) -> Unit,
     libraryCount: Int,
     quarkLoggedIn: Boolean,
     net115LoggedIn: Boolean,
@@ -1016,6 +1022,13 @@ private fun SettingsLibraryCategory(
             subtitle = "豆瓣 / TMDB / iTunes / Bangumi / TVmaze 五源协同（后三者免 Key），含简介与高清竖版封面",
             checked = config.autoMatch,
             onCheckedChange = onUpdateAutoMatch
+        )
+        SettingsHairlineDivider()
+        SettingsGlassToggleRow(
+            title = "分类海报墙隐藏已看影片",
+            subtitle = "开启后，电影 / 剧集 / 动漫及 Emby 分区海报墙仅显示未看作品（搜索仍可找到已看影片）",
+            checked = hideWatched,
+            onCheckedChange = onUpdateHideWatched
         )
         SettingsHairlineDivider()
         Column(

@@ -1242,3 +1242,170 @@ fun V76PlayButtonAndSecondaryRowShowcase(mode: String) {
         }
     }
 }
+
+/**
+ * 仅 BuildConfig.DEBUG 使用的「已看状态」海报墙验收页：
+ * - 6 部示例影片，其中 2 部已看（右上角半透明深底白勾徽标）、4 部未看；
+ * - 支持实时遥控器长按 OK / 菜单键呼出「标记为已看/未看」菜单，及「隐藏已看」开关前后对比。
+ */
+@Composable
+fun WatchedPosterWallShowcase(initialHideWatched: Boolean) {
+    val context = LocalContext.current
+    val app = QuarkBoxApp.instance
+    val backdropPath = remember(context) { ensureColorfulBackdropPng(context) }
+
+    val sampleMovies = remember(context, backdropPath) {
+        val palettes = listOf(
+            Triple(0xFF1D3557.toInt(), 0xFFE63946.toInt(), "沙丘 2"),
+            Triple(0xFF0B132B.toInt(), 0xFF3A86FF.toInt(), "星际穿越"),
+            Triple(0xFF2B2D42.toInt(), 0xFFFFB703.toInt(), "银翼杀手 2049"),
+            Triple(0xFF1B4332.toInt(), 0xFF52B788.toInt(), "奥本海默"),
+            Triple(0xFF3C096C.toInt(), 0xFFFF6D00.toInt(), "盗梦空间"),
+            Triple(0xFF242423.toInt(), 0xFFF5CB5C.toInt(), "布达佩斯大饭店")
+        )
+        palettes.mapIndexed { idx, (c1, c2, title) ->
+            val file = File(context.cacheDir, "watched_showcase_poster_$idx.png")
+            if (!file.exists() || file.length() < 1500) {
+                val bmp = Bitmap.createBitmap(400, 600, Bitmap.Config.ARGB_8888)
+                val canvas = Canvas(bmp)
+                val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                    shader = LinearGradient(
+                        0f, 0f, 400f, 600f,
+                        intArrayOf(c1, c2, 0xFF10131A.toInt()),
+                        floatArrayOf(0f, 0.55f, 1f),
+                        Shader.TileMode.CLAMP
+                    )
+                }
+                canvas.drawRect(0f, 0f, 400f, 600f, paint)
+                val circlePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                    color = android.graphics.Color.argb(72, 255, 255, 255)
+                }
+                canvas.drawCircle(200f, 230f, 110f, circlePaint)
+                FileOutputStream(file).use { bmp.compress(Bitmap.CompressFormat.PNG, 92, it) }
+                bmp.recycle()
+            }
+            MediaItem(
+                id = "watched_demo_$idx",
+                key = "movie:watched_demo_$idx",
+                kind = "movie",
+                category = "movie",
+                title = title,
+                year = 2024 - idx,
+                addedAt = 1_700_000_000_000L - idx * 1000L,
+                coverLocal = file.absolutePath,
+                defaultFid = "demo_fid_$idx",
+                files = listOf(MediaFile(fid = "demo_fid_$idx", name = "$title.mkv", provider = "quark")),
+                meta = MediaMeta(
+                    tmdbId = 60000 + idx,
+                    rating = 8.9 - idx * 0.2,
+                    genres = listOf(if (idx % 2 == 0) "科幻" else "剧情"),
+                    coverLocal = file.absolutePath,
+                    backdropLocal = backdropPath
+                )
+            )
+        }
+    }
+
+    var watchedState by remember(sampleMovies) {
+        mutableStateOf(
+            com.quarkbox.app.data.WatchedStateSnapshot()
+                .withItemMarked(sampleMovies[0], watched = true)
+                .withItemMarked(sampleMovies[2], watched = true)
+        )
+    }
+    var hideWatched by remember(initialHideWatched) { mutableStateOf(initialHideWatched) }
+
+    QuarkBoxTheme {
+        com.quarkbox.app.ui.library.CategoryPosterWallScreen(
+            categoryKey = "movie",
+            library = sampleMovies,
+            progressMap = emptyMap(),
+            store = app.store,
+            onOpenDetail = {},
+            onBack = {},
+            watchedState = watchedState,
+            hideWatched = hideWatched,
+            onToggleHideWatched = { hideWatched = it },
+            onToggleItemWatched = { target, marked ->
+                watchedState = watchedState.withItemMarked(target, marked)
+            }
+        )
+    }
+}
+
+/**
+ * 仅 BuildConfig.DEBUG 使用的「已看状态」详情页重新播放验收页：
+ * - 展示主播放键文案「重新播放」；
+ * - 展示次级行：半宽「海报」+ 纯图标「已看」按钮（已激活态）+ 「第 1 季 ✓」选季键；
+ * - 展示已看剧集卡打勾。
+ */
+@Composable
+fun WatchedDetailReplayShowcase() {
+    val context = LocalContext.current
+    val app = QuarkBoxApp.instance
+    val backdropPath = remember(context) { ensureColorfulBackdropPng(context) }
+    val sampleCast = remember { buildSampleCast() }
+
+    val sampleTv = remember(backdropPath) {
+        MediaItem(
+            id = "watched_detail_tv",
+            key = "tv:watched_detail_tv",
+            title = "风骚律师",
+            kind = "tv",
+            category = "tv",
+            year = 2015,
+            provider = "quark",
+            sourceRootName = "夸克影视 / 美剧",
+            defaultFid = "wd_s1e1",
+            files = listOf(
+                MediaFile(fid = "wd_s1e1", name = "Better.Call.Saul.S01E01.mkv", ext = "mkv", size = 4_800_000_000L, season = 1, episode = 1, quality = MediaQuality(resolution = "4K", hdr = true, codec = "HEVC", label = "4K HDR")),
+                MediaFile(fid = "wd_s1e2", name = "Better.Call.Saul.S01E02.mkv", ext = "mkv", size = 4_900_000_000L, season = 1, episode = 2, quality = MediaQuality(resolution = "4K", hdr = true, codec = "HEVC", label = "4K HDR")),
+                MediaFile(fid = "wd_s1e3", name = "Better.Call.Saul.S01E03.mkv", ext = "mkv", size = 4_750_000_000L, season = 1, episode = 3, quality = MediaQuality(resolution = "4K", hdr = true, codec = "HEVC", label = "4K HDR")),
+                MediaFile(fid = "wd_s2e1", name = "Better.Call.Saul.S02E01.mkv", ext = "mkv", size = 5_100_000_000L, season = 2, episode = 1, quality = MediaQuality(resolution = "4K", hdr = true, codec = "HEVC", label = "4K HDR"))
+            ),
+            meta = MediaMeta(
+                isTv = true,
+                tmdbId = 60059,
+                rating = 9.4,
+                intro = "讲述小律师吉米·麦吉尔如何在道德与生存的夹缝中一步步蜕变为索尔·古德曼的故事。",
+                genres = listOf("剧情", "犯罪"),
+                durations = listOf("48 分钟"),
+                imdbRating = "9.0",
+                rottenTomatoes = "98%",
+                metacritic = "86",
+                backdropLocal = backdropPath
+            )
+        )
+    }
+
+    var watchedState by remember(sampleTv) {
+        mutableStateOf(
+            com.quarkbox.app.data.WatchedStateSnapshot()
+                .withSeasonMarked(sampleTv, season = 1, watched = true)
+                .withSeasonMarked(sampleTv, season = 2, watched = true)
+        )
+    }
+
+    QuarkBoxTheme {
+        BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
+            val adaptive = computeAdaptiveLayout(maxWidth, maxHeight)
+            MediaDetailScreen(
+                item = sampleTv,
+                progress = null,
+                store = app.store,
+                metadataService = app.metadataService,
+                adaptive = adaptive,
+                onBack = {},
+                onPlay = { _, _ -> },
+                onItemUpdated = {},
+                onOpenItem = {},
+                preloadedCast = sampleCast,
+                initialHeroFocusTarget = "play",
+                watchedState = watchedState,
+                onToggleItemWatched = { item, w -> watchedState = watchedState.withItemMarked(item, w) },
+                onToggleSeasonWatched = { item, s, w -> watchedState = watchedState.withSeasonMarked(item, s, w) },
+                onToggleEpisodeWatched = { item, f, w -> watchedState = watchedState.withEpisodeMarked(item, f, w) }
+            )
+        }
+    }
+}

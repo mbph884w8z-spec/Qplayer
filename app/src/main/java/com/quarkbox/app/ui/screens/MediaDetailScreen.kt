@@ -3,9 +3,11 @@ package com.quarkbox.app.ui.screens
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.focusGroup
 import androidx.compose.foundation.focusable
 import androidx.compose.foundation.gestures.detectTapGestures
@@ -72,11 +74,15 @@ import androidx.compose.ui.window.PopupPositionProvider
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.AutoAwesome
 import androidx.compose.material.icons.rounded.Check
+import androidx.compose.material.icons.rounded.CheckCircle
+import androidx.compose.material.icons.rounded.CheckCircleOutline
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.ExpandMore
+import androidx.compose.material.icons.rounded.Image
 import androidx.compose.material.icons.rounded.MoreHoriz
 import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.Person
+import androidx.compose.material.icons.rounded.RadioButtonUnchecked
 import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material.icons.rounded.Star
 import androidx.compose.material3.Button
@@ -117,7 +123,9 @@ import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.layout.boundsInRoot
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ColorFilter
@@ -178,7 +186,12 @@ import com.quarkbox.app.ui.components.RottenTomatoMark
 import com.quarkbox.app.ui.components.TmdbMark
 import com.quarkbox.app.ui.components.MetaPill
 import com.quarkbox.app.ui.components.PosterArtwork
+import com.quarkbox.app.ui.library.ContextMenuHeader
+import com.quarkbox.app.ui.library.ContextMenuItem
+import com.quarkbox.app.ui.library.ContextMenuOverlay
 import com.quarkbox.app.ui.library.DownscaleBlurDesatTransformation
+import com.quarkbox.app.ui.library.LibraryTheme
+import com.quarkbox.app.ui.library.tvKeyHandler
 import com.quarkbox.app.ui.theme.AdaptiveLayout
 import com.quarkbox.app.ui.theme.ObsidianColors
 import com.quarkbox.app.ui.tv.tvFocusHighlight
@@ -256,17 +269,16 @@ internal enum class DetailRightSlotKind {
 /** 详情页次级行双半宽（halfWidth + 8dp 间距）槽位决策结果。 */
 internal data class DetailSecondaryRowLayout(
     val showLeftEdit: Boolean,
+    val showWatchedToggle: Boolean,
     val rightSlot: DetailRightSlotKind
 ) {
-    val showRow: Boolean get() = showLeftEdit || rightSlot != DetailRightSlotKind.NONE
+    val showRow: Boolean get() = showLeftEdit || showWatchedToggle || rightSlot != DetailRightSlotKind.NONE
 }
 
 /**
- * 详情页次级行规则（双半宽 halfWidth + 8dp 间距，与播放键左右边对齐）：
- * - 左槽：编辑 / 识别（仅自建库；Emby 不显示左槽）
- * - 右槽：多季电视剧显示选季；自建库电影多资源显示选源（版本切换）；电影单资源右槽不显示
- * - Emby 多季：左槽空占位、右槽选季半宽右对齐
- * - Emby 电影：次级行整行不显示
+ * 详情页次级行规则（总宽与播放键对齐，左半区拆为「海报」+ 纯图标「已看」按钮，右半区选季/选源）：
+ * - 左半区：自建库显示「海报」+ 纯图标「已看」；Emby 无「海报」键，保留纯图标「已看」键
+ * - 右半区：多季电视剧显示选季；自建库电影多资源显示选源（版本切换）；单资源电影右半区空
  */
 internal object DetailSecondaryRowPolicy {
     fun resolve(
@@ -283,6 +295,7 @@ internal object DetailSecondaryRowPolicy {
         }
         return DetailSecondaryRowLayout(
             showLeftEdit = showLeftEdit,
+            showWatchedToggle = true,
             rightSlot = rightSlot
         )
     }
@@ -326,11 +339,18 @@ fun MediaDetailScreen(
     initialSeasonMenuOpen: Boolean = false,
     initialScrollToMediaInfo: Boolean = false,
     initialHeroFocusTarget: String = "play",
-    watchedState: WatchedStateSnapshot = WatchedStateSnapshot()
+    watchedState: WatchedStateSnapshot = WatchedStateSnapshot(),
+    onToggleItemWatched: (MediaItem, Boolean) -> Unit = { _, _ -> },
+    onToggleSeasonWatched: (MediaItem, Int, Boolean) -> Unit = { _, _, _ -> },
+    onToggleEpisodeWatched: (MediaItem, MediaFile, Boolean) -> Unit = { _, _, _ -> }
 ) {
     val isEmbySource = parseEmbyRecordId(item.provider) != null
     var showRematchDialog by remember { mutableStateOf(false) }
+    var epContextMenuTarget by remember { mutableStateOf<MediaFile?>(null) }
+    var epContextMenuBounds by remember { mutableStateOf<Rect?>(null) }
+    val epCardBounds = remember { mutableMapOf<String, Rect>() }
     val editTriggerFocus = remember { FocusRequester() }
+    val watchedTriggerFocus = remember { FocusRequester() }
     val rightSlotFocus = remember { FocusRequester() }
     var restoreEditFocusTick by remember { mutableIntStateOf(0) }
     LaunchedEffect(restoreEditFocusTick) {
@@ -649,6 +669,11 @@ fun MediaDetailScreen(
             ) {
                 // ===== 首屏：全屏海报 + 底部左右两列信息区（H16）=====
                 item(key = "hero") {
+                    val primaryWatched = if (item.isTv) {
+                        selectedSeason in watchedSeasons
+                    } else {
+                        watchedState.isItemWatched(item)
+                    }
                     DetailHero(
                         item = item,
                         primaryFile = primaryFile,
@@ -657,12 +682,21 @@ fun MediaDetailScreen(
                         seasons = seasons,
                         selectedSeason = selectedSeason,
                         watchedSeasons = watchedSeasons,
+                        isPrimaryWatched = primaryWatched,
+                        onTogglePrimaryWatched = {
+                            if (item.isTv) {
+                                onToggleSeasonWatched(item, selectedSeason, !primaryWatched)
+                            } else {
+                                onToggleItemWatched(item, !primaryWatched)
+                            }
+                        },
                         onSeasonSelected = { selectedSeason = it },
                         onSelectMovieFile = { selectedFid = it },
                         onEdit = { if (!isEmbySource) showRematchDialog = true },
                         isEmbySource = isEmbySource,
                         playFocus = playFocus,
                         editFocus = editTriggerFocus,
+                        watchedFocus = watchedTriggerFocus,
                         rightSlotFocus = rightSlotFocus,
                         onPlay = { primaryFile?.let { onPlay(item, it) } },
                         initialSeasonMenuOpen = initialSeasonMenuOpen,
@@ -693,6 +727,11 @@ fun MediaDetailScreen(
                             progress = progress,
                             watchedState = watchedState,
                             onPlayFile = { onPlay(item, it) },
+                            onLongPressFile = { file ->
+                                epContextMenuBounds = epCardBounds[file.fid]
+                                epContextMenuTarget = file
+                            },
+                            onFileBoundsChanged = { fid, rect -> epCardBounds[fid] = rect },
                             onFocused = if (isEmbySource) {
                                 { detailFocusZone = DetailFocusZone.EPISODES }
                             } else {
@@ -772,6 +811,44 @@ fun MediaDetailScreen(
         }
         // H14/H15：菜单浮层（主窗口最上层，深色实心面板）
         detailOverlayHost.content?.invoke(this)
+
+        // 剧集卡长按单集已看/未看上下文菜单
+        val menuEp = epContextMenuTarget
+        if (menuEp != null) {
+            val epWatched = watchedState.isEpisodeWatched(item, menuEp)
+            val epLabel = menuEp.displayEpisodeLabel(0)
+            LibraryTheme {
+                ContextMenuOverlay(
+                    visible = true,
+                    header = ContextMenuHeader(
+                        title = "${item.title} · $epLabel",
+                        status = if (epWatched) "已看" else "未看"
+                    ),
+                    items = listOf(
+                        ContextMenuItem(
+                            id = "toggle_ep_watched",
+                            label = if (epWatched) "标记本集未看" else "标记本集已看",
+                            icon = if (epWatched) Icons.Rounded.RadioButtonUnchecked else Icons.Rounded.CheckCircle,
+                            onClick = {
+                                onToggleEpisodeWatched(item, menuEp, !epWatched)
+                                epContextMenuTarget = null
+                            }
+                        ),
+                        ContextMenuItem(
+                            id = "play_ep",
+                            label = "播放 $epLabel",
+                            icon = Icons.Rounded.PlayArrow,
+                            onClick = {
+                                epContextMenuTarget = null
+                                onPlay(item, menuEp)
+                            }
+                        )
+                    ),
+                    anchorBoundsInRoot = epContextMenuBounds,
+                    onDismiss = { epContextMenuTarget = null }
+                )
+            }
+        }
     }
     } // CompositionLocalProvider(LocalDetailOverlay)
 
@@ -1146,12 +1223,15 @@ private fun DetailHero(
     seasons: List<Int>,
     selectedSeason: Int,
     watchedSeasons: Set<Int> = emptySet(),
+    isPrimaryWatched: Boolean = false,
+    onTogglePrimaryWatched: () -> Unit = {},
     onSeasonSelected: (Int) -> Unit,
     onSelectMovieFile: (String) -> Unit,
     onEdit: () -> Unit,
     isEmbySource: Boolean = false,
     playFocus: FocusRequester,
     editFocus: FocusRequester? = null,
+    watchedFocus: FocusRequester? = null,
     rightSlotFocus: FocusRequester? = null,
     onPlay: () -> Unit,
     initialSeasonMenuOpen: Boolean = false,
@@ -1180,8 +1260,10 @@ private fun DetailHero(
         )
     }
     val fallbackEditFocus = remember { FocusRequester() }
+    val fallbackWatchedFocus = remember { FocusRequester() }
     val fallbackRightFocus = remember { FocusRequester() }
     val effectiveEditFocus = editFocus ?: fallbackEditFocus
+    val effectiveWatchedFocus = watchedFocus ?: fallbackWatchedFocus
     val effectiveRightFocus = rightSlotFocus ?: fallbackRightFocus
     var secondaryMenuOpen by remember(item.id, initialSeasonMenuOpen) { mutableStateOf(initialSeasonMenuOpen) }
 
@@ -1212,10 +1294,14 @@ private fun DetailHero(
                         focusRequester = playFocus,
                         suppressFocusHighlight = secondaryMenuOpen,
                         onFocused = onHeroControlFocused,
-                        // 次级行存在时，按「下键」确定性落到次级行（有左槽落左槽编辑，否则落右槽选季），不穿透剧集行
+                        // 次级行存在时，按「下键」确定性落到次级行（自建库落「海报」，Emby 落纯图标「已看」），不穿透剧集行
                         onDown = if (secondaryLayout.showRow) {
                             {
-                                val target = if (secondaryLayout.showLeftEdit) effectiveEditFocus else effectiveRightFocus
+                                val target = when {
+                                    secondaryLayout.showLeftEdit -> effectiveEditFocus
+                                    secondaryLayout.showWatchedToggle -> effectiveWatchedFocus
+                                    else -> effectiveRightFocus
+                                }
                                 runCatching { target.requestFocus() }.isSuccess
                             }
                         } else {
@@ -1224,14 +1310,12 @@ private fun DetailHero(
                     )
                 }
 
-                // 次级行最终规则：双半宽 halfWidth + 8dp 间距，与播放键左右边对齐
-                // - 左槽：编辑 / 识别（仅自建库；Emby 不显示左槽，多季时占位让右槽选季右对齐）
-                // - 右槽：多季电视剧显示选季；自建库电影多资源显示选源；电影单资源右槽不显示
-                // - Emby 电影：次级行整行不显示
+                // 次级行规则：总宽与播放键对齐，左半区拆为「海报」+ 纯图标「已看」按钮（等高、同排、纯白焦点语言一致），右半区选季/选源
                 if (secondaryLayout.showRow) {
                     Spacer(Modifier.height(8.dp))
                     val btnGap = 8.dp
                     val halfWidth = (playWidth - btnGap) / 2
+                    val quarterWidth = (halfWidth - btnGap) / 2
                     Row(
                         modifier = Modifier.width(playWidth),
                         verticalAlignment = Alignment.CenterVertically,
@@ -1239,18 +1323,38 @@ private fun DetailHero(
                     ) {
                         if (secondaryLayout.showLeftEdit) {
                             GlassPillButton(
-                                icon = Icons.Rounded.AutoAwesome,
-                                label = "编辑 / 识别",
+                                icon = Icons.Rounded.Image,
+                                label = "海报",
                                 onClick = onEdit,
                                 modifier = Modifier
-                                    .width(halfWidth)
+                                    .width(quarterWidth)
                                     .focusRequester(effectiveEditFocus),
+                                suppressFocusHighlight = secondaryMenuOpen,
+                                onFocused = onHeroControlFocused,
+                                compact = true
+                            )
+                        }
+
+                        if (secondaryLayout.showWatchedToggle) {
+                            WatchedIconPillButton(
+                                isWatched = isPrimaryWatched,
+                                contentDesc = if (item.isTv) {
+                                    if (isPrimaryWatched) "取消第 $selectedSeason 季已看" else "标记第 $selectedSeason 季已看"
+                                } else {
+                                    if (isPrimaryWatched) "标记为未看" else "标记为已看"
+                                },
+                                onClick = onTogglePrimaryWatched,
+                                modifier = Modifier
+                                    .width(quarterWidth)
+                                    .focusRequester(effectiveWatchedFocus),
                                 suppressFocusHighlight = secondaryMenuOpen,
                                 onFocused = onHeroControlFocused
                             )
-                        } else if (secondaryLayout.rightSlot != DetailRightSlotKind.NONE) {
-                            // Emby 多季：左槽空占位，右槽选季半宽严格右对齐
-                            Spacer(Modifier.width(halfWidth))
+                        }
+
+                        if (!secondaryLayout.showLeftEdit && secondaryLayout.rightSlot != DetailRightSlotKind.NONE) {
+                            // Emby 多季：左半区无「海报」键，用同宽占位让右半区「选季」严格与播放键右缘对齐
+                            Spacer(Modifier.width(quarterWidth))
                         }
 
                         when (secondaryLayout.rightSlot) {
@@ -1450,7 +1554,8 @@ private fun GlassPillButton(
     onClick: () -> Unit,
     modifier: Modifier = Modifier,
     suppressFocusHighlight: Boolean = false,
-    onFocused: () -> Unit = {}
+    onFocused: () -> Unit = {},
+    compact: Boolean = false
 ) {
     val interaction = remember { MutableInteractionSource() }
     val focused by interaction.collectIsFocusedAsState()
@@ -1499,21 +1604,102 @@ private fun GlassPillButton(
             .onFocusChanged { if (it.isFocused) onFocused() }
             .clickable(interactionSource = interaction, indication = null, onClick = onClick)
             .height(36.dp)
-            .padding(horizontal = 8.dp)
+            .padding(horizontal = if (compact) 4.dp else 8.dp)
     ) {
         Icon(
             icon,
             contentDescription = null,
             tint = contentColor,
-            modifier = Modifier.size(16.dp)
+            modifier = Modifier.size(if (compact) 14.dp else 16.dp)
         )
-        Spacer(Modifier.width(5.dp))
+        Spacer(Modifier.width(if (compact) 3.dp else 5.dp))
         Text(
             label,
             color = contentColor,
             fontWeight = FontWeight.SemiBold,
-            fontSize = 13.sp,
+            fontSize = if (compact) 12.sp else 13.sp,
             maxLines = 1
+        )
+    }
+}
+
+/**
+ * 详情页次级行纯图标「已看」切换按钮（无文字，仅图标，与「海报」/「选季」同排等高 36dp，纯白焦点语言一致）：
+ * - 聚焦：纯白底 + 深色图标 + 1.04x 放大 + 投影；
+ * - 未聚焦已看：略提亮半透明灰底 + 实心打勾圆图标（与纯白焦点一眼可分）；
+ * - 未聚焦未看：常态半透明灰底 + 空心打勾圆图标。
+ */
+@Composable
+private fun WatchedIconPillButton(
+    isWatched: Boolean,
+    contentDesc: String,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+    suppressFocusHighlight: Boolean = false,
+    onFocused: () -> Unit = {}
+) {
+    val interaction = remember { MutableInteractionSource() }
+    val focused by interaction.collectIsFocusedAsState()
+    val effectiveFocused = focused && !suppressFocusHighlight
+    val scaleAnim by animateFloatAsState(
+        targetValue = if (effectiveFocused) 1.04f else 1f,
+        animationSpec = tween(durationMillis = 150),
+        label = "watchedBtnScale"
+    )
+    val shadowAnim by animateDpAsState(
+        targetValue = if (effectiveFocused) 10.dp else 0.dp,
+        animationSpec = tween(durationMillis = 150),
+        label = "watchedBtnShadow"
+    )
+    val bgColor by animateColorAsState(
+        targetValue = when {
+            effectiveFocused -> Color.White
+            isWatched -> Color.White.copy(alpha = 0.26f)
+            else -> Color.White.copy(alpha = 0.16f)
+        },
+        animationSpec = tween(durationMillis = 150),
+        label = "watchedBtnBg"
+    )
+    val borderColor by animateColorAsState(
+        targetValue = when {
+            effectiveFocused -> Color.White
+            isWatched -> Color.White.copy(alpha = 0.36f)
+            else -> Color.White.copy(alpha = 0.18f)
+        },
+        animationSpec = tween(durationMillis = 150),
+        label = "watchedBtnBorder"
+    )
+    val contentColor by animateColorAsState(
+        targetValue = when {
+            effectiveFocused -> Color(0xFF12151C)
+            isWatched -> Color.White
+            else -> Color.White.copy(alpha = 0.85f)
+        },
+        animationSpec = tween(durationMillis = 150),
+        label = "watchedBtnFg"
+    )
+    val shape = RoundedCornerShape(50)
+    Box(
+        contentAlignment = Alignment.Center,
+        modifier = modifier
+            .graphicsLayer {
+                scaleX = scaleAnim
+                scaleY = scaleAnim
+                this.shape = shape
+                clip = false
+                shadowElevation = shadowAnim.toPx()
+            }
+            .background(bgColor, shape)
+            .border(1.dp, borderColor, shape)
+            .onFocusChanged { if (it.isFocused) onFocused() }
+            .clickable(interactionSource = interaction, indication = null, onClick = onClick)
+            .height(36.dp)
+    ) {
+        Icon(
+            imageVector = if (isWatched) Icons.Rounded.CheckCircle else Icons.Rounded.CheckCircleOutline,
+            contentDescription = contentDesc,
+            tint = contentColor,
+            modifier = Modifier.size(18.dp)
         )
     }
 }
@@ -2267,6 +2453,8 @@ private fun DetailEpisodesSection(
     progress: WatchProgress?,
     watchedState: WatchedStateSnapshot = WatchedStateSnapshot(),
     onPlayFile: (MediaFile) -> Unit,
+    onLongPressFile: ((MediaFile) -> Unit)? = null,
+    onFileBoundsChanged: ((String, Rect) -> Unit)? = null,
     onFocused: () -> Unit = {}
 ) {
     Column(modifier = Modifier.onFocusChanged { if (it.hasFocus) onFocused() }) {
@@ -2314,7 +2502,13 @@ private fun DetailEpisodesSection(
                         enabled = file != null,
                         progress = epProgress,
                         isWatched = epWatched,
-                        onClick = { file?.let(onPlayFile) }
+                        onClick = { file?.let(onPlayFile) },
+                        onLongPress = if (file != null && onLongPressFile != null) {
+                            { onLongPressFile(file) }
+                        } else null,
+                        onBoundsChanged = if (file != null && onFileBoundsChanged != null) {
+                            { rect -> onFileBoundsChanged(file.fid, rect) }
+                        } else null
                     )
                 }
                 // 本地文件数多于 TMDB 单集数时，剩余文件补集数卡片（保证每个文件可达可播）
@@ -2326,7 +2520,9 @@ private fun DetailEpisodesSection(
                             label = file.displayEpisodeLabel(eps.size + idx),
                             isCurrent = currentFid == file.fid,
                             isWatched = watchedState.isEpisodeWatched(item, file),
-                            onClick = { onPlayFile(file) }
+                            onClick = { onPlayFile(file) },
+                            onLongPress = onLongPressFile?.let { cb -> { cb(file) } },
+                            onBoundsChanged = onFileBoundsChanged?.let { cb -> { rect -> cb(file.fid, rect) } }
                         )
                     }
                 }
@@ -2338,7 +2534,9 @@ private fun DetailEpisodesSection(
                         label = file.displayEpisodeLabel(idx),
                         isCurrent = currentFid == file.fid,
                         isWatched = watchedState.isEpisodeWatched(item, file),
-                        onClick = { onPlayFile(file) }
+                        onClick = { onPlayFile(file) },
+                        onLongPress = onLongPressFile?.let { cb -> { cb(file) } },
+                        onBoundsChanged = onFileBoundsChanged?.let { cb -> { rect -> cb(file.fid, rect) } }
                     )
                 }
             }
@@ -2350,23 +2548,63 @@ private fun DetailEpisodesSection(
 }
 
 /** 本地集数卡片（无 TMDB 缩略图时的玻璃小卡片，当前集白色描边高亮） */
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 private fun ExtraEpisodeChip(
     label: String,
     isCurrent: Boolean,
     isWatched: Boolean = false,
-    onClick: () -> Unit
+    onClick: () -> Unit,
+    onLongPress: (() -> Unit)? = null,
+    onBoundsChanged: ((Rect) -> Unit)? = null
 ) {
-    Surface(
-        onClick = onClick,
-        shape = RoundedCornerShape(10.dp),
-        color = Color(0xB312161F),
-        border = BorderStroke(1.dp, if (isCurrent) Color.White else Color.White.copy(alpha = 0.15f)),
+    val interaction = remember { MutableInteractionSource() }
+    val focused by interaction.collectIsFocusedAsState()
+    val scaleAnim by animateFloatAsState(
+        targetValue = if (focused) 1.05f else 1f,
+        animationSpec = tween(durationMillis = 160),
+        label = "extraEpScale"
+    )
+    val shape = RoundedCornerShape(10.dp)
+    Box(
         modifier = Modifier
             .width(150.dp)
             .height(56.dp)
-            .tvFocusHighlight(scaleWhenFocused = 1.05f, cornerRadius = 10.dp)
+            .let { m ->
+                if (onBoundsChanged != null) {
+                    m.onGloballyPositioned { coords -> onBoundsChanged(coords.boundsInRoot()) }
+                } else m
+            }
+            .graphicsLayer {
+                scaleX = scaleAnim
+                scaleY = scaleAnim
+            }
+            .clip(shape)
+            .background(if (focused) Color.White else Color(0xB312161F))
+            .border(
+                width = if (focused) 2.dp else 1.dp,
+                color = when {
+                    focused -> Color.White
+                    isCurrent -> Color.White.copy(alpha = 0.72f)
+                    else -> Color.White.copy(alpha = 0.18f)
+                },
+                shape = shape
+            )
+            .let { m ->
+                if (onLongPress != null) {
+                    m.tvKeyHandler(onClick = onClick, onLongPress = onLongPress)
+                        .combinedClickable(
+                            interactionSource = interaction,
+                            indication = null,
+                            onClick = onClick,
+                            onLongClick = onLongPress
+                        )
+                } else {
+                    m.clickable(interactionSource = interaction, indication = null, onClick = onClick)
+                }
+            }
     ) {
+        val ink = if (focused) Color(0xFF12151C) else if (isCurrent) Color.White else Color.White.copy(alpha = 0.85f)
         Row(
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.Center,
@@ -2374,8 +2612,8 @@ private fun ExtraEpisodeChip(
         ) {
             Text(
                 text = label,
-                color = if (isCurrent) Color.White else Color.White.copy(alpha = 0.8f),
-                fontWeight = if (isCurrent) FontWeight.Bold else FontWeight.Medium,
+                color = ink,
+                fontWeight = if (focused || isCurrent) FontWeight.Bold else FontWeight.Medium,
                 fontSize = 14.sp,
                 maxLines = 1
             )
@@ -2384,7 +2622,7 @@ private fun ExtraEpisodeChip(
                 Icon(
                     Icons.Rounded.Check,
                     contentDescription = "已看完",
-                    tint = Color.White,
+                    tint = ink,
                     modifier = Modifier.size(14.dp)
                 )
             }
@@ -2397,6 +2635,7 @@ private fun ExtraEpisodeChip(
  *  - 已播进度：卡片最底部白色细条（来自真实播放记录；无记录不画）；看完的集在集数后加小勾；
  *  - 焦点卡：白框 + 轻微放大 + 阴影、剧照提亮；非焦点卡：无框、剧照略暗；
  *  - 当前集：中央播放圆钮（H17 缩小到 34dp）；圆角统一 12dp。 */
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 private fun DetailEpisodeCard(
     episodeNumber: Int,
@@ -2407,7 +2646,9 @@ private fun DetailEpisodeCard(
     enabled: Boolean,
     progress: WatchProgress?,
     isWatched: Boolean = false,
-    onClick: () -> Unit
+    onClick: () -> Unit,
+    onLongPress: (() -> Unit)? = null,
+    onBoundsChanged: ((Rect) -> Unit)? = null
 ) {
     val interaction = remember { MutableInteractionSource() }
     val focused by interaction.collectIsFocusedAsState()
@@ -2433,6 +2674,11 @@ private fun DetailEpisodeCard(
     Box(
         modifier = Modifier
             .width(240.dp)
+            .let { m ->
+                if (onBoundsChanged != null) {
+                    m.onGloballyPositioned { coords -> onBoundsChanged(coords.boundsInRoot()) }
+                } else m
+            }
             .graphicsLayer {
                 scaleX = scaleAnim
                 scaleY = scaleAnim
@@ -2444,7 +2690,20 @@ private fun DetailEpisodeCard(
             .background(Color(0xFF1B1D22))
             // 焦点卡白框（画在内容之上）；非焦点无框
             .then(if (focused) Modifier.border(2.dp, Color.White, shape) else Modifier)
-            .clickable(interactionSource = interaction, indication = null, enabled = enabled, onClick = onClick)
+            .let { m ->
+                if (enabled && onLongPress != null) {
+                    m.tvKeyHandler(enabled = enabled, onClick = onClick, onLongPress = onLongPress)
+                        .combinedClickable(
+                            interactionSource = interaction,
+                            indication = null,
+                            enabled = enabled,
+                            onClick = onClick,
+                            onLongClick = onLongPress
+                        )
+                } else {
+                    m.clickable(interactionSource = interaction, indication = null, enabled = enabled, onClick = onClick)
+                }
+            }
     ) {
         Box(
             modifier = Modifier
